@@ -7,21 +7,20 @@ from typing import Iterable, Optional
 from agentflow import InfoPacket, PacketType, get_chain_packets
 
 from .config import AppConfig
-from .domain.services import (
-    AcceptanceChecklistService,
-    AgentEvaluationService,
-    AgentRegistryService,
+from .domain.agent_services import AgentEvaluationService, AgentRegistryService
+from .domain.content_services import (
     ArtifactService,
-    BackgroundJobService,
     CanonService,
     CharacterRegistryService,
     ChapterSequenceService,
     ForeshadowService,
     ProjectService,
-    RoomThreadService,
-    RoomService,
+)
+from .domain.room_services import RoomThreadService, RoomService, WorkflowStateService
+from .domain.services import (
+    AcceptanceChecklistService,
+    BackgroundJobService,
     ServiceContainer,
-    WorkflowStateService,
 )
 from .runtime.workspace_factory import NovelRuntime, build_runtime
 from .storage.db import AgentWorldDatabase
