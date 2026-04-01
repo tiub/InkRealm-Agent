@@ -327,3 +327,21 @@
 ### Notes
 - The current warnings still come from the previously identified hook-dependency and fast-refresh rules, not from the new tests.
 - This moves Stage 6 beyond helper-level regression coverage into actual rendered rollback interaction coverage.
+## 2026-04-01 Maintenance Follow-up: ChannelDiscussion Lint And Dialog Cleanup
+
+### Completed
+- Replaced the unstable fallback literals in `react/src/components/ChannelDiscussion.tsx` with shared empty constants for acceptance-room maps, rollback request arrays, and room acceptance lists.
+- Added hidden `DialogDescription` text to the ChannelDiscussion dialogs so the rendered rollback interaction tests no longer trigger Radix accessibility warnings for missing descriptions.
+- Rebuilt the frontend bundle after the cleanup pass.
+
+### Verification
+- `npm run test` in `d:\V2\react` -> `7 passed`
+- `npm run build` in `d:\V2\react` -> success
+- `npm run lint` in `d:\V2\react` -> 0 errors, 6 warnings
+- Current frontend assets after this rebuild:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-DQV_mmFe.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
+
+### Notes
+- The 9 `ChannelDiscussion.tsx` hook-dependency warnings are now gone.
+- The remaining 6 warnings are all `react-refresh/only-export-components` warnings in shared UI primitive files, so the next cleanup slice can be much narrower and more mechanical.

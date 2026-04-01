@@ -83,7 +83,7 @@ import { cn } from "@/lib/utils";
 import { Avatar, AvatarFallback } from "./ui/avatar";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { ScrollArea } from "./ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
@@ -620,6 +620,10 @@ const EMPTY_ROLLBACK_SUMMARY: RollbackSummary = {
   blocking_room_stages: [],
   blocking_target_room_stage: null,
 };
+const EMPTY_ACCEPTANCE_ITEMS_BY_ROOM: Record<string, AcceptanceItem[]> = {};
+const EMPTY_ACCEPTANCE_SUMMARY_BY_ROOM: Record<string, AcceptanceRoomSummary> = {};
+const EMPTY_ACCEPTANCE_ITEMS: AcceptanceItem[] = [];
+const EMPTY_ROLLBACK_REQUESTS: RollbackRequest[] = [];
 
 function AgentAvatar({
   label,
@@ -1299,12 +1303,12 @@ const ChannelDiscussion = ({
     }),
     [incomingSnapshot, roomScopedWorkflow]
   );
-  const acceptanceItemsByRoom = snapshot.acceptance_items_by_room ?? {};
-  const acceptanceSummaryByRoom = snapshot.acceptance_summary_by_room ?? {};
+  const acceptanceItemsByRoom = snapshot.acceptance_items_by_room ?? EMPTY_ACCEPTANCE_ITEMS_BY_ROOM;
+  const acceptanceSummaryByRoom = snapshot.acceptance_summary_by_room ?? EMPTY_ACCEPTANCE_SUMMARY_BY_ROOM;
   const projectAcceptanceSummary = snapshot.project_acceptance_summary;
-  const rollbackRequests = snapshot.rollback_requests ?? [];
+  const rollbackRequests = snapshot.rollback_requests ?? EMPTY_ROLLBACK_REQUESTS;
   const rollbackSummary = snapshot.rollback_summary ?? snapshot.workflow.rollback_summary ?? EMPTY_ROLLBACK_SUMMARY;
-  const roomAcceptanceItems = acceptanceItemsByRoom[roomStage] ?? [];
+  const roomAcceptanceItems = acceptanceItemsByRoom[roomStage] ?? EMPTY_ACCEPTANCE_ITEMS;
   const roomAcceptanceSummary = acceptanceSummaryByRoom[roomStage];
   const roomTitleByStage = useMemo(
     () =>
@@ -3980,6 +3984,9 @@ const ChannelDiscussion = ({
         <DialogContent className="max-w-lg bg-white">
           <DialogHeader>
             <DialogTitle>新建频道</DialogTitle>
+            <DialogDescription className="sr-only">
+              填写频道名称和说明，创建一个新的讨论频道。
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
@@ -4015,6 +4022,9 @@ const ChannelDiscussion = ({
         <DialogContent className="max-h-[92vh] w-[96vw] overflow-hidden bg-white sm:max-w-[1320px]">
           <DialogHeader>
             <DialogTitle>创建一个新的协作者</DialogTitle>
+            <DialogDescription className="sr-only">
+              填写显示名称和职责说明，创建新的协作者并可选择自动邀请到当前频道。
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
@@ -4070,6 +4080,9 @@ const ChannelDiscussion = ({
         <DialogContent className="max-h-[92vh] w-[96vw] overflow-hidden bg-white sm:max-w-[1320px]">
           <DialogHeader>
             <DialogTitle>Agent 详情</DialogTitle>
+            <DialogDescription className="sr-only">
+              查看当前协作者的权限、资源范围、可调用工具和相关项目资料。
+            </DialogDescription>
           </DialogHeader>
           {selectedAgent ? (
             <div className="max-h-[82vh] space-y-4 overflow-auto pr-1">
@@ -4207,6 +4220,9 @@ const ChannelDiscussion = ({
         <DialogContent className="max-h-[92vh] w-[94vw] overflow-hidden bg-white sm:max-w-[880px]">
           <DialogHeader>
             <DialogTitle>{acceptanceEditor?.mode === "edit" ? "编辑讨论项" : "新增讨论项"}</DialogTitle>
+            <DialogDescription className="sr-only">
+              创建或编辑当前频道的讨论项、讨论方向和验收标准。
+            </DialogDescription>
           </DialogHeader>
           {acceptanceEditor ? (
             <div className="max-h-[78vh] space-y-4 overflow-auto pr-1">
@@ -4290,6 +4306,9 @@ const ChannelDiscussion = ({
                     ? "回退详情"
                     : "推进清单详情"}
             </DialogTitle>
+            <DialogDescription className="sr-only">
+              查看当前选中产物、设定、回退请求或推进清单项的详细信息和可用操作。
+            </DialogDescription>
           </DialogHeader>
           {selectedDetail ? (
             selectedDetail.kind === "acceptance" ? (

@@ -220,3 +220,14 @@
 - Remaining likely next steps:
 - Decide whether to treat the remaining lint warnings as the next maintenance slice.
 - Decide whether to add accessibility descriptions to the current dialogs, since Radix warns in tests when dialog content has no explicit description.
+## 2026-04-01 Addendum: ChannelDiscussion Cleanup
+- Stage 6 remains `in_progress`, and the rollback area cleanup has reduced noise in both lint and dialog-based tests.
+- Completed in this slice:
+- Replaced unstable inline fallback objects/arrays in `react/src/components/ChannelDiscussion.tsx` with shared module-level empty constants, removing the local `react-hooks/exhaustive-deps` warnings in that file.
+- Added explicit hidden dialog descriptions to the current ChannelDiscussion dialogs so Radix dialog warnings no longer appear when rollback interaction tests open those panels.
+- Rebuilt the frontend bundle again; the current static asset pair is:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-DQV_mmFe.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
+- Remaining likely next steps:
+- Decide whether to clean the remaining 6 `react-refresh/only-export-components` warnings in shared UI primitive files.
+- Decide whether to stop here or continue with broader frontend bundle-size cleanup, since Vite still warns about the large main chunk.

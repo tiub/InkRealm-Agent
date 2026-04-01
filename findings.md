@@ -298,3 +298,16 @@
 ### 3. Rendered tests now cover the highest-value user interaction path
 - Helper tests already protected sorting and labeling rules.
 - The new rendered tests add confidence that users can actually open rollback detail and navigate into the repair room, which is the core workflow outcome of this feature.
+## 2026-04-01 ChannelDiscussion Cleanup Findings
+
+### 1. Stable empty constants are enough to silence the local hook-dependency warnings
+- The noisy `react-hooks/exhaustive-deps` warnings in `ChannelDiscussion.tsx` were caused by inline `?? {}` and `?? []` fallbacks creating fresh references every render.
+- Lifting those defaults to module-level constants removes the warning without changing behavior.
+
+### 2. Dialog accessibility descriptions are worth adding even when they are visually hidden
+- The rendered tests surfaced Radix warnings whenever dialog content lacked a description.
+- A short `sr-only` description keeps the UI unchanged visually while making the dialog contract cleaner for both tooling and accessibility.
+
+### 3. The remaining frontend lint debt is now better isolated
+- After the `ChannelDiscussion.tsx` cleanup, the remaining warnings are all in shared UI primitive files.
+- That means the next warning-cleanup slice can target a small, well-defined set of reusable components instead of the main discussion screen.
