@@ -9,6 +9,8 @@
 .pytest-local-tmp/
 sandbox_tmp_test/
 sandbox_tmp_test2/
+tmp-test-data/
+tmp-test-data2/
 agentworld_app/browser-shots/
 
 # Python cache and test artifacts
