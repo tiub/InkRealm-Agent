@@ -14,6 +14,7 @@ from .content_services import (
     ProjectService,
 )
 from .models import AcceptanceItem, AcceptanceItemResult, Artifact, BackgroundJob, ChapterRecord, WorkflowStateRecord
+from .rollback_services import RollbackRequestService
 from .room_services import RoomService, RoomThreadService, WorkflowStateService, room_stage_rank
 from .workflow import WorkflowState, build_room_workflows, build_workflow_state, room_gate_summary, workflow_room_stage
 from ..storage.repositories import BackgroundJobRepository
@@ -48,6 +49,7 @@ class ServiceContainer:
     room_thread_service: RoomThreadService
     acceptance_checklist_service: AcceptanceChecklistService
     background_job_service: BackgroundJobService
+    rollback_request_service: RollbackRequestService
 
     def bootstrap_project(self, project_id: str) -> None:
         self.agent_registry_service.ensure_builtin_agents(project_id)
@@ -127,6 +129,9 @@ class ServiceContainer:
         active_room_stage = workflow_room_stage(workflow)
         if persisted is not None and room_stage_rank(persisted.active_room_stage) >= room_stage_rank(active_room_stage):
             active_room_stage = persisted.active_room_stage
+        rollback_focus_stage = self.rollback_request_service.focus_room_stage(project_id)
+        if rollback_focus_stage:
+            active_room_stage = rollback_focus_stage
         self.workflow_state_service.upsert(
             project_id,
             workflow,

@@ -287,6 +287,36 @@ class AcceptanceChecklistService:
             has_history=False,
         )
 
+    def create_rollback_item(
+        self,
+        *,
+        project_id: str,
+        room_stage: str,
+        rollback_id: str,
+        title: str,
+        supplemental_content: str = "",
+        expected_result: str = "",
+        discussion_direction: str = "",
+        acceptance_criteria: Optional[list[Any]] = None,
+    ) -> AcceptanceItem:
+        normalized_title = str(title or "").strip()
+        if not normalized_title:
+            raise ValueError("Rollback acceptance item title cannot be empty.")
+        return self.items.create(
+            project_id=project_id,
+            room_stage=room_stage,
+            source_type="rollback",
+            source_key=f"rollback:{rollback_id}",
+            title=normalized_title,
+            supplemental_content=str(supplemental_content or "").strip(),
+            expected_result=str(expected_result or "").strip(),
+            discussion_direction=str(discussion_direction or "").strip(),
+            acceptance_criteria=list(acceptance_criteria or []),
+            status="pending",
+            sort_order=5,
+            has_history=False,
+        )
+
     def update_item(
         self,
         item_id: str,

@@ -100,6 +100,15 @@ interface ExpandableTextProps {
   defaultExpanded?: boolean;
 }
 
+interface ThinkingAwareContentProps {
+  content: string;
+  collapsedHeightClassName?: string;
+  contentClassName?: string;
+  buttonClassName?: string;
+  defaultExpanded?: boolean;
+  thinkingLabel?: string;
+}
+
 type FeedItem =
   | {
       id: string;
@@ -165,6 +174,8 @@ const GATE_ACTION_LABELS: Record<string, string> = {
   chapter_plan: "补齐章节计划",
   director_notes: "补齐导演笔记",
 };
+
+const THINKING_BLOCK_RE = /<think>([\s\S]*?)<\/think>|\[reasoning\]([\s\S]*?)\[\/reasoning\]/gi;
 
 const MENTION_BOUNDARY_RE = /[\s([{（【「『"'“‘,，。！？；、:：/\\-]/;
 
@@ -401,6 +412,42 @@ function buildStableStreamingContent(content: string): string {
     return normalized;
   }
   return stablePrefix.trimEnd();
+}
+
+function splitThinkingSegments(content: string): Array<{ kind: "text" | "thinking"; content: string }> {
+  const segments: Array<{ kind: "text" | "thinking"; content: string }> = [];
+  let lastIndex = 0;
+  let match = THINKING_BLOCK_RE.exec(content);
+
+  while (match) {
+    const start = match.index;
+    const end = THINKING_BLOCK_RE.lastIndex;
+    const textBefore = content.slice(lastIndex, start);
+    if (textBefore.trim()) {
+      segments.push({ kind: "text", content: textBefore.trim() });
+    }
+
+    const thinkingContent = (match[1] ?? match[2] ?? "").trim();
+    if (thinkingContent) {
+      segments.push({ kind: "thinking", content: thinkingContent });
+    }
+
+    lastIndex = end;
+    match = THINKING_BLOCK_RE.exec(content);
+  }
+
+  const trailingText = content.slice(lastIndex);
+  if (trailingText.trim()) {
+    segments.push({ kind: "text", content: trailingText.trim() });
+  }
+
+  THINKING_BLOCK_RE.lastIndex = 0;
+
+  if (!segments.length && content.trim()) {
+    return [{ kind: "text", content: content.trim() }];
+  }
+
+  return segments;
 }
 
 function shouldShowActivityInFeed(item: { kind: string; content: string }): boolean {
@@ -910,6 +957,64 @@ function ExpandableText({
           {expanded ? "收起" : "展开"}
         </button>
       ) : null}
+    </div>
+  );
+}
+
+function ThinkingAwareContent({
+  content,
+  collapsedHeightClassName = "max-h-[12rem]",
+  contentClassName = "",
+  buttonClassName = "",
+  defaultExpanded = false,
+  thinkingLabel = "Thinking",
+}: ThinkingAwareContentProps) {
+  const segments = splitThinkingSegments(content);
+
+  if (!segments.length) {
+    return null;
+  }
+
+  if (!segments.some((segment) => segment.kind === "thinking")) {
+    return (
+      <ExpandableText
+        content={content}
+        collapsedHeightClassName={collapsedHeightClassName}
+        contentClassName={contentClassName}
+        buttonClassName={buttonClassName}
+        defaultExpanded={defaultExpanded}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {segments.map((segment, index) =>
+        segment.kind === "thinking" ? (
+          <div key={`thinking-${index}`} className="rounded-2xl border border-border/70 bg-accent/25 px-3 py-3">
+            <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+              {thinkingLabel}
+            </div>
+            <div className="mt-2">
+              <ExpandableText
+                content={segment.content}
+                collapsedHeightClassName="max-h-[8rem]"
+                contentClassName="whitespace-pre-wrap break-words text-[12px] leading-6 text-muted-foreground"
+                buttonClassName="bg-white"
+              />
+            </div>
+          </div>
+        ) : (
+          <ExpandableText
+            key={`text-${index}`}
+            content={segment.content}
+            collapsedHeightClassName={collapsedHeightClassName}
+            contentClassName={contentClassName}
+            buttonClassName={buttonClassName}
+            defaultExpanded={defaultExpanded}
+          />
+        )
+      )}
     </div>
   );
 }
@@ -2989,7 +3094,7 @@ const ChannelDiscussion = ({
                               ) : isUser ? (
                                 <div className="whitespace-pre-wrap break-words">{item.content}</div>
                               ) : (
-                                <ExpandableText
+                                <ThinkingAwareContent
                                   content={item.content}
                                   collapsedHeightClassName="max-h-[9rem]"
                                   contentClassName="whitespace-pre-wrap break-words"
@@ -3066,7 +3171,12 @@ const ChannelDiscussion = ({
                             {item.label} 正在整理回复
                           </div>
                           {item.content.trim() ? (
-                            <div className="whitespace-pre-wrap break-words">{item.content}</div>
+                            <ThinkingAwareContent
+                              content={item.content}
+                              collapsedHeightClassName="max-h-[9rem]"
+                              contentClassName="whitespace-pre-wrap break-words"
+                              thinkingLabel="Thinking"
+                            />
                           ) : (
                             <div className="text-xs text-muted-foreground">正在生成内容...</div>
                           )}

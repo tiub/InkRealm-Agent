@@ -17,11 +17,13 @@ from .schemas import (
     CreateAcceptanceItemRequest,
     CreateAgentRequest,
     CreateProjectRequest,
+    CreateRollbackRequest,
     CreateRoomRequest,
     InviteAgentRequest,
     OptimizeAgentRequest,
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
+    ResolveRollbackRequest,
     UpdateAcceptanceItemRequest,
 )
 from .studio import AgentWorldStudio
@@ -166,6 +168,47 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def reorder_project_rooms(request: Request, project_id: str, payload: ReorderRoomsRequest) -> dict:
         try:
             return studio(request).reorder_rooms(project_id, payload.room_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/rollback-requests")
+    async def list_rollback_requests(request: Request, project_id: str) -> dict:
+        try:
+            return studio(request).list_rollback_requests(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/rollback-requests")
+    async def create_rollback_request(request: Request, project_id: str, payload: CreateRollbackRequest) -> dict:
+        try:
+            return studio(request).create_rollback_request(
+                project_id=project_id,
+                source_room_stage=payload.source_room_stage,
+                target_room_stage=payload.target_room_stage,
+                severity=payload.severity,
+                reason=payload.reason,
+                expected_fix=payload.expected_fix,
+                source_acceptance_item_id=payload.source_acceptance_item_id,
+                target_acceptance_item_id=payload.target_acceptance_item_id,
+                source_chain_id=payload.source_chain_id,
+                source_packet_id=payload.source_packet_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/rollback-requests/{rollback_id}/resolve")
+    async def resolve_rollback_request(
+        request: Request,
+        project_id: str,
+        rollback_id: str,
+        payload: ResolveRollbackRequest,
+    ) -> dict:
+        try:
+            return studio(request).resolve_rollback_request(
+                project_id=project_id,
+                rollback_id=rollback_id,
+                resolution_note=payload.resolution_note,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

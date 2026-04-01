@@ -16,6 +16,10 @@ class SnapshotBuilder:
     def __init__(self, services: ServiceContainer):
         self.services = services
 
+    def _is_internal_rollover_text(self, content: str) -> bool:
+        normalized = str(content or "").strip()
+        return normalized.startswith("[Rollover] Continue on chain ")
+
     def _preferred_agent_mention(self, profile: AgentProfile) -> str:
         label_token = re.sub(r"\s+", "", profile.label.strip())
         if label_token:
@@ -159,14 +163,25 @@ class SnapshotBuilder:
                     return stripped
         return ""
 
+    def _is_hidden_from_snapshot(self, packet) -> bool:
+        if not packet.get_metadata("hidden_from_snapshot"):
+            return False
+        target_processor = packet.get_metadata("target_processor")
+        sender_id = str(packet.sender_id)
+        return not (isinstance(target_processor, str) and sender_id.startswith(target_processor))
+
     def _display_content(self, packet) -> str:
         display_override = packet.get_metadata("display_content")
         if isinstance(display_override, str) and display_override.strip():
+            if self._is_internal_rollover_text(display_override):
+                return ""
             return display_override.strip()
         content = str(packet.content)
         if str(packet.sender_id) in {"user", "user_proxy_agent"}:
-            return self._strip_internal_context(content)
-        return content.strip()
+            stripped = self._strip_internal_context(content)
+            return "" if self._is_internal_rollover_text(stripped) else stripped
+        normalized = content.strip()
+        return "" if self._is_internal_rollover_text(normalized) else normalized
 
     def _strip_tool_trace_lines(self, text: str) -> str:
         lines = text.splitlines()
@@ -320,7 +335,7 @@ class SnapshotBuilder:
     ) -> list[dict]:
         items: list[dict] = []
         for packet in self._iter_snapshot_packets(runtime, chain_ids):
-            if packet.get_metadata("hidden_from_snapshot"):
+            if self._is_hidden_from_snapshot(packet):
                 continue
             if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
                 continue
@@ -404,7 +419,7 @@ class SnapshotBuilder:
     ) -> list[dict]:
         items: list[dict] = []
         for packet in self._iter_snapshot_packets(runtime, chain_ids):
-            if packet.get_metadata("hidden_from_snapshot"):
+            if self._is_hidden_from_snapshot(packet):
                 continue
             if packet.type == PacketType.STREAM:
                 continue
@@ -565,11 +580,20 @@ class SnapshotBuilder:
         room_workflows = self.services.compute_room_workflows(project_id)
         gate_summary = room_gate_summary(room_workflows)
         acceptance_state = self.services.build_acceptance_snapshot(project_id)
+        rollback_requests = [
+            request.to_dict()
+            for request in self.services.rollback_request_service.list_project_requests(project_id, include_archived=False)
+        ]
+        rollback_summary = self.services.rollback_request_service.summarize_project_requests(project_id)
         workflow_payload = workflow.to_dict()
         workflow_payload["room_gate_summary"] = gate_summary
         workflow_payload["blocking_room_stages"] = list(acceptance_state["project_summary"]["pending_room_stages"])
-        workflow_payload["can_generate_chapter"] = bool(workflow.chapter_gate.get("allowed")) and bool(
-            acceptance_state["project_summary"]["all_rooms_completed"]
+        workflow_payload["rollback_summary"] = rollback_summary
+        workflow_payload["rollback_blocking_room_stages"] = list(rollback_summary["blocking_room_stages"])
+        workflow_payload["can_generate_chapter"] = (
+            bool(workflow.chapter_gate.get("allowed"))
+            and bool(acceptance_state["project_summary"]["all_rooms_completed"])
+            and not rollback_summary["blocking_room_stages"]
         )
         workflow_payload["acceptance_summary"] = acceptance_state["project_summary"]
         current_room, rooms, room_members, invitable_agents = self._current_room_snapshot(
@@ -593,6 +617,8 @@ class SnapshotBuilder:
             "acceptance_items_by_room": acceptance_state["items_by_room"],
             "acceptance_summary_by_room": acceptance_state["summary_by_room"],
             "project_acceptance_summary": acceptance_state["project_summary"],
+            "rollback_requests": rollback_requests,
+            "rollback_summary": rollback_summary,
             "activity": self._activity(runtime, project_id, chain_ids),
             "stream_preview": self._stream_preview(runtime, project_id, chain_id),
             "current_room": current_room,

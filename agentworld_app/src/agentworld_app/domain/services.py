@@ -22,6 +22,7 @@ from .room_services import (
     WorkflowStateService,
     room_stage_rank,
 )
+from .rollback_services import RollbackRequestService
 from .service_container import BackgroundJobService, ServiceContainer
 
 __all__ = [
@@ -37,6 +38,7 @@ __all__ = [
     "ChapterSequenceService",
     "ForeshadowService",
     "ProjectService",
+    "RollbackRequestService",
     "ROOM_STAGE_ORDER",
     "SYSTEM_ROOM_SORT_ORDER",
     "RoomService",

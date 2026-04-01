@@ -131,8 +131,6 @@ def build_runtime(
         advance_story_stage,
         query_history,
     ]
-    for processor in shared_processors:
-        workspace.register(processor)
 
     world_spirit_agent = build_world_spirit_agent(agent_runtime)
     outline_agent = build_outline_agent(agent_runtime)
@@ -213,13 +211,6 @@ def build_runtime(
     director_agent.register_call_target(chapter_writer_agent)
     director_agent.register_call_target(acceptance_reviewer_agent)
 
-    workspace.register(world_spirit_agent)
-    workspace.register(outline_agent)
-    workspace.register(director_agent)
-    workspace.register(chapter_writer_agent)
-    workspace.register(user_proxy_agent)
-    workspace.register(acceptance_reviewer_agent)
-
     builtin_agents = {
         "world_spirit_agent": world_spirit_agent,
         "outline_agent": outline_agent,
@@ -245,13 +236,27 @@ def build_runtime(
             custom_agent.register_call_target(director_agent)
             custom_agent.register_call_target(chapter_writer_agent)
         custom_agent.to(sink)
-        workspace.register(custom_agent)
         extra_agents.append(custom_agent)
 
     for extra_agent in extra_agents:
         world_spirit_agent.register_call_target(extra_agent)
         outline_agent.register_call_target(extra_agent)
         director_agent.register_call_target(extra_agent)
+
+    # Register shared processors only after callback targets are wired so the
+    # callback wrapper runs before memory persistence. This avoids saving both
+    # the raw processor response and the callback-wrapped response.
+    for processor in shared_processors:
+        workspace.register(processor)
+
+    workspace.register(world_spirit_agent)
+    workspace.register(outline_agent)
+    workspace.register(director_agent)
+    workspace.register(chapter_writer_agent)
+    workspace.register(user_proxy_agent)
+    workspace.register(acceptance_reviewer_agent)
+    for custom_agent in extra_agents:
+        workspace.register(custom_agent)
 
     workspace.register(sink)
 

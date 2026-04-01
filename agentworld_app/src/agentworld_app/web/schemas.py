@@ -73,3 +73,19 @@ class ReorderAcceptanceItemsRequest(BaseModel):
 
 class ReorderRoomsRequest(BaseModel):
     room_ids: list[str] = Field(default_factory=list)
+
+
+class CreateRollbackRequest(BaseModel):
+    source_room_stage: str = Field(min_length=1, max_length=120)
+    target_room_stage: str = Field(min_length=1, max_length=120)
+    severity: str = Field(pattern="^(soft|hard)$")
+    reason: str = Field(min_length=1, max_length=4000)
+    expected_fix: str = Field(default="", max_length=4000)
+    source_acceptance_item_id: str | None = Field(default=None, max_length=120)
+    target_acceptance_item_id: str | None = Field(default=None, max_length=120)
+    source_chain_id: str | None = Field(default=None, max_length=120)
+    source_packet_id: str | None = Field(default=None, max_length=120)
+
+
+class ResolveRollbackRequest(BaseModel):
+    resolution_note: str = Field(default="", max_length=4000)

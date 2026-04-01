@@ -17,6 +17,7 @@ from ..domain.models import (
     CharacterProfile,
     ForeshadowEntry,
     NovelProject,
+    RollbackRequest,
     Room,
     RoomMember,
     RoomThread,
@@ -1640,6 +1641,155 @@ class WorkflowStateRepository:
             metadata=merged_metadata,
             updated_at=datetime.fromisoformat(now),
         )
+
+
+class RollbackRequestRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> RollbackRequest:
+        return RollbackRequest(
+            rollback_id=row["rollback_id"],
+            project_id=row["project_id"],
+            source_room_stage=row["source_room_stage"],
+            target_room_stage=row["target_room_stage"],
+            severity=row["severity"],
+            reason=row["reason"],
+            expected_fix=row["expected_fix"],
+            status=row["status"],
+            source_acceptance_item_id=row["source_acceptance_item_id"],
+            target_acceptance_item_id=row["target_acceptance_item_id"],
+            source_chain_id=row["source_chain_id"],
+            source_packet_id=row["source_packet_id"],
+            resolution_note=row["resolution_note"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+            resolved_at=datetime.fromisoformat(row["resolved_at"]) if row["resolved_at"] else None,
+        )
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        source_room_stage: str,
+        target_room_stage: str,
+        severity: str,
+        reason: str,
+        expected_fix: str = "",
+        status: str = "open",
+        source_acceptance_item_id: Optional[str] = None,
+        target_acceptance_item_id: Optional[str] = None,
+        source_chain_id: Optional[str] = None,
+        source_packet_id: Optional[str] = None,
+        resolution_note: Optional[str] = None,
+        resolved_at: Optional[str] = None,
+    ) -> RollbackRequest:
+        now = _now_iso()
+        request = RollbackRequest(
+            rollback_id=f"rollback-{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            source_room_stage=source_room_stage,
+            target_room_stage=target_room_stage,
+            severity=severity,
+            reason=reason,
+            expected_fix=expected_fix,
+            status=status,
+            source_acceptance_item_id=source_acceptance_item_id,
+            target_acceptance_item_id=target_acceptance_item_id,
+            source_chain_id=source_chain_id,
+            source_packet_id=source_packet_id,
+            resolution_note=resolution_note,
+            created_at=datetime.fromisoformat(now),
+            updated_at=datetime.fromisoformat(now),
+            resolved_at=datetime.fromisoformat(resolved_at) if resolved_at else None,
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO rollback_requests(
+                    rollback_id, project_id, source_room_stage, target_room_stage,
+                    severity, reason, expected_fix, status,
+                    source_acceptance_item_id, target_acceptance_item_id,
+                    source_chain_id, source_packet_id, resolution_note,
+                    created_at, updated_at, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request.rollback_id,
+                    request.project_id,
+                    request.source_room_stage,
+                    request.target_room_stage,
+                    request.severity,
+                    request.reason,
+                    request.expected_fix,
+                    request.status,
+                    request.source_acceptance_item_id,
+                    request.target_acceptance_item_id,
+                    request.source_chain_id,
+                    request.source_packet_id,
+                    request.resolution_note,
+                    now,
+                    now,
+                    resolved_at,
+                ),
+            )
+            self.db.connection.commit()
+        return request
+
+    def get(self, rollback_id: str) -> Optional[RollbackRequest]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT * FROM rollback_requests WHERE rollback_id = ?",
+                (rollback_id,),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def list_by_project(
+        self,
+        project_id: str,
+        *,
+        include_archived: bool = True,
+    ) -> List[RollbackRequest]:
+        query = "SELECT * FROM rollback_requests WHERE project_id = ?"
+        params: list[Any] = [project_id]
+        if not include_archived:
+            query += " AND status != ?"
+            params.append("archived")
+        query += " ORDER BY created_at DESC"
+        with self.db.lock:
+            rows = self.db.connection.execute(query, tuple(params)).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def update(self, rollback_id: str, **changes: Any) -> Optional[RollbackRequest]:
+        field_map = {
+            "target_acceptance_item_id": "target_acceptance_item_id",
+            "status": "status",
+            "resolution_note": "resolution_note",
+            "resolved_at": "resolved_at",
+            "expected_fix": "expected_fix",
+            "reason": "reason",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for key, column in field_map.items():
+            if key not in changes:
+                continue
+            updates.append(f"{column} = ?")
+            values.append(changes[key])
+        if not updates:
+            return self.get(rollback_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        values.append(now)
+        values.append(rollback_id)
+        with self.db.lock:
+            self.db.connection.execute(
+                f"UPDATE rollback_requests SET {', '.join(updates)} WHERE rollback_id = ?",
+                tuple(values),
+            )
+            self.db.connection.commit()
+        return self.get(rollback_id)
 
 
 class RoomThreadRepository:

@@ -404,6 +404,46 @@ class AcceptanceItemResult:
 
 
 @dataclass
+class RollbackRequest:
+    rollback_id: str
+    project_id: str
+    source_room_stage: str
+    target_room_stage: str
+    severity: str
+    reason: str
+    expected_fix: str
+    status: str
+    source_acceptance_item_id: Optional[str] = None
+    target_acceptance_item_id: Optional[str] = None
+    source_chain_id: Optional[str] = None
+    source_packet_id: Optional[str] = None
+    resolution_note: Optional[str] = None
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+    resolved_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rollback_id": self.rollback_id,
+            "project_id": self.project_id,
+            "source_room_stage": self.source_room_stage,
+            "target_room_stage": self.target_room_stage,
+            "severity": self.severity,
+            "reason": self.reason,
+            "expected_fix": self.expected_fix,
+            "status": self.status,
+            "source_acceptance_item_id": self.source_acceptance_item_id,
+            "target_acceptance_item_id": self.target_acceptance_item_id,
+            "source_chain_id": self.source_chain_id,
+            "source_packet_id": self.source_packet_id,
+            "resolution_note": self.resolution_note,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "resolved_at": self.resolved_at.isoformat() if self.resolved_at is not None else None,
+        }
+
+
+@dataclass
 class BackgroundJob:
     job_id: str
     project_id: str

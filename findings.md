@@ -145,3 +145,61 @@
 2. 再做 owner prompt 协作触发强化。
 3. 同步做资源详情点击。
 4. 阶段打回进入下一轮主开发。
+
+## 2026-04-01 当前未提交改动的新发现
+
+### 1. relay 链路已经补到“同请求内新建 specialist 后继续接力”，但仍不等于正式阶段打回
+- `agentworld_app/src/agentworld_app/web/studio.py` 新增了在 relay 目标 processor 不存在时刷新 session 的逻辑。
+- 这意味着 owner 先调用 `ensure_specialist_agent` 创建协作者，再立即 `@agent` 接力，链路可以在同一次请求里打通。
+- 这属于协作调度稳定性补强，不是“下游结构化打回上游阶段”的状态机落地。
+
+### 2. rollover handoff 已被视为内部技术消息，前台对话需要彻底隐藏
+- `agentworld_app/src/agentworld_app/app.py` 与 `agentworld_app/src/agentworld_app/web/snapshot_builder.py` 都新增了更细的隐藏判断。
+- `hidden_from_snapshot` 不再是无差别全隐藏，而是结合 `target_processor` 与 sender 前缀判断“只对谁可见”。
+- 额外的 `[Rollover] Continue on chain ...` 文本也被识别为内部接力内容，不再应出现在用户可见对话里。
+
+### 3. shared processor 的注册顺序会直接影响工具响应是否被重复持久化
+- `agentworld_app/src/agentworld_app/runtime/workspace_factory.py` 将 shared processor 注册移动到了 callback target wiring 之后。
+- 这个顺序调整解决的是“原始 processor 响应”和“callback 包装后的响应”同时被写入 workspace 历史的问题。
+- 说明 callback 包装与持久化顺序是当前 runtime 的一个关键隐性耦合点，后续做阶段打回事件时也要避开重复写入。
+
+### 4. 后台任务当前更缺的是“活着”的心跳，而不是更多状态种类
+- `agentworld_app/src/agentworld_app/web/studio.py` 为 chat / auto-run worker 增加了 10 秒一次的 heartbeat upsert。
+- 这轮实现优先缓解的是前端把长任务误看成卡死的问题。
+- 如果后续引入阶段打回异步流，最好复用这套心跳思路，而不是再发明另一套并行中的保活机制。
+
+### 5. 前端已经开始出现“thinking / reasoning”可视化需求
+- `react/src/components/ChannelDiscussion.tsx` 现在会把 `<think>` 或 `[reasoning]` 片段拆成可折叠区块。
+- 这说明对话 UI 正在从“只展示最终答案”转向“适度展示过程片段但弱化干扰”。
+- 后续如果阶段打回要展示诊断原因，可以优先复用这种折叠容器，而不是新造一种说明面板。
+
+## 边界判断
+- 当前代码已经形成 `rollback request` 领域模型、阻塞级别、snapshot 汇总和基础恢复路径，但 reviewer 驱动的自动恢复闭环仍未完成。
+- 因此规划状态仍然应该保持为“阶段 4 in_progress，阶段 6 回归验证同步推进”，而不是把阶段 4 标记为最终完成。
+
+## 2026-04-01 结构化 rollback request 第一版落地后的发现
+
+### 1. rollback 最适合同时落在 workflow metadata 和 acceptance item 两条线上
+- 仅有 `rollback_requests` 表还不够，因为用户真正感知的是“当前被打回了哪里”和“上游有什么待补齐项”。
+- 这次实现里，hard rollback 负责 workflow 焦点与阻塞，rollback acceptance item 负责把上游补齐动作落成可追踪条目。
+- 这说明后续继续深化时，状态机和验收清单不能拆开做。
+
+### 2. hard rollback 的最小阻塞闭环是“默认聚焦上游 + 阻止继续激活下游”
+- 这次在 `studio.py` 里把 hard rollback 接进了 `activate_room` 和 `_apply_stage_advance`。
+- 结果是：即使用户尝试切回下游频道，系统也会把 mutating 的激活动作重新钉回被打回的上游频道。
+- 这已经比“只在 snapshot 里显示一个 blocker”更接近真实阻塞行为。
+
+### 3. 自动生成的 rollback acceptance item 需要和普通 custom item 区分来源
+- 如果继续复用 `custom`，后续很难判断哪些条目应该在 rollback resolve 时自动收口。
+- 这次单独用了 `source_type=\"rollback\"` 和 `source_key=\"rollback:<id>\"`。
+- 这个来源标识后面还能继续用于前端展示、筛选和 reviewer 关联。
+
+### 4. resolve 仍然是当前第一版里最薄弱的人工节点
+- 现在 rollback 可以创建、阻塞、聚焦、列出，也能在 resolve 时归档自动生成的 rollback 项并恢复频道焦点。
+- 但 resolve 还没有直接绑定“上游 reviewer 已通过”的事实来源，仍然依赖显式 API 调用。
+- 这会是下一步最值得补齐的闭环缺口。
+
+### 5. snapshot 层已经可以稳定承载 rollback summary，不必急着先做前端大改
+- 这次把 `rollback_requests` 和 `rollback_summary` 直接注入 snapshot。
+- 说明我们后续可以先让前端按需消费已有字段，而不需要倒逼后端再补一层专门查询接口。
+- 对当前阶段来说，这能让迭代节奏保持在“先打通后端闭环，再逐步补 UI”。

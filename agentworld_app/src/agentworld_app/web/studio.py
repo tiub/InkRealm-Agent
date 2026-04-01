@@ -13,6 +13,7 @@ from agentflow import PacketType, get_chain_packets
 
 from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_packet, wait_for_next_normal_reply
 from ..config import AppConfig
+from ..domain.room_services import room_stage_rank
 from ..domain.workflow import WorkflowState, room_gate_summary, workflow_room_stage, workflow_stage_rank
 from ..runtime.agents import resolve_agent_runtime_config
 from ..runtime.workspace_factory import NovelRuntime, build_runtime
@@ -100,11 +101,29 @@ class AgentWorldStudio:
             self._sessions[project_id] = new_session
             return new_session
 
+    def _ensure_session_has_processor(self, project_id: str, session: ProjectSession, processor_name: str) -> ProjectSession:
+        if session.runtime.workspace.get_processor(processor_name) is not None:
+            return session
+
+        with self._lock:
+            current = self._sessions.get(project_id)
+            if current is session:
+                session.runtime.workspace.close()
+                self._sessions.pop(project_id, None)
+
+        refreshed = self._get_or_create_session(project_id)
+        if refreshed.runtime.workspace.get_processor(processor_name) is None:
+            raise RuntimeError(f"Target processor is not available in runtime: {processor_name}")
+        return refreshed
+
     def _workflow(self, project_id: str) -> WorkflowState:
         return self.backend.services.compute_workflow(project_id)
 
     def _room_workflows(self, project_id: str) -> dict[str, WorkflowState]:
         return self.backend.services.compute_room_workflows(project_id)
+
+    def _rollback_focus_stage(self, project_id: str) -> str | None:
+        return self.backend.services.rollback_request_service.focus_room_stage(project_id)
 
     def _resolve_room_stage(self, project_id: str, room_stage: str | None = None) -> str:
         if room_stage:
@@ -357,6 +376,7 @@ class AgentWorldStudio:
             if relay_target is None or relay_target == current_target or relay_target in visited_targets:
                 break
 
+            session = self._ensure_session_has_processor(project_id, session, relay_target)
             previous_count = count_normal_packets(session.runtime, chain_id, [relay_target])
             relay_request = self._build_internal_message(
                 project_id,
@@ -384,7 +404,7 @@ class AgentWorldStudio:
             current_target = relay_target
             visited_targets.add(relay_target)
 
-        return current_packet
+        return current_packet, session
 
     def _extract_stage_advance(self, runtime: NovelRuntime, chain_id: str, previous_packet_ids: set[str]) -> dict | None:
         for packet in get_chain_packets(runtime.workspace, chain_id):
@@ -422,14 +442,19 @@ class AgentWorldStudio:
             "missing_items": list(payload.get("missing_items") or []),
             "checked_at": datetime.now().isoformat(),
         }
+        effective_stage = next_stage if payload.get("allowed") else current_stage
+        rollback_focus_stage = self._rollback_focus_stage(project_id)
+        if rollback_focus_stage:
+            effective_stage = rollback_focus_stage
         self.backend.services.workflow_state_service.upsert(
             project_id,
             workflow,
-            active_room_stage=next_stage if payload.get("allowed") else current_stage,
+            active_room_stage=effective_stage,
             metadata={"stage_advance": payload, "room_stage_reviews": room_stage_reviews},
         )
-        self.backend.services.room_thread_service.ensure_thread(room)
-        return next_stage if payload.get("allowed") else current_stage
+        focused_room = self.backend.services.room_service.get_room_by_stage(project_id, effective_stage) or room
+        self.backend.services.room_thread_service.ensure_thread(focused_room)
+        return effective_stage
 
     def _send_message_sync(
         self,
@@ -481,7 +506,7 @@ class AgentWorldStudio:
             sender_prefixes=[target_processor],
             max_total_timeout=max(timeout * 2, timeout + 20.0),
         )
-        reply_packet = self._follow_agent_mentions(
+        reply_packet, session = self._follow_agent_mentions(
             session=session,
             project_id=project_id,
             stage=stage,
@@ -492,6 +517,7 @@ class AgentWorldStudio:
             acceptance_item_id=resolved_acceptance_item_id,
         )
         reply = str(reply_packet.content)
+        session = self._get_or_create_session(project_id)
         active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id)
         stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
@@ -981,6 +1007,22 @@ class AgentWorldStudio:
         )
         return persisted.to_dict()
 
+    def _heartbeat_background_job(self, job_id: str) -> None:
+        current = self.backend.services.background_job_service.get(job_id)
+        if current is None or current.status != "running":
+            return
+        self.backend.services.background_job_service.upsert(
+            job_id=current.job_id,
+            project_id=current.project_id,
+            kind=current.kind,
+            chain_id=current.chain_id,
+            status=current.status,
+            payload=current.payload,
+            result=current.result,
+            steps=current.steps,
+            error=current.error,
+        )
+
     def list_projects(self) -> list[dict]:
         return [project.to_dict() for project in self.backend.list_projects()]
 
@@ -1167,6 +1209,15 @@ class AgentWorldStudio:
         )
 
         def worker() -> None:
+            heartbeat_stop = threading.Event()
+
+            def heartbeat() -> None:
+                while not heartbeat_stop.wait(10.0):
+                    self._heartbeat_background_job(job_id)
+
+            heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
+            heartbeat_thread.start()
+
             def should_stop() -> bool:
                 current = self.backend.services.background_job_service.get(job_id)
                 if current is None:
@@ -1253,6 +1304,8 @@ class AgentWorldStudio:
                     metrics=existing_metrics,
                     error=str(exc),
                 )
+            finally:
+                heartbeat_stop.set()
 
         threading.Thread(target=worker, daemon=True).start()
         return self.get_auto_run_job(job_id)
@@ -1315,6 +1368,75 @@ class AgentWorldStudio:
         return {
             "rooms": [self._snapshot_builder._serialize_room(project_id, room) for room in rooms],
             "snapshot": self.get_snapshot(project_id),
+        }
+
+    def list_rollback_requests(self, project_id: str) -> dict:
+        requests = self.backend.services.rollback_request_service.list_project_requests(project_id, include_archived=False)
+        summary = self.backend.services.rollback_request_service.summarize_project_requests(project_id)
+        return {
+            "rollback_requests": [request.to_dict() for request in requests],
+            "rollback_summary": summary,
+        }
+
+    def create_rollback_request(
+        self,
+        *,
+        project_id: str,
+        source_room_stage: str,
+        target_room_stage: str,
+        severity: str,
+        reason: str,
+        expected_fix: str = "",
+        source_acceptance_item_id: str | None = None,
+        target_acceptance_item_id: str | None = None,
+        source_chain_id: str | None = None,
+        source_packet_id: str | None = None,
+    ) -> dict:
+        request = self.backend.services.rollback_request_service.create_request(
+            project_id=project_id,
+            source_room_stage=source_room_stage,
+            target_room_stage=target_room_stage,
+            severity=severity,
+            reason=reason,
+            expected_fix=expected_fix,
+            source_acceptance_item_id=source_acceptance_item_id,
+            target_acceptance_item_id=target_acceptance_item_id,
+            source_chain_id=source_chain_id,
+            source_packet_id=source_packet_id,
+        )
+        workflow = self._workflow(project_id)
+        focus_stage = request.target_room_stage if request.severity == "hard" else self._resolve_room_stage(project_id)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=focus_stage)
+        return {
+            "rollback_request": request.to_dict(),
+            "snapshot": self.get_snapshot(project_id, room_stage=focus_stage),
+        }
+
+    def resolve_rollback_request(
+        self,
+        *,
+        project_id: str,
+        rollback_id: str,
+        resolution_note: str = "",
+    ) -> dict:
+        existing = self.backend.services.rollback_request_service.get(rollback_id)
+        if existing is None or existing.project_id != project_id:
+            raise ValueError(f"Unknown rollback request for project: {rollback_id}")
+        request = self.backend.services.rollback_request_service.resolve_request(
+            rollback_id,
+            resolution_note=resolution_note,
+        )
+        workflow = self._workflow(project_id)
+        focus_stage = self._rollback_focus_stage(project_id)
+        if focus_stage is None and existing.severity == "hard":
+            focus_stage = existing.source_room_stage
+        if focus_stage is None:
+            persisted = self.backend.services.workflow_state_service.get(project_id)
+            focus_stage = persisted.active_room_stage if persisted is not None else workflow_room_stage(workflow)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=focus_stage)
+        return {
+            "rollback_request": request.to_dict(),
+            "snapshot": self.get_snapshot(project_id, room_stage=focus_stage),
         }
 
     def create_acceptance_item(
@@ -1430,10 +1552,18 @@ class AgentWorldStudio:
         return {"agent": agent.to_dict(), "snapshot": self.get_snapshot(project_id)}
 
     def activate_room(self, project_id: str, stage: str) -> dict:
-        room, _ = self._ensure_room_thread(project_id, stage)
+        blocking_stage = self._rollback_focus_stage(project_id)
+        effective_stage = stage
+        if blocking_stage and blocking_stage != stage and room_stage_rank(stage) >= room_stage_rank(blocking_stage):
+            effective_stage = blocking_stage
+        room, _ = self._ensure_room_thread(project_id, effective_stage)
         workflow = self._workflow(project_id)
-        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=stage)
-        return {"stage": stage, "snapshot": self.get_snapshot(project_id, room_stage=room.stage)}
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=effective_stage)
+        return {
+            "stage": effective_stage,
+            "blocked_by_rollback": effective_stage != stage,
+            "snapshot": self.get_snapshot(project_id, room_stage=room.stage),
+        }
 
     def get_status(self) -> dict:
         env_path = self.config.env_path.resolve() if isinstance(self.config.env_path, Path) else self.config.env_path
@@ -1535,6 +1665,15 @@ class AgentWorldStudio:
         )
 
         def worker() -> None:
+            heartbeat_stop = threading.Event()
+
+            def heartbeat() -> None:
+                while not heartbeat_stop.wait(10.0):
+                    self._heartbeat_background_job(job_id)
+
+            heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
+            heartbeat_thread.start()
+
             try:
                 result = self._send_message_sync(
                     project_id=project_id,
@@ -1575,6 +1714,8 @@ class AgentWorldStudio:
                     steps=[],
                     error=str(exc),
                 )
+            finally:
+                heartbeat_stop.set()
 
         threading.Thread(target=worker, daemon=True).start()
         return self.get_chat_job(job_id)

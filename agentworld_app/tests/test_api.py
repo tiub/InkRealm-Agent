@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT.parent))
 
 from agentflow import InfoPacket, LLMConfig, PacketType
-from agentflow.llm.base import BaseLLM, LLMResponse
+from agentflow.llm.base import BaseLLM, LLMResponse, ToolCall
 from agentworld_app.config import AppConfig
 from agentworld_app.web import create_app
 
@@ -73,6 +73,92 @@ def build_scripted_llm_factory(scripted_responses: dict[str, str]):
     return factory
 
 
+class ToolCallingAgentLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"tooling-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "world_spirit_agent":
+            if "[Tool Result] list_project_agents" in last_message:
+                return LLMResponse(content="工具已完成。", finish_reason="stop")
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[ToolCall(id="list-project-agents-1", name="list_project_agents", arguments={})],
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def tool_calling_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return ToolCallingAgentLLM(agent_name)
+
+
+class EnsureSpecialistRelayLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"relay-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "world_spirit_agent":
+            if "[Tool Result] ensure_specialist_agent" in last_message:
+                return LLMResponse(
+                    content="@historical_consultant_agent 请先给出三条历史约束，再说明你会优先核对哪些设定。",
+                    finish_reason="stop",
+                )
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall(
+                        id="ensure-specialist-1",
+                        name="ensure_specialist_agent",
+                        arguments={
+                            "room_stage": "stage1_world",
+                            "request": "需要历史考据与制度边界校验，请补一位历史顾问。",
+                            "expected_output_chars": 800,
+                            "force": True,
+                        },
+                    )
+                ],
+            )
+
+        if self.agent_name == "historical_consultant_agent":
+            return LLMResponse(
+                content="我是历史顾问，我会先核对制度边界、时代顺序与人物关系，再给出三条不可违背的历史约束。",
+                finish_reason="stop",
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def ensure_specialist_relay_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return EnsureSpecialistRelayLLM(agent_name)
+
+
 def build_live_test_app(tmp_path: Path):
     return create_app(
         AppConfig.from_data_dir(
@@ -87,6 +173,24 @@ def build_scripted_test_app(tmp_path: Path, scripted_responses: dict[str, str]):
         AppConfig.from_data_dir(
             tmp_path / "agentworld-data",
             llm_factory=build_scripted_llm_factory(scripted_responses),
+        )
+    )
+
+
+def build_tool_calling_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=tool_calling_llm_factory,
+        )
+    )
+
+
+def build_ensure_specialist_relay_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=ensure_specialist_relay_llm_factory,
         )
     )
 
@@ -870,6 +974,35 @@ def test_owner_leading_mention_is_relayed_to_existing_room_member(tmp_path: Path
         assert assistant_messages.count("@historical_consultant_agent 请列出你当前可调用的工具，并说明你会先查什么。") == 1
 
 
+def test_owner_can_relay_to_specialist_created_during_same_request(tmp_path: Path):
+    app = build_ensure_specialist_relay_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请先找历史顾问一起补齐这轮世界设定。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"] == "我是历史顾问，我会先核对制度边界、时代顺序与人物关系，再给出三条不可违背的历史约束。"
+        assistant_messages = [
+            item["content"]
+            for item in payload["snapshot"]["conversation"]
+            if item["role"] == "assistant"
+        ]
+        assert "@historical_consultant_agent 请先给出三条历史约束，再说明你会优先核对哪些设定。" in assistant_messages
+        assert payload["snapshot"]["current_room"]["stage"] == "stage1_world"
+
+
 def test_duplicate_room_invite_is_idempotent(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -1009,6 +1142,105 @@ def test_owner_chinese_label_mention_is_relayed_to_existing_room_member(tmp_path
         )
         assistant_messages = [item["content"] for item in payload["snapshot"]["conversation"] if item["role"] == "assistant"]
         assert delegated_message in assistant_messages
+
+
+def test_rollover_handoff_is_not_used_as_visible_reply_or_break_mention_followup(tmp_path: Path):
+    app = build_scripted_test_app(
+        tmp_path,
+        {
+            "world_spirit_agent": "@历史顾问 请说明你当前能做什么。",
+            "historical_consultant_agent": "我是历史顾问，会先核对设定、角色与历史记录，再给出建议。",
+        },
+    )
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "historical_consultant_agent",
+                "label": "历史顾问",
+                "description": "负责历史资料校验与制度考据。",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        long_block = "设定背景补充。" * 600
+        for index in range(5):
+            packet = InfoPacket(
+                id=f"prefill-{index}",
+                sender_id="user",
+                parent_id=None,
+                chain_id=chain_id,
+                content=f"{index}:{long_block}",
+                type=PacketType.NORMAL,
+                timestamp=datetime.now() + timedelta(milliseconds=index),
+            )
+            session.runtime.workspace.info_manager.save(packet)
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请让历史顾问说明一下他现在能做什么。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"] == "我是历史顾问，会先核对设定、角色与历史记录，再给出建议。"
+        conversation_texts = [item["content"] for item in payload["snapshot"]["conversation"]]
+        assert "@历史顾问 请说明你当前能做什么。" in conversation_texts
+        assert "我是历史顾问，会先核对设定、角色与历史记录，再给出建议。" in conversation_texts
+        assert not any("[Rollover] Continue on chain" in item for item in conversation_texts)
+
+
+def test_tool_responses_are_not_duplicated_in_workspace_or_activity(tmp_path: Path):
+    app = build_tool_calling_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请先检查当前有哪些可用协作者。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["reply"] == "工具已完成。"
+
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        packets = session.runtime.workspace.info_manager.get_by_chain_id(chain_id)
+        tool_responses = [
+            packet
+            for packet in packets
+            if packet.type == PacketType.RESPONSE and packet.get_metadata("tool_name") == "list_project_agents"
+        ]
+        assert len(tool_responses) == 1
+
+        activity_hits = [item for item in payload["snapshot"]["activity"] if item["content"] == "list_project_agents completed"]
+        assert len(activity_hits) == 1
 
 
 def test_snapshot_hides_user_proxy_planning_reply_but_keeps_actual_user_proxy_message(tmp_path: Path):
@@ -1267,3 +1499,137 @@ def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):
         assert refreshed.status_code == 200
         refreshed_snapshot = refreshed.json()["snapshot"]
         assert refreshed_snapshot["current_room"]["stage"] == "stage1_world"
+
+
+def test_hard_rollback_request_focuses_upstream_room_and_generates_acceptance_item(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_item = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage3_director",
+                "title": "Director pass found a world gap",
+                "supplemental_content": "Director feedback depends on a missing world rule.",
+                "expected_result": "Clarify the upstream world rule before continuing.",
+                "discussion_direction": "Send this back to the world room.",
+                "acceptance_criteria": ["World rule must be explicit."],
+            },
+        )
+        assert created_item.status_code == 200
+        source_item_id = created_item.json()["item"]["item_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/rollback-requests",
+            json={
+                "source_room_stage": "stage3_director",
+                "target_room_stage": "stage1_world",
+                "severity": "hard",
+                "reason": "World rules are still ambiguous.",
+                "expected_fix": "Define the missing rule and update the canon-facing guidance.",
+                "source_acceptance_item_id": source_item_id,
+                "source_chain_id": chain_id,
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        rollback_request = payload["rollback_request"]
+
+        assert rollback_request["severity"] == "hard"
+        assert rollback_request["status"] == "open"
+        assert rollback_request["source_room_stage"] == "stage3_director"
+        assert rollback_request["target_room_stage"] == "stage1_world"
+        assert rollback_request["target_acceptance_item_id"]
+
+        snapshot = payload["snapshot"]
+        assert snapshot["current_room"]["stage"] == "stage1_world"
+        assert snapshot["rollback_summary"]["blocking_target_room_stage"] == "stage1_world"
+        assert snapshot["workflow"]["rollback_summary"]["open_hard"] == 1
+        assert snapshot["workflow"]["can_generate_chapter"] is False
+
+        rollback_items = [
+            item
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == rollback_request["target_acceptance_item_id"]
+        ]
+        assert len(rollback_items) == 1
+        assert rollback_items[0]["source_type"] == "rollback"
+        assert rollback_items[0]["status"] == "pending"
+        assert rollback_items[0]["is_current"] is True
+
+        activate = client.post(
+            f"/api/projects/{project_id}/activate-room",
+            json={"stage": "stage3_director"},
+        )
+        assert activate.status_code == 200
+        assert activate.json()["blocked_by_rollback"] is True
+        assert activate.json()["stage"] == "stage1_world"
+
+        latest = client.get(f"/api/projects/{project_id}")
+        assert latest.status_code == 200
+        assert latest.json()["snapshot"]["current_room"]["stage"] == "stage1_world"
+
+
+def test_resolving_hard_rollback_unblocks_focus_and_archives_generated_item(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created_item = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage3_director",
+                "title": "Director pass found another gap",
+                "supplemental_content": "The upstream room needs another pass.",
+                "expected_result": "Add the missing world constraint.",
+                "discussion_direction": "Pause the director room until upstream is fixed.",
+                "acceptance_criteria": ["Constraint is documented."],
+            },
+        )
+        assert created_item.status_code == 200
+        source_item_id = created_item.json()["item"]["item_id"]
+
+        created_rollback = client.post(
+            f"/api/projects/{project_id}/rollback-requests",
+            json={
+                "source_room_stage": "stage3_director",
+                "target_room_stage": "stage1_world",
+                "severity": "hard",
+                "reason": "The upstream rule is still missing.",
+                "expected_fix": "Document the rule and align the upstream checklist.",
+                "source_acceptance_item_id": source_item_id,
+            },
+        )
+        assert created_rollback.status_code == 200
+        rollback_request = created_rollback.json()["rollback_request"]
+
+        resolved = client.post(
+            f"/api/projects/{project_id}/rollback-requests/{rollback_request['rollback_id']}/resolve",
+            json={"resolution_note": "Upstream fix was accepted."},
+        )
+        assert resolved.status_code == 200
+        payload = resolved.json()
+
+        assert payload["rollback_request"]["status"] == "resolved"
+        assert payload["rollback_request"]["resolution_note"] == "Upstream fix was accepted."
+        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+        assert payload["snapshot"]["rollback_summary"]["open_hard"] == 0
+        assert payload["snapshot"]["workflow"]["rollback_summary"]["blocking_target_room_stage"] is None
+
+        rollback_items = [
+            item
+            for item in payload["snapshot"]["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == rollback_request["target_acceptance_item_id"]
+        ]
+        assert len(rollback_items) == 1
+        assert rollback_items[0]["status"] == "archived"
+
+        latest = client.get(f"/api/projects/{project_id}")
+        assert latest.status_code == 200
+        assert latest.json()["snapshot"]["current_room"]["stage"] == "stage3_director"

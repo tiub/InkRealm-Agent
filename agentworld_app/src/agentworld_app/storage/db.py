@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 class AgentWorldDatabase:
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -302,6 +302,32 @@ class AgentWorldDatabase:
 
             CREATE INDEX IF NOT EXISTS idx_background_jobs_project_kind
             ON background_jobs(project_id, kind, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS rollback_requests (
+                rollback_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                source_room_stage TEXT NOT NULL,
+                target_room_stage TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                expected_fix TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                source_acceptance_item_id TEXT,
+                target_acceptance_item_id TEXT,
+                source_chain_id TEXT,
+                source_packet_id TEXT,
+                resolution_note TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rollback_requests_project_status
+            ON rollback_requests(project_id, status, severity, updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_rollback_requests_target_stage
+            ON rollback_requests(project_id, target_room_stage, status, updated_at DESC);
             """
         )
 
@@ -314,6 +340,9 @@ class AgentWorldDatabase:
             version = 2
         if version < 3:
             self._migrate_to_v3()
+            version = 3
+        if version < 4:
+            self._migrate_to_v4()
 
     def _migrate_to_v2(self) -> None:
         self._ensure_column("rooms", "description", "TEXT NOT NULL DEFAULT ''")
@@ -326,6 +355,9 @@ class AgentWorldDatabase:
     def _migrate_to_v3(self) -> None:
         self._ensure_column("rooms", "sort_order", "INTEGER NOT NULL DEFAULT 0")
         self._backfill_room_sort_order()
+        self._create_base_schema()
+
+    def _migrate_to_v4(self) -> None:
         self._create_base_schema()
 
     def _backfill_room_sort_order(self) -> None:

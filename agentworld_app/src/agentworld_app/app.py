@@ -20,6 +20,7 @@ from .domain.room_services import RoomThreadService, RoomService, WorkflowStateS
 from .domain.services import (
     AcceptanceChecklistService,
     BackgroundJobService,
+    RollbackRequestService,
     ServiceContainer,
 )
 from .runtime.workspace_factory import NovelRuntime, build_runtime
@@ -38,6 +39,7 @@ from .storage.repositories import (
     ProjectRepository,
     RoomMemberRepository,
     RoomRepository,
+    RollbackRequestRepository,
     RoomThreadRepository,
     WorkflowStateRepository,
 )
@@ -63,9 +65,17 @@ class AgentWorldBackend:
         acceptance_item_repo = AcceptanceItemRepository(self.database)
         acceptance_item_result_repo = AcceptanceItemResultRepository(self.database)
         background_job_repo = BackgroundJobRepository(self.database)
+        rollback_request_repo = RollbackRequestRepository(self.database)
 
         agent_registry_service = AgentRegistryService(agent_repo)
         room_service = RoomService(room_repo, room_member_repo, agent_registry_service)
+        workflow_state_service = WorkflowStateService(workflow_state_repo)
+        room_thread_service = RoomThreadService(room_thread_repo)
+        acceptance_checklist_service = AcceptanceChecklistService(
+            acceptance_item_repo,
+            acceptance_item_result_repo,
+            room_service,
+        )
 
         self.services = ServiceContainer(
             project_service=ProjectService(project_repo),
@@ -77,14 +87,15 @@ class AgentWorldBackend:
             agent_registry_service=agent_registry_service,
             agent_evaluation_service=AgentEvaluationService(agent_evaluation_repo, agent_registry_service),
             room_service=room_service,
-            workflow_state_service=WorkflowStateService(workflow_state_repo),
-            room_thread_service=RoomThreadService(room_thread_repo),
-            acceptance_checklist_service=AcceptanceChecklistService(
-                acceptance_item_repo,
-                acceptance_item_result_repo,
-                room_service,
-            ),
+            workflow_state_service=workflow_state_service,
+            room_thread_service=room_thread_service,
+            acceptance_checklist_service=acceptance_checklist_service,
             background_job_service=BackgroundJobService(background_job_repo),
+            rollback_request_service=RollbackRequestService(
+                rollback_request_repo,
+                room_service,
+                acceptance_checklist_service,
+            ),
         )
 
     def create_project(self, title: str, genre: str, premise: str):
@@ -141,6 +152,13 @@ def _is_visible_normal(packet: InfoPacket) -> bool:
     if packet.type != PacketType.NORMAL:
         return False
     if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
+        return False
+    hidden_from_snapshot = bool(packet.get_metadata("hidden_from_snapshot"))
+    target_processor = packet.get_metadata("target_processor")
+    sender_id = str(packet.sender_id)
+    if hidden_from_snapshot and (not isinstance(target_processor, str) or not sender_id.startswith(target_processor)):
+        return False
+    if packet.get_metadata("rollover_handoff"):
         return False
     return True
 

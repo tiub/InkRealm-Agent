@@ -135,7 +135,7 @@
 
 ## 2026-04-01 Mention Suggestions And Chinese Mentions
 - Added composer mention suggestions for current room members; typing `@` now opens a selectable list in the channel composer.
-- Mention insertion now prefers Chinese display labels, so users can directly send mentions like `@��ʷ����` instead of only English agent ids.
+- Mention insertion now prefers Chinese display labels, so users can directly send mentions like `@????` instead of only English agent ids.
 - Extended backend mention resolution to support Chinese display labels while keeping English agent-name mentions working.
 - Updated snapshot available mention text to prefer display-name mentions.
 - Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `31 passed`; `npm run build` -> success.
@@ -146,3 +146,50 @@
 - Made `GET /api/projects/{project_id}?room_stage=...` read-only for `active_room_stage`, so previewing another room does not mutate persisted channel selection.
 - Added regression coverage in `agentworld_app/tests/test_api.py` for the read-only room snapshot behavior.
 - Verification: `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `25 passed`; `python -m pytest d:\V2\agentworld_app\tests -q` -> `32 passed`; `npm run build` -> success.
+
+## 2026-04-01 Uncommitted Progress: Relay Robustness, Snapshot Cleanup, And Job Heartbeats
+
+### Completed
+- Tightened snapshot visibility rules in `agentworld_app/src/agentworld_app/app.py` and `agentworld_app/src/agentworld_app/web/snapshot_builder.py` so `hidden_from_snapshot` packets are only shown to the intended processor path, and internal `[Rollover] Continue on chain ...` handoff text no longer leaks into visible conversation.
+- Updated `agentworld_app/src/agentworld_app/web/studio.py` so owner relay can continue after `ensure_specialist_agent` creates a new specialist during the same request by refreshing the runtime session when the target processor was not present in the older session.
+- Added lightweight background-job heartbeats for chat and auto-run workers in `agentworld_app/src/agentworld_app/web/studio.py`, reducing the chance that long-running jobs appear stalled in the UI while work is still in progress.
+- Reordered shared processor registration in `agentworld_app/src/agentworld_app/runtime/workspace_factory.py` so callback wrapping happens before persistence, avoiding duplicate tool-response packets in workspace history and activity feeds.
+- Added regression coverage in `agentworld_app/tests/test_api.py` for same-request specialist relay, rollover handoff invisibility, and duplicate tool-response prevention.
+- Updated `react/src/components/ChannelDiscussion.tsx` to split `<think>...</think>` / `[reasoning]...[/reasoning]` segments into collapsible thinking cards instead of rendering them as a single flat message block.
+- Rebuilt the frontend bundle and refreshed `agentworld_app/src/agentworld_app/web/static/index.html` to point at the new generated assets.
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `28 passed`
+- `npm run build` -> success; generated `index-BjpTlU5v.js` and `index-DJ3J-gJ0.css`
+
+### Notes
+- This batch improves relay / rollover robustness and UI clarity, but it does not yet implement the structured rollback entity, blocking levels, or upstream re-open flow defined in 阶段 4.
+- 阶段 4 should therefore be treated as `in_progress` rather than complete: groundwork is moving forward, but the formal “阶段打回” model is still missing.
+
+### Next
+- Decide whether to continue directly into the structured rollback record and recovery flow, or first land this robustness batch as a separate checkpoint commit.
+- When resuming 阶段 4, anchor the next code slice around a first-class rollback request model instead of extending rollover-only behavior further.
+
+## 2026-04-01 Stage 4 Slice: Structured Rollback Requests
+
+### Completed
+- Added a first-class `rollback_requests` persistence model through `agentworld_app/src/agentworld_app/domain/models.py`, `agentworld_app/src/agentworld_app/storage/db.py`, and `agentworld_app/src/agentworld_app/storage/repositories.py`.
+- Added `RollbackRequestService` in `agentworld_app/src/agentworld_app/domain/rollback_services.py` and wired it into `ServiceContainer` / backend bootstrap so rollback state participates in workflow focus decisions.
+- Implemented API schemas and endpoints in `agentworld_app/src/agentworld_app/web/schemas.py` and `agentworld_app/src/agentworld_app/web/api.py` for creating, listing, and resolving rollback requests.
+- Updated `agentworld_app/src/agentworld_app/web/studio.py` so hard rollback requests immediately refocus the project on the upstream target room, block downstream room activation, and keep stage-advance decisions pinned to the rollback focus while blockers remain open.
+- Added rollback-aware snapshot data in `agentworld_app/src/agentworld_app/web/snapshot_builder.py`, including `rollback_requests`, `rollback_summary`, and workflow-level rollback blocking hints.
+- Extended `agentworld_app/src/agentworld_app/domain/acceptance_services.py` so rollback creation auto-generates an upstream acceptance item with `source_type=\"rollback\"`; resolving the rollback auto-archives that generated item when it was created by the rollback flow itself.
+- Added end-to-end API coverage in `agentworld_app/tests/test_api.py` for creating hard rollback requests, upstream focus enforcement, downstream activation blocking, and rollback resolution recovery.
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `30 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `37 passed`
+- `npm run build` -> success; generated `index-BjpTlU5v.js` and `index-DJ3J-gJ0.css`
+
+### Notes
+- This slice intentionally stops short of reviewer-driven automatic recovery. Resolution is explicit through the rollback API, and only auto-generated rollback acceptance items are archived automatically on resolve.
+- The remaining stage-4 gap is the tighter coupling between upstream reviewer pass/fail signals and downstream resume rules, plus richer rollback presentation in the frontend.
+
+### Next
+- Connect rollback resolution more tightly to acceptance reviewer results so “upstream fixed and reviewer passed” can close the loop without a separate manual resolve step.
+- Decide whether rollback requests should also be created from runtime tools / agent actions, instead of only through the web API surface.
