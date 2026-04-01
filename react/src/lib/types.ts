@@ -176,10 +176,25 @@ export interface AgentProfile {
   status: string;
   system_prompt: string | null;
   effective_system_prompt?: string | null;
+  prompt_patch?: string | null;
+  prompt_patch_source?: string | null;
+  prompt_patch_updated_at?: string | null;
+  governance_signals?: AgentGovernanceSignals | null;
+  governance_signals_updated_at?: string | null;
   permissions?: AgentPermissionProfile | null;
   metadata: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export interface AgentGovernanceSignals {
+  source?: string;
+  target_agent_name?: string;
+  target_room_stages?: string[];
+  packet_scan_count?: number;
+  relevant_packet_count?: number;
+  tool_calls?: Record<string, number>;
+  negative_outcomes?: Record<string, number>;
 }
 
 export interface AgentPermissionResource {

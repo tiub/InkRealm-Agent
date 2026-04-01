@@ -60,6 +60,7 @@ import {
 } from "@/lib/rollback-ui";
 import { artifactDisplayName, formatDate } from "@/lib/story";
 import type {
+  AgentGovernanceSignals,
   AgentPermissionProfile,
   AgentPermissionResource,
   AgentProfile,
@@ -535,6 +536,91 @@ function resolveAgentPermissions(agent: AgentProfile | null): AgentPermissionPro
     file_access_scope: agent.permissions.file_access_scope ?? [],
   };
 }
+
+function readAgentMetadataValue(agent: AgentProfile | null, key: string): unknown {
+  if (!agent?.metadata || typeof agent.metadata !== "object") {
+    return null;
+  }
+  return agent.metadata[key];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeGovernanceCountMap(value: unknown): Record<string, number> {
+  if (!isRecord(value)) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(value)
+      .map(([key, raw]) => [key, Number(raw)])
+      .filter((entry): entry is [string, number] => Number.isFinite(entry[1]))
+  );
+}
+
+function resolveAgentPromptPatch(agent: AgentProfile | null): {
+  text: string | null;
+  source: string | null;
+  updatedAt: string | null;
+} {
+  const metadataPatch = readAgentMetadataValue(agent, "prompt_patch");
+  const metadataSource = readAgentMetadataValue(agent, "prompt_patch_source");
+  const metadataUpdatedAt = readAgentMetadataValue(agent, "prompt_patch_updated_at");
+  return {
+    text:
+      typeof agent?.prompt_patch === "string"
+        ? agent.prompt_patch
+        : typeof metadataPatch === "string"
+          ? metadataPatch
+          : null,
+    source:
+      typeof agent?.prompt_patch_source === "string"
+        ? agent.prompt_patch_source
+        : typeof metadataSource === "string"
+          ? metadataSource
+          : null,
+    updatedAt:
+      typeof agent?.prompt_patch_updated_at === "string"
+        ? agent.prompt_patch_updated_at
+        : typeof metadataUpdatedAt === "string"
+          ? metadataUpdatedAt
+          : null,
+  };
+}
+
+function resolveAgentGovernanceSignals(agent: AgentProfile | null): AgentGovernanceSignals | null {
+  const candidate = agent?.governance_signals ?? readAgentMetadataValue(agent, "last_governance_signals");
+  if (!isRecord(candidate)) {
+    return null;
+  }
+  return {
+    source: typeof candidate.source === "string" ? candidate.source : undefined,
+    target_agent_name: typeof candidate.target_agent_name === "string" ? candidate.target_agent_name : undefined,
+    target_room_stages: Array.isArray(candidate.target_room_stages)
+      ? candidate.target_room_stages.filter((item): item is string => typeof item === "string")
+      : [],
+    packet_scan_count: typeof candidate.packet_scan_count === "number" ? candidate.packet_scan_count : undefined,
+    relevant_packet_count:
+      typeof candidate.relevant_packet_count === "number" ? candidate.relevant_packet_count : undefined,
+    tool_calls: normalizeGovernanceCountMap(candidate.tool_calls),
+    negative_outcomes: normalizeGovernanceCountMap(candidate.negative_outcomes),
+  };
+}
+
+const GOVERNANCE_TOOL_LABELS: Record<string, string> = {
+  list_project_agents: "查看现有协作者",
+  ensure_specialist_agent: "补专用协作者",
+  create_project_agent: "新建协作者",
+  invite_agent_to_room: "邀请进频道",
+};
+
+const GOVERNANCE_OUTCOME_LABELS: Record<string, string> = {
+  review_rejected: "review 未通过",
+  stage_advance_blocked: "阶段推进被拦",
+  rollback_received_total: "收到 rollback",
+  rollback_received_open: "当前未收口 rollback",
+};
 
 type DetailItem =
   | {
@@ -1427,6 +1513,22 @@ const ChannelDiscussion = ({
     [acceptanceItemsByRoom, acceptanceSummaryByRoom, snapshot.rooms]
   );
   const selectedAgentPermissions = selectedAgent ? resolveAgentPermissions(selectedAgent) : FALLBACK_AGENT_PERMISSIONS;
+  const selectedAgentPromptPatch = selectedAgent ? resolveAgentPromptPatch(selectedAgent) : { text: null, source: null, updatedAt: null };
+  const selectedAgentGovernanceSignals = selectedAgent ? resolveAgentGovernanceSignals(selectedAgent) : null;
+  const selectedAgentGovernanceUpdatedAt =
+    typeof selectedAgent?.governance_signals_updated_at === "string"
+      ? selectedAgent.governance_signals_updated_at
+      : typeof readAgentMetadataValue(selectedAgent, "last_governance_signals_at") === "string"
+        ? (readAgentMetadataValue(selectedAgent, "last_governance_signals_at") as string)
+        : null;
+  const selectedAgentGovernanceToolEntries = useMemo(
+    () => Object.entries(selectedAgentGovernanceSignals?.tool_calls ?? {}).filter((entry) => entry[1] > 0),
+    [selectedAgentGovernanceSignals]
+  );
+  const selectedAgentGovernanceOutcomeEntries = useMemo(
+    () => Object.entries(selectedAgentGovernanceSignals?.negative_outcomes ?? {}).filter((entry) => entry[1] > 0),
+    [selectedAgentGovernanceSignals]
+  );
   const promptSuggestions = stageSuggestions[roomStage] ?? stageSuggestions.stage1_world;
   const stageLabel = stageNames[roomStage] ?? roomStage;
   const recommendedAction = buildRoomRecommendedAction(
@@ -4116,6 +4218,23 @@ const ChannelDiscussion = ({
                     </div>
                   </div>
 
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">项目优化补丁</div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentPromptPatch.source ? (
+                          <Badge variant="outline">{selectedAgentPromptPatch.source}</Badge>
+                        ) : null}
+                        {selectedAgentPromptPatch.updatedAt ? (
+                          <Badge variant="outline">{formatDate(selectedAgentPromptPatch.updatedAt)}</Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="mt-3 max-h-[20vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                      {selectedAgentPromptPatch.text?.trim() || "当前还没有记录项目级优化补丁。"}
+                    </div>
+                  </div>
+
                   <div className="grid gap-4 md:grid-cols-2">
                     <div className="rounded-[22px] border border-border bg-white p-4">
                       <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">可访问资料</div>
@@ -4155,6 +4274,79 @@ const ChannelDiscussion = ({
                 </div>
 
                 <div className="space-y-4">
+                  <div className="rounded-[22px] border border-border bg-white p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">协作治理信号</div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentGovernanceSignals?.source ? (
+                          <Badge variant="outline">{selectedAgentGovernanceSignals.source}</Badge>
+                        ) : null}
+                        {selectedAgentGovernanceUpdatedAt ? (
+                          <Badge variant="outline">{formatDate(selectedAgentGovernanceUpdatedAt)}</Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                    {selectedAgentGovernanceSignals ? (
+                      <div className="mt-3 space-y-3">
+                        <div className="flex flex-wrap gap-2">
+                          {selectedAgentGovernanceSignals.target_room_stages?.length ? (
+                            selectedAgentGovernanceSignals.target_room_stages.map((stage) => (
+                              <Badge key={stage} variant="outline">
+                                {stageNames[stage] ?? stage}
+                              </Badge>
+                            ))
+                          ) : (
+                            <span className="text-xs text-muted-foreground">当前还没有绑定的治理频道信号。</span>
+                          )}
+                        </div>
+                        <div className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                            协作动作
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {selectedAgentGovernanceToolEntries.length ? (
+                              selectedAgentGovernanceToolEntries.map(([tool, count]) => (
+                                <Badge key={tool} variant="outline">
+                                  {(GOVERNANCE_TOOL_LABELS[tool] ?? tool) + ` ${count}`}
+                                </Badge>
+                              ))
+                            ) : (
+                              <span className="text-xs text-muted-foreground">当前还没有采到显式协作动作。</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                            风险结果
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {selectedAgentGovernanceOutcomeEntries.length ? (
+                              selectedAgentGovernanceOutcomeEntries.map(([key, count]) => (
+                                <Badge key={key} variant="outline">
+                                  {(GOVERNANCE_OUTCOME_LABELS[key] ?? key) + ` ${count}`}
+                                </Badge>
+                              ))
+                            ) : (
+                              <span className="text-xs text-muted-foreground">当前还没有采到负向治理结果。</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                          {typeof selectedAgentGovernanceSignals.packet_scan_count === "number" ? (
+                            <Badge variant="outline">扫描包 {selectedAgentGovernanceSignals.packet_scan_count}</Badge>
+                          ) : null}
+                          {typeof selectedAgentGovernanceSignals.relevant_packet_count === "number" ? (
+                            <Badge variant="outline">相关包 {selectedAgentGovernanceSignals.relevant_packet_count}</Badge>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                        当前还没有记录这位 Agent 的协作治理信号。
+                      </div>
+                    )}
+                  </div>
+
                   <div className="rounded-[22px] border border-border bg-white p-4">
                     <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">可调用工具</div>
                     <div className="mt-3 flex flex-wrap gap-2">

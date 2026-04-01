@@ -427,3 +427,30 @@
 - Builtin owner prompts remain file-based; optimization now adds a project patch layer rather than replacing the baseline prompt source.
 - The current governance signal set is intentionally small: staffing-related tool usage, review rejections, blocked stage advances, and rollback count by owner room.
 - This is the first Stage 5 delivery slice, not the full optimization loop.
+
+## 2026-04-01 Stage 5 Slice: Governance Signal Visibility
+
+### Completed
+- Updated `agentworld_app/src/agentworld_app/web/snapshot_builder.py` so agent snapshot payloads now expose prompt-patch metadata and normalized governance-signal data.
+- Updated `react/src/lib/types.ts` and `react/src/components/ChannelDiscussion.tsx` so Agent 详情 now shows:
+- the latest project-level prompt patch
+- prompt patch source / timestamp
+- governance signal source / timestamp
+- summarized collaboration actions and negative outcomes
+- Updated `agentworld_app/tests/test_api.py` with a snapshot regression covering prompt patch and governance signal visibility.
+- Extended `react/src/components/ChannelDiscussion.rollback.test.tsx` so the rendered Agent 详情 path verifies the new prompt patch and governance signal sections.
+- Rebuilt frontend static assets:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-DriRi_t2.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-DPLzrSY5.css`
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "snapshot_owner_exposes_prompt_patch_and_governance_signals" -q` -> `1 passed`
+- `npx vitest run src/components/ChannelDiscussion.rollback.test.tsx` in `d:\V2\react` -> `3 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `47 passed`
+- `npm run test` in `d:\V2\react` -> `8 passed`
+- `npm run lint` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success
+
+### Notes
+- The visibility slice intentionally reuses the already stored agent metadata rather than introducing a new API family.
+- Vite still reports the existing large-chunk warning on build; this remains a maintenance/perf follow-up, not a correctness blocker.

@@ -380,3 +380,21 @@
 - Some governance problems are not best inferred from tool calls alone.
 - Counting rollback requests by the owner's room stage gives a direct project-level signal that downstream work is still sending issues back upstream.
 - This complements the packet-history signals without needing additional agent prompting changes first.
+
+## 2026-04-01 Stage 5 Visibility Findings
+
+### 1. The plan file needs the primary stage status updated, not only an addendum note
+- Even though the earlier addendum said Stage 5 should be treated as `in_progress`, the main checklist still showed `pending`.
+- For planning-with-files style tracking, the top-level stage status is what teammates will scan first, so it must stay consistent with the addendum history.
+
+### 2. Snapshot visibility is the cheapest useful observability layer for this loop
+- The optimization loop already persists the important data on the agent profile.
+- Exposing normalized fields in snapshot payloads is enough to make the loop inspectable from the existing UI without designing a new review dashboard first.
+
+### 3. Agent detail is the right first UI home for governance signals
+- Governance signals are agent-centric, not room-message-centric.
+- Putting them into Agent 详情 keeps the information close to the effective prompt, tool permissions, and resource scope that the user is already inspecting when they ask “why is this owner behaving like this?”
+
+### 4. The prompt patch should be shown separately from the effective prompt
+- The fully resolved prompt is still the most important runtime truth.
+- But separating the project patch from the merged effective prompt makes it much easier to debug what changed recently without diffing long prompt bodies by hand.

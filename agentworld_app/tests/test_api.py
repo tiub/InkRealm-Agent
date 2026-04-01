@@ -1729,6 +1729,68 @@ def test_snapshot_owner_prompt_and_permissions_are_stage_specific(tmp_path: Path
         assert stage3_prompt != stage2_prompt
 
 
+def test_snapshot_owner_exposes_prompt_patch_and_governance_signals(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        owner = services.agent_registry_service.get_agent_by_name(project_id, "world_spirit_agent")
+        assert owner is not None
+
+        governance_signals = {
+            "source": "runtime_history",
+            "target_agent_name": "world_spirit_agent",
+            "target_room_stages": ["stage1_world"],
+            "packet_scan_count": 12,
+            "relevant_packet_count": 5,
+            "tool_calls": {
+                "list_project_agents": 1,
+                "ensure_specialist_agent": 2,
+                "create_project_agent": 0,
+                "invite_agent_to_room": 1,
+            },
+            "negative_outcomes": {
+                "review_rejected": 1,
+                "stage_advance_blocked": 1,
+                "rollback_received_total": 2,
+                "rollback_received_open": 1,
+            },
+        }
+        services.agent_evaluation_service.review_agent(
+            project_id=project_id,
+            agent_id=owner.agent_id,
+            score=83,
+            strengths="Keeps stage boundaries visible.",
+            weaknesses="Still under-uses staffing on multi-domain requests.",
+            recommendations="Check existing collaborators before answering long requests alone.",
+            metadata={"governance_signals": governance_signals},
+        )
+        services.agent_evaluation_service.optimize_agent(
+            project_id=project_id,
+            agent_id=owner.agent_id,
+            extra_guidance="Keep staffing decisions visible in the room.",
+            governance_signals=governance_signals,
+        )
+
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        stage1_owner = _current_room_owner(latest_snapshot)
+
+        assert stage1_owner["prompt_patch"]
+        assert "[Project Prompt Patch]" in stage1_owner["prompt_patch"]
+        assert "Keep staffing decisions visible in the room." in stage1_owner["prompt_patch"]
+        assert stage1_owner["prompt_patch_source"] == "agent_optimizer_agent"
+        assert stage1_owner["prompt_patch_updated_at"]
+        assert stage1_owner["governance_signals"]["tool_calls"]["ensure_specialist_agent"] == 2
+        assert stage1_owner["governance_signals"]["negative_outcomes"]["rollback_received_total"] == 2
+        assert stage1_owner["governance_signals"]["target_room_stages"] == ["stage1_world"]
+        assert stage1_owner["governance_signals_updated_at"]
+        assert "[Project Prompt Patch]" in stage1_owner["effective_system_prompt"]
+
+
 def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 

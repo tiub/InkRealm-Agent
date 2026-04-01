@@ -82,18 +82,19 @@
 - **状态：** in_progress
 
 ### 阶段 5：提示词优化闭环
-- [ ] 记录 owner 的协作治理行为信号，例如：
-- [ ] 是否主动调用 `list_project_agents`
-- [ ] 是否调用 `ensure_specialist_agent`
+- [x] 记录 owner 的协作治理行为信号，例如：
+- [x] 是否主动调用 `list_project_agents`
+- [x] 是否调用 `ensure_specialist_agent`
 - [ ] 是否自行跳过协作判断
-- [ ] 是否频繁被下游打回
-- [ ] 是否频繁 review 不通过
-- [ ] 把上述信号沉淀为后续 `review_project_agent / optimize_project_agent` 的输入依据。
-- [ ] 设计 prompt 优化策略：
-- [ ] 静态基线 prompt
-- [ ] 项目级 agent 优化补丁
-- [ ] 基于评估结果的增量 guidance
-- **状态：** pending
+- [x] 是否频繁被下游打回
+- [x] 是否频繁 review 不通过
+- [x] 把上述信号沉淀为后续 `review_project_agent / optimize_project_agent` 的输入依据。
+- [x] 设计 prompt 优化策略：
+- [x] 静态基线 prompt
+- [x] 项目级 agent 优化补丁
+- [x] 基于评估结果的增量 guidance
+- [x] 在 snapshot / Agent 详情中展示最新治理信号与项目级 prompt patch
+- **状态：** in_progress
 
 ### 阶段 6：测试与回归
 - [x] owner 工具收窄测试
@@ -266,3 +267,14 @@
 - enrich governance signals beyond the current minimal tool-call / blocker / rollback set
 - decide whether to surface the latest governance signals directly in snapshot or API payloads for the UI
 - decide whether Stage 4 reviewer-driven rollback recovery should feed additional structured signals into the same optimization loop
+
+## 2026-04-01 Addendum: Stage 5 Signal Visibility
+- Completed in this slice:
+- corrected the main Stage 5 status line so the plan file itself now visibly shows `in_progress`
+- exposed `prompt_patch`, `prompt_patch_source`, `prompt_patch_updated_at`, `governance_signals`, and `governance_signals_updated_at` in agent snapshot payloads
+- surfaced the latest project prompt patch and governance-signal summary in the Agent detail dialog
+- added snapshot/API regression coverage plus frontend rendered assertions for the new Agent detail sections
+- rebuilt the frontend bundle and refreshed static assets for the backend web app
+- Remaining likely next steps:
+- decide whether governance signals should also appear in room-level snapshot summaries instead of only Agent detail
+- enrich the signal model to detect silent collaboration skips instead of only explicit calls and negative outcomes

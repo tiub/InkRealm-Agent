@@ -184,6 +184,11 @@ function createAgentMember(
     status: overrides.status ?? "active",
     system_prompt: overrides.system_prompt ?? null,
     effective_system_prompt: overrides.effective_system_prompt ?? null,
+    prompt_patch: overrides.prompt_patch ?? null,
+    prompt_patch_source: overrides.prompt_patch_source ?? null,
+    prompt_patch_updated_at: overrides.prompt_patch_updated_at ?? null,
+    governance_signals: overrides.governance_signals ?? null,
+    governance_signals_updated_at: overrides.governance_signals_updated_at ?? null,
     permissions: overrides.permissions ?? null,
     metadata: overrides.metadata ?? {},
     created_at: overrides.created_at ?? "2026-04-01T08:00:00Z",
@@ -440,6 +445,26 @@ describe("ChannelDiscussion rollback interactions", () => {
               label: "统筹导演",
               description: "负责当前频道的协作调度和执行推进。",
               effective_system_prompt: "你是统筹导演，先做协作判断，再安排写作执行。",
+              prompt_patch:
+                "[Project Prompt Patch]\nApply these project-specific adjustments.\nExtra guidance: Keep staffing decisions visible in the room.",
+              prompt_patch_source: "agent_optimizer_agent",
+              prompt_patch_updated_at: "2026-04-01T10:40:00Z",
+              governance_signals: {
+                source: "runtime_history",
+                target_agent_name: "director_agent",
+                target_room_stages: ["stage3_director"],
+                packet_scan_count: 18,
+                relevant_packet_count: 7,
+                tool_calls: {
+                  ensure_specialist_agent: 2,
+                  invite_agent_to_room: 1,
+                },
+                negative_outcomes: {
+                  review_rejected: 1,
+                  rollback_received_total: 2,
+                },
+              },
+              governance_signals_updated_at: "2026-04-01T10:41:00Z",
               permissions: {
                 tool_permissions: ["review_story_state", "ensure_specialist_agent"],
                 delegation_permissions: ["chapter_writer_agent"],
@@ -525,6 +550,14 @@ describe("ChannelDiscussion rollback interactions", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Agent 详情")).toBeTruthy();
     expect(within(dialog).getByText("你是统筹导演，先做协作判断，再安排写作执行。")).toBeTruthy();
+    expect(within(dialog).getByText("项目优化补丁")).toBeTruthy();
+    expect(within(dialog).getByText(/Keep staffing decisions visible in the room/)).toBeTruthy();
+    expect(within(dialog).getByText("agent_optimizer_agent")).toBeTruthy();
+    expect(within(dialog).getByText("协作治理信号")).toBeTruthy();
+    expect(within(dialog).getByText("补专用协作者 2")).toBeTruthy();
+    expect(within(dialog).getByText("邀请进频道 1")).toBeTruthy();
+    expect(within(dialog).getByText("review 未通过 1")).toBeTruthy();
+    expect(within(dialog).getByText("收到 rollback 2")).toBeTruthy();
     expect(within(dialog).getByText("可访问资料")).toBeTruthy();
     expect(within(dialog).getByText("资料详情")).toBeTruthy();
 

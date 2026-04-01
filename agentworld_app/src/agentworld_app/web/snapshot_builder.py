@@ -9,6 +9,11 @@ from ..domain.models import AgentProfile, Room
 from ..domain.services import ServiceContainer
 from ..domain.workflow import WorkflowState, room_gate_summary
 from ..runtime.agents import describe_agent_permissions, resolve_agent_prompt
+from ..runtime.prompt_patches import (
+    PROMPT_PATCH_SOURCE_METADATA_KEY,
+    PROMPT_PATCH_UPDATED_AT_METADATA_KEY,
+    extract_prompt_patch,
+)
 from ..runtime.workspace_factory import NovelRuntime
 
 
@@ -95,6 +100,21 @@ class SnapshotBuilder:
         payload = profile.to_dict()
         payload["effective_system_prompt"] = resolve_agent_prompt(profile)
         payload["permissions"] = describe_agent_permissions(profile)
+        payload["prompt_patch"] = extract_prompt_patch(profile.metadata) or None
+        prompt_patch_source = profile.metadata.get(PROMPT_PATCH_SOURCE_METADATA_KEY)
+        payload["prompt_patch_source"] = str(prompt_patch_source).strip() if isinstance(prompt_patch_source, str) else None
+        prompt_patch_updated_at = profile.metadata.get(PROMPT_PATCH_UPDATED_AT_METADATA_KEY)
+        payload["prompt_patch_updated_at"] = (
+            str(prompt_patch_updated_at).strip() if isinstance(prompt_patch_updated_at, str) else None
+        )
+        governance_signals = profile.metadata.get("last_governance_signals")
+        payload["governance_signals"] = dict(governance_signals) if isinstance(governance_signals, dict) else None
+        governance_signals_updated_at = profile.metadata.get("last_governance_signals_at")
+        payload["governance_signals_updated_at"] = (
+            str(governance_signals_updated_at).strip()
+            if isinstance(governance_signals_updated_at, str)
+            else None
+        )
         return payload
 
     def _room_chain_ids(
