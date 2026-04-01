@@ -1,0 +1,145 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme inline {
+  --font-sans: "Noto Sans SC", "Segoe UI", sans-serif;
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", serif;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+}
+
+:root {
+  --radius: 1rem;
+  --background: #f7f7f5;
+  --foreground: #1f1914;
+  --card: #ffffff;
+  --card-foreground: #1f1914;
+  --popover: #ffffff;
+  --popover-foreground: #1f1914;
+  --primary: #9d5c2f;
+  --primary-foreground: #fffaf3;
+  --secondary: #efebe5;
+  --secondary-foreground: #574233;
+  --muted: #f1eee9;
+  --muted-foreground: #756558;
+  --accent: #f6f3ee;
+  --accent-foreground: #42372c;
+  --destructive: #d45252;
+  --border: #e3d8ca;
+  --input: #fcfbf8;
+  --ring: rgba(157, 92, 47, 0.22);
+  --chart-1: #9d5c2f;
+  --chart-2: #2f6d5a;
+  --chart-3: #c88434;
+  --chart-4: #5f7ea8;
+  --chart-5: #9b4f70;
+  --channel-bg: rgba(255, 255, 255, 0.92);
+  --message-bg: #fffdfb;
+  --agent-badge: #2f6d5a;
+  --shadow-color: rgba(76, 56, 38, 0.06);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    @apply scroll-smooth;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans;
+    min-height: 100vh;
+    background-image:
+      radial-gradient(circle at top left, rgba(200, 132, 52, 0.06), transparent 20rem),
+      radial-gradient(circle at bottom right, rgba(95, 126, 168, 0.04), transparent 18rem);
+  }
+
+  #root {
+    min-height: 100vh;
+  }
+}
+
+@layer utilities {
+  .bg-channel {
+    background-color: var(--channel-bg);
+  }
+
+  .bg-message {
+    background-color: var(--message-bg);
+  }
+
+  .text-agent {
+    color: var(--agent-badge);
+  }
+
+  .bg-agent {
+    background-color: rgba(47, 109, 90, 0.12);
+  }
+
+  .shadow-custom {
+    box-shadow:
+      0 18px 48px var(--shadow-color),
+      0 3px 12px rgba(76, 56, 38, 0.04);
+  }
+
+  .panel-border {
+    @apply border border-border/80;
+    box-shadow:
+      0 18px 48px var(--shadow-color),
+      0 3px 12px rgba(76, 56, 38, 0.04);
+  }
+
+  .surface-gradient {
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(246, 243, 238, 0.92));
+  }
+
+  .story-prose {
+    font-family: var(--font-serif);
+    letter-spacing: 0.01em;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(117, 101, 88, 0.24);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(117, 101, 88, 0.42);
+  }
+}

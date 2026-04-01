@@ -1,0 +1,1489 @@
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime
+from pathlib import Path
+import re
+import threading
+import time
+import uuid
+from typing import Callable, Optional
+
+from agentflow import PacketType, get_chain_packets
+
+from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_reply
+from ..config import AppConfig
+from ..domain.workflow import WorkflowState, room_gate_summary, workflow_room_stage, workflow_stage_rank
+from ..runtime.agents import resolve_agent_runtime_config
+from ..runtime.workspace_factory import NovelRuntime, build_runtime
+from .session_state import ProjectSession
+from .snapshot_builder import SnapshotBuilder
+
+
+AGENT_ALIASES = {
+    "world": "world_spirit_agent",
+    "outline": "outline_agent",
+    "chapter": "chapter_writer_agent",
+    "director": "director_agent",
+}
+
+
+class AgentWorldStudio:
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.backend = AgentWorldBackend(config)
+        self._snapshot_builder = SnapshotBuilder(self.backend.services)
+        self._sessions: dict[str, ProjectSession] = {}
+        self._lock = threading.RLock()
+        self._workspace_dir = self.config.data_dir / "workspaces"
+        self._workspace_dir.mkdir(parents=True, exist_ok=True)
+        self._runtime_error: str | None = None
+        self.agent_runtime = None
+        self._resolve_runtime()
+
+    def _resolve_runtime(self) -> None:
+        try:
+            self.agent_runtime = resolve_agent_runtime_config(
+                env_path=self.config.env_path,
+                llm_factory=self.config.llm_factory,
+            )
+            self._runtime_error = None
+        except ValueError as exc:
+            self.agent_runtime = None
+            self._runtime_error = str(exc)
+
+    def close(self) -> None:
+        with self._lock:
+            for session in self._sessions.values():
+                session.runtime.workspace.close()
+            self._sessions.clear()
+        self.backend.close()
+
+    def _workspace_db_path(self, project_id: str) -> str:
+        return str((self._workspace_dir / f"{project_id}.db").resolve())
+
+    def _agent_signature(self, project_id: str) -> tuple[str, ...]:
+        agents = self.backend.services.agent_registry_service.list_project_agents(project_id)
+        return tuple(sorted(f"{agent.agent_id}:{agent.updated_at.isoformat()}" for agent in agents))
+
+    def _ensure_runtime_available(self) -> None:
+        if self.agent_runtime is None:
+            raise RuntimeError(self._runtime_error or "Live runtime is not configured.")
+
+    def _build_runtime(self, project_id: str) -> NovelRuntime:
+        self._ensure_runtime_available()
+        project = self.backend.get_project(project_id)
+        if project is None:
+            raise ValueError(f"Unknown project_id: {project_id}")
+        return build_runtime(
+            project=project,
+            services=self.backend.services,
+            workspace_db_path=self._workspace_db_path(project_id),
+            agent_runtime=self.agent_runtime,
+        )
+
+    def _get_or_create_session(self, project_id: str) -> ProjectSession:
+        with self._lock:
+            session = self._sessions.get(project_id)
+            signature = self._agent_signature(project_id)
+            if session is not None and session.agent_signature == signature:
+                return session
+            if session is not None:
+                session.runtime.workspace.close()
+            new_session = ProjectSession(
+                project_id=project_id,
+                runtime=self._build_runtime(project_id),
+                agent_signature=signature,
+            )
+            self._sessions[project_id] = new_session
+            return new_session
+
+    def _workflow(self, project_id: str) -> WorkflowState:
+        return self.backend.services.compute_workflow(project_id)
+
+    def _room_workflows(self, project_id: str) -> dict[str, WorkflowState]:
+        return self.backend.services.compute_room_workflows(project_id)
+
+    def _resolve_room_stage(self, project_id: str, room_stage: str | None = None) -> str:
+        if room_stage:
+            return room_stage
+        persisted = self.backend.services.workflow_state_service.get(project_id)
+        if persisted is not None:
+            return persisted.active_room_stage
+        return workflow_room_stage(self._workflow(project_id))
+
+    def _ensure_room_thread(self, project_id: str, stage: str):
+        room = self.backend.services.room_service.get_room_by_stage(project_id, stage)
+        if room is None:
+            raise ValueError(f"Unknown room stage: {stage}")
+        self.backend.services.room_thread_service.ensure_thread(room)
+        thread = self.backend.services.room_thread_service.get_by_stage(project_id, stage)
+        if thread is None:
+            raise RuntimeError(f"Room thread missing for stage: {stage}")
+        return room, thread
+
+    def _resolve_chain(self, project_id: str, stage: str, chain_id: str | None = None) -> str:
+        room, thread = self._ensure_room_thread(project_id, stage)
+        if chain_id and chain_id != thread.current_chain_id:
+            if chain_id == thread.previous_chain_id:
+                return thread.current_chain_id
+            for candidate_room in self.backend.services.room_service.list_rooms(project_id):
+                candidate_thread = self.backend.services.room_thread_service.get_by_stage(project_id, candidate_room.stage)
+                if candidate_thread is None:
+                    continue
+                if (
+                    chain_id in {candidate_thread.current_chain_id, candidate_thread.previous_chain_id}
+                    and candidate_room.stage != stage
+                ):
+                    return thread.current_chain_id
+            self.backend.services.room_thread_service.switch_chain(
+                room,
+                current_chain_id=chain_id,
+                previous_chain_id=thread.current_chain_id,
+                metadata={"updated_by": "user"},
+            )
+            return chain_id
+        return thread.current_chain_id
+
+    def _sync_rollover(self, project_id: str, stage: str, runtime: NovelRuntime, chain_id: str) -> str:
+        room, thread = self._ensure_room_thread(project_id, stage)
+        next_chain_id = chain_id
+        for packet in get_chain_packets(runtime.workspace, chain_id):
+            rollover_to = packet.get_metadata("rollover_to_chain")
+            if rollover_to:
+                next_chain_id = str(rollover_to)
+        if next_chain_id != thread.current_chain_id:
+            self.backend.services.room_thread_service.switch_chain(
+                room,
+                current_chain_id=next_chain_id,
+                previous_chain_id=thread.current_chain_id,
+                metadata={"updated_by": "rollover"},
+            )
+        return next_chain_id
+
+    def _parse_explicit_target(self, message: str) -> tuple[str | None, str]:
+        stripped = message.strip()
+        if not stripped.startswith("@"):
+            return None, stripped
+        head, _, tail = stripped.partition(" ")
+        alias = head[1:].strip().lower()
+        return AGENT_ALIASES.get(alias), tail.strip()
+
+    def _owner_for_stage(self, project_id: str, stage: str) -> str:
+        room = self.backend.services.room_service.get_room_by_stage(project_id, stage)
+        if room is None:
+            return "world_spirit_agent"
+        owner = self.backend.services.agent_registry_service.get_agent(room.owner_agent_id)
+        return owner.name if owner is not None else "world_spirit_agent"
+
+    def _resolve_acceptance_item(self, project_id: str, room_stage: str, acceptance_item_id: str | None = None) -> dict | None:
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        room_items = acceptance_state["items_by_room"].get(room_stage, [])
+        if acceptance_item_id:
+            for item in room_items:
+                if item["item_id"] == acceptance_item_id:
+                    return item
+            raise ValueError(f"Unknown acceptance_item_id for room: {acceptance_item_id}")
+
+        current_item_id = acceptance_state["summary_by_room"].get(room_stage, {}).get("current_item_id")
+        if not current_item_id:
+            return None
+        for item in room_items:
+            if item["item_id"] == current_item_id:
+                return item
+        return None
+
+    def _build_internal_message(
+        self,
+        project_id: str,
+        room_stage: str,
+        user_message: str,
+        acceptance_item_id: str | None = None,
+    ) -> str:
+        project = self.backend.get_project(project_id)
+        room = self.backend.services.room_service.get_room_by_stage(project_id, room_stage)
+        workflow = self._workflow(project_id)
+        room_title = room.title if room is not None else room_stage
+        room_description = room.description if room is not None else ""
+        acceptance_item = self._resolve_acceptance_item(project_id, room_stage, acceptance_item_id=acceptance_item_id)
+        acceptance_block = ""
+        if acceptance_item is not None:
+            criteria = acceptance_item.get("acceptance_criteria") or []
+            latest_result = acceptance_item.get("latest_result") or {}
+            criteria_lines = "\n".join(f"- {item}" for item in criteria if str(item).strip())
+            acceptance_block = (
+                f"\nacceptance_item_id={acceptance_item['item_id']} acceptance_item_title={acceptance_item['title']}"
+                "\n<<ACCEPTANCE_ITEM>>\n"
+                f"title={acceptance_item['title']}\n"
+                f"status={acceptance_item['status']}\n"
+                f"source_type={acceptance_item['source_type']}\n"
+                f"supplemental_content={acceptance_item.get('supplemental_content', '')}\n"
+                f"expected_result={acceptance_item.get('expected_result', '')}\n"
+                f"discussion_direction={acceptance_item.get('discussion_direction', '')}\n"
+                f"latest_result_summary={latest_result.get('summary', '')}\n"
+            )
+            if criteria_lines:
+                acceptance_block += f"acceptance_criteria=\n{criteria_lines}\n"
+            acceptance_block += "<<END_ACCEPTANCE_ITEM>>"
+        return (
+            f"<<ROOM_CONTEXT>> project_title={project.title if project else ''} "
+            f"project_genre={project.genre if project else ''} "
+            f"project_premise={project.premise if project else ''} "
+            f"room_stage={room_stage} room_title={room_title} room_description={room_description} "
+            f"workflow_stage={workflow.stage}{acceptance_block}\n\n"
+            f"{user_message.strip()}"
+        )
+
+    def _dispatch_request(
+        self,
+        runtime: NovelRuntime,
+        *,
+        chain_id: str,
+        sender_id: str,
+        content: str,
+        target_processor: str,
+        acceptance_item_id: str | None = None,
+    ) -> None:
+        from agentflow import InfoPacket
+
+        packet = InfoPacket(
+            id=f"agentworld-{int(datetime.now().timestamp() * 1000)}-{uuid.uuid4().hex[:6]}",
+            sender_id=sender_id,
+            parent_id=None,
+            chain_id=chain_id,
+            content=content,
+            type=PacketType.NORMAL,
+            timestamp=datetime.now(),
+        )
+        packet.add_metadata("target_processor", target_processor)
+        if acceptance_item_id:
+            packet.add_metadata("acceptance_item_id", acceptance_item_id)
+        runtime.workspace.input(packet)
+
+    def _extract_stage_advance(self, runtime: NovelRuntime, chain_id: str, previous_packet_ids: set[str]) -> dict | None:
+        for packet in get_chain_packets(runtime.workspace, chain_id):
+            if packet.id in previous_packet_ids:
+                continue
+            if packet.type != PacketType.RESPONSE:
+                continue
+            if not str(packet.sender_id).startswith("advance_story_stage"):
+                continue
+            if isinstance(packet.content, dict):
+                return packet.content
+        return None
+
+    def _apply_stage_advance(self, project_id: str, payload: dict) -> str:
+        current_stage = str(payload.get("from_stage") or "stage1_world")
+        next_stage = str(payload.get("to_stage") or current_stage)
+        room = self.backend.services.room_service.get_room_by_stage(project_id, next_stage)
+        if room is None:
+            return current_stage
+        workflow = self._workflow(project_id)
+        persisted = self.backend.services.workflow_state_service.get(project_id)
+        room_stage_reviews: dict[str, dict] = {}
+        if persisted is not None:
+            raw_reviews = persisted.metadata.get("room_stage_reviews")
+            if isinstance(raw_reviews, dict):
+                room_stage_reviews = {
+                    str(stage): dict(review)
+                    for stage, review in raw_reviews.items()
+                    if isinstance(review, dict)
+                }
+        room_stage_reviews[current_stage] = {
+            "quality_score": payload.get("quality_score"),
+            "quality_reason": payload.get("quality_reason"),
+            "allowed": bool(payload.get("allowed")),
+            "missing_items": list(payload.get("missing_items") or []),
+            "checked_at": datetime.now().isoformat(),
+        }
+        self.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage=next_stage if payload.get("allowed") else current_stage,
+            metadata={"stage_advance": payload, "room_stage_reviews": room_stage_reviews},
+        )
+        self.backend.services.room_thread_service.ensure_thread(room)
+        return next_stage if payload.get("allowed") else current_stage
+
+    def _send_message_sync(
+        self,
+        project_id: str,
+        message: str,
+        *,
+        chain_id: str | None = None,
+        timeout: float = 60.0,
+        room_stage: str | None = None,
+        sender_id: str = "user",
+        acceptance_item_id: str | None = None,
+    ) -> dict:
+        session = self._get_or_create_session(project_id)
+        stage = self._resolve_room_stage(project_id, room_stage)
+        active_chain_id = self._resolve_chain(project_id, stage, chain_id)
+        explicit_target, cleaned_message = self._parse_explicit_target(message)
+        target_processor = explicit_target or self._owner_for_stage(project_id, stage)
+        resolved_acceptance_item = self._resolve_acceptance_item(project_id, stage, acceptance_item_id=acceptance_item_id)
+        resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
+        if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
+            self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
+        request_message = self._build_internal_message(
+            project_id,
+            stage,
+            cleaned_message or message,
+            acceptance_item_id=resolved_acceptance_item_id,
+        )
+        previous_count = count_normal_packets(session.runtime, active_chain_id, [target_processor])
+        previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, active_chain_id)}
+        self._dispatch_request(
+            session.runtime,
+            chain_id=active_chain_id,
+            sender_id=sender_id,
+            content=request_message,
+            target_processor=target_processor,
+            acceptance_item_id=resolved_acceptance_item_id,
+        )
+        reply = wait_for_next_normal_reply(
+            session.runtime,
+            chain_id=active_chain_id,
+            previous_count=previous_count,
+            timeout=timeout,
+            sender_prefixes=[target_processor],
+            max_total_timeout=max(timeout * 2, timeout + 20.0),
+        )
+        active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id)
+        stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
+        next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
+        workflow = self._workflow(project_id)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=next_stage)
+        final_chain_id = self._resolve_chain(project_id, next_stage)
+        snapshot = self._snapshot_builder.build_snapshot(
+            runtime=session.runtime,
+            project_id=project_id,
+            chain_id=final_chain_id,
+            current_room_stage=next_stage,
+        )
+        return {
+            "project_id": project_id,
+            "chain_id": final_chain_id,
+            "acceptance_item_id": resolved_acceptance_item_id,
+            "reply": reply,
+            "snapshot": snapshot,
+        }
+
+    def _normalize_instruction(self, instruction: str) -> str:
+        return re.sub(r"\s+", " ", str(instruction or "").strip())
+
+    def _build_auto_run_metrics(self, *, started_at: Optional[str] = None) -> dict:
+        return {
+            "started_at": started_at or datetime.now().isoformat(),
+            "ended_at": None,
+            "total_duration_ms": 0,
+            "steps_total": 0,
+            "steps_deduped": 0,
+            "proxy_ms_total": 0,
+            "send_ms_total": 0,
+            "error_step_id": None,
+        }
+
+    def _auto_run_payload(
+        self,
+        *,
+        max_steps: int,
+        stop_stage: str,
+        timeout: float,
+        pause_requested: bool,
+        metrics: Optional[dict] = None,
+    ) -> dict:
+        return {
+            "max_steps": max_steps,
+            "stop_stage": stop_stage,
+            "timeout": timeout,
+            "pause_requested": pause_requested,
+            "metrics": dict(metrics or self._build_auto_run_metrics()),
+        }
+
+    def _make_auto_run_step_id(
+        self,
+        *,
+        job_id: str,
+        step_index: int,
+        room_stage: str,
+        stage_before: str,
+        instruction: str,
+    ) -> str:
+        normalized_instruction = self._normalize_instruction(instruction)
+        raw = f"{job_id}|{step_index}|{room_stage}|{stage_before}|{normalized_instruction}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _merge_auto_run_steps(
+        self,
+        existing_steps: list[dict],
+        incoming_steps: list[dict],
+    ) -> tuple[list[dict], int]:
+        merged_steps = list(existing_steps)
+        step_positions = {
+            str(step.get("step_id")): index
+            for index, step in enumerate(merged_steps)
+            if step.get("step_id")
+        }
+        deduped = 0
+        for step in incoming_steps:
+            step_id = step.get("step_id")
+            if step_id and str(step_id) in step_positions:
+                merged_steps[step_positions[str(step_id)]] = dict(step)
+                deduped += 1
+                continue
+            merged_steps.append(dict(step))
+            if step_id:
+                step_positions[str(step_id)] = len(merged_steps) - 1
+        return merged_steps, deduped
+
+    def _upsert_auto_run_job(
+        self,
+        *,
+        job_id: str,
+        project_id: str,
+        chain_id: str,
+        status: str,
+        max_steps: int,
+        stop_stage: str,
+        timeout: float,
+        pause_requested: bool,
+        steps: Optional[list[dict]] = None,
+        metrics: Optional[dict] = None,
+        result: Optional[dict] = None,
+        error: Optional[str] = None,
+    ) -> dict:
+        current = self.backend.services.background_job_service.get(job_id)
+        existing_steps = current.steps if current is not None else []
+        merged_steps, deduped = self._merge_auto_run_steps(existing_steps, steps or [])
+        current_payload = current.payload if current is not None else {}
+        existing_metrics = current_payload.get("metrics") if isinstance(current_payload.get("metrics"), dict) else {}
+        merged_metrics = self._build_auto_run_metrics(started_at=existing_metrics.get("started_at"))
+        merged_metrics.update(existing_metrics)
+        if metrics:
+            merged_metrics.update(metrics)
+        merged_metrics["steps_total"] = len(merged_steps)
+        merged_metrics["steps_deduped"] = int(existing_metrics.get("steps_deduped", 0)) + deduped
+        payload = self._auto_run_payload(
+            max_steps=max_steps,
+            stop_stage=stop_stage,
+            timeout=timeout,
+            pause_requested=pause_requested,
+            metrics=merged_metrics,
+        )
+        persisted = self.backend.services.background_job_service.upsert(
+            job_id=job_id,
+            project_id=project_id,
+            kind="auto_run",
+            chain_id=chain_id,
+            status=status,
+            payload=payload,
+            result=result,
+            steps=merged_steps,
+            error=error,
+        )
+        return persisted.to_dict()
+
+    def _build_autopilot_instruction(self, workflow: WorkflowState) -> tuple[str, str]:
+        if workflow.stage == "empty":
+            return "stage1_world", "请先建立世界设定，并给我几个核心设定提案。"
+        if workflow.stage == "awaiting_canon_confirmation":
+            return "stage1_world", "我确认这些设定，并继续生成故事大纲。"
+        if workflow.stage == "ready_for_outline":
+            return "stage1_world", "请基于已确认设定继续生成故事大纲。"
+        if workflow.stage == "ready_for_detail_outline":
+            return "stage2_outline", "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+        if workflow.stage == "ready_for_director_review":
+            return "stage3_director", "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
+        return "stage3_director", "@director 继续生成下一章。"
+
+    def _extract_user_proxy_request(self, reply: str, fallback_instruction: str) -> str:
+        cleaned = str(reply or "").strip()
+        if not cleaned:
+            return fallback_instruction
+
+        lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+        if not lines:
+            return fallback_instruction
+
+        prefixes = [
+            "[User Request]",
+            "User Request:",
+            "用户请求：",
+            "用户请求:",
+            "请求：",
+            "请求:",
+        ]
+        for line in lines:
+            for prefix in prefixes:
+                if line.startswith(prefix):
+                    request = line[len(prefix) :].strip()
+                    if request:
+                        return request
+
+        for line in lines:
+            if line.startswith("[User Intent]") or line.startswith("用户意图"):
+                continue
+            return line[:240]
+        return fallback_instruction
+
+    def _build_user_proxy_prompt(
+        self,
+        *,
+        project_id: str,
+        workflow: WorkflowState,
+        room_stage: str,
+        fallback_instruction: str,
+    ) -> str:
+        summary = self.backend.services.summarize_project_state(project_id)
+        canon = summary.get("canon", {})
+        consistency = summary.get("consistency", {})
+        project = self.backend.get_project(project_id)
+        acceptance_item = self._resolve_acceptance_item(project_id, room_stage)
+        acceptance_block = ""
+        if acceptance_item is not None:
+            acceptance_block = (
+                f"acceptance_item_title={acceptance_item.get('title', '')}\n"
+                f"acceptance_item_status={acceptance_item.get('status', '')}\n"
+                f"acceptance_expected_result={acceptance_item.get('expected_result', '')}\n"
+                f"acceptance_discussion_direction={acceptance_item.get('discussion_direction', '')}\n"
+            )
+
+        return (
+            "你是 user_proxy_agent。请模拟用户视角，给出一条具体的推进请求。\n"
+            f"project_title={project.title if project else ''}\n"
+            f"project_genre={project.genre if project else ''}\n"
+            f"workflow_stage={workflow.stage}\n"
+            f"workflow_recommended_action={workflow.recommended_action}\n"
+            f"room_stage={room_stage}\n"
+            f"canon_approved={canon.get('approved', 0)}\n"
+            f"canon_proposed={canon.get('proposed', 0)}\n"
+            f"open_foreshadows={consistency.get('open_foreshadows', 0)}\n"
+            f"drafted_chapters={consistency.get('drafted_chapters', 0)}\n"
+            f"{acceptance_block}"
+            f"fallback_request={fallback_instruction}\n"
+            "输出规则：仅输出最终请求，1-2句，包含至少一个明确约束。"
+        )
+
+    def _build_autopilot_instruction(self, workflow: WorkflowState) -> tuple[str, str]:
+        if workflow.stage == "empty":
+            return "stage1_world", "请先建立世界设定，并给我几个核心设定提案。"
+        if workflow.stage == "awaiting_canon_confirmation":
+            return "stage1_world", "我确认这些设定，并继续生成故事大纲。"
+
+        missing = set(workflow.chapter_gate.get("missing", []))
+        if workflow.stage == "ready_for_outline" or "outline" in missing:
+            return "stage1_world", "请基于当前已确认设定生成故事大纲。"
+        if workflow.stage == "ready_for_detail_outline" or "chapter_plan" in missing:
+            return "stage2_outline", "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+        if workflow.stage == "ready_for_director_review" or "director_notes" in missing:
+            return "stage3_director", "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
+        return "stage3_director", "@director 请继续生成下一章。"
+
+    def _build_autopilot_instruction_v2(self, project_id: str, workflow: WorkflowState) -> tuple[str, str]:
+        if workflow.stage == "empty":
+            return "stage1_world", "请先建立世界设定，并给我几个核心设定提案。"
+        if workflow.stage == "awaiting_canon_confirmation":
+            return "stage1_world", "我确认这些设定，并继续生成故事大纲。"
+
+        summary = room_gate_summary(self._room_workflows(project_id))
+        if workflow.chapter_gate.get("allowed") and not summary["all_passed"]:
+            blocking_stage = summary["pending_stages"][0] if summary["pending_stages"] else "stage3_director"
+            if blocking_stage == "stage1_world":
+                return "stage1_world", "请先补齐并打磨当前大纲，让大纲频道的推进清单通过。"
+            if blocking_stage == "stage2_outline":
+                return "stage2_outline", "@outline 请先补齐并打磨下一章的 chapter plan，让细纲频道的推进清单通过。"
+            return "stage3_director", "@director 请先补齐并打磨下一章的 director notes，让章节频道的推进清单通过。"
+
+        missing = set(workflow.chapter_gate.get("missing", []))
+        if workflow.stage == "ready_for_outline" or "outline" in missing:
+            return "stage1_world", "请基于当前已确认设定生成故事大纲。"
+        if workflow.stage == "ready_for_detail_outline" or "chapter_plan" in missing:
+            return "stage2_outline", "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+        if workflow.stage == "ready_for_director_review" or "director_notes" in missing:
+            return "stage3_director", "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
+        return "stage3_director", "@director 请继续生成下一章。"
+
+    def _build_autopilot_instruction_v3(self, project_id: str, workflow: WorkflowState) -> tuple[str, str | None, str]:
+        if workflow.stage == "empty":
+            return "stage1_world", None, "请先建立世界设定，并给我几个核心设定提案。"
+        if workflow.stage == "awaiting_canon_confirmation":
+            return "stage1_world", None, "我确认这些设定，并继续生成故事大纲。"
+
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        target_room_stage = acceptance_state["project_summary"].get("current_room_stage")
+        target_item_id = acceptance_state["project_summary"].get("current_item_id")
+        if target_room_stage and target_item_id:
+            target_item = next(
+                (
+                    item
+                    for item in acceptance_state["items_by_room"].get(target_room_stage, [])
+                    if item["item_id"] == target_item_id
+                ),
+                None,
+            )
+            if target_item is not None:
+                title = str(target_item.get("title") or "当前验收项").strip()
+                direction = str(target_item.get("discussion_direction") or "").strip()
+                expected = str(target_item.get("expected_result") or "").strip()
+                if target_item.get("status") == "review_pending":
+                    instruction = f"请围绕「{title}」复核当前结果是否满足验收标准，必要时补齐缺口后再收口。"
+                else:
+                    instruction = f"请先围绕当前验收项「{title}」继续讨论，并产出可写入的阶段结果。"
+                if direction:
+                    instruction += f" 讨论方向：{direction}"
+                if expected:
+                    instruction += f" 目标结果：{expected}"
+                return target_room_stage, target_item_id, instruction
+
+        missing = set(workflow.chapter_gate.get("missing", []))
+        if workflow.stage == "ready_for_outline" or "outline" in missing:
+            return "stage1_world", None, "请基于当前已确认设定生成故事大纲。"
+        if workflow.stage == "ready_for_detail_outline" or "chapter_plan" in missing:
+            return "stage2_outline", None, "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+        if workflow.stage == "ready_for_director_review" or "director_notes" in missing:
+            return "stage3_director", None, "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
+        return "stage3_director", None, "@director 请继续生成下一章。"
+
+    def _extract_user_proxy_request(self, reply: str, fallback_instruction: str) -> tuple[str, str]:
+        cleaned = str(reply or "").strip()
+        if not cleaned:
+            return fallback_instruction, "fallback"
+
+        lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+        if not lines:
+            return fallback_instruction, "fallback"
+
+        prefixes = [
+            "[User Request]",
+            "User Request:",
+            "用户请求：",
+            "用户请求:",
+            "请求：",
+            "请求:",
+        ]
+        for line in lines:
+            for prefix in prefixes:
+                if line.startswith(prefix):
+                    request = line[len(prefix) :].strip()
+                    if request:
+                        return request, "proxy"
+
+        for line in lines:
+            if line.startswith("[User Intent]") or line.startswith("用户意图"):
+                continue
+            return line[:240], "proxy"
+        return fallback_instruction, "fallback"
+
+    def _build_autopilot_instruction_with_proxy(
+        self,
+        *,
+        project_id: str,
+        runtime: NovelRuntime,
+        workflow: WorkflowState,
+        timeout: float,
+    ) -> tuple[str, str | None, str, str, int]:
+        room_stage, acceptance_item_id, fallback_instruction = self._build_autopilot_instruction_v3(project_id, workflow)
+        active_chain_id = self._resolve_chain(project_id, room_stage)
+        previous_count = count_normal_packets(runtime, active_chain_id, ["user_proxy_agent"])
+        planning_prompt = self._build_user_proxy_prompt(
+            project_id=project_id,
+            workflow=workflow,
+            room_stage=room_stage,
+            fallback_instruction=fallback_instruction,
+        )
+
+        self._dispatch_request(
+            runtime,
+            chain_id=active_chain_id,
+            sender_id="autopilot_orchestrator",
+            content={"mode": "all", "request": planning_prompt},
+            target_processor="user_proxy_agent",
+            acceptance_item_id=acceptance_item_id,
+        )
+
+        proxy_started = time.perf_counter()
+        try:
+            proxy_timeout = min(25.0, max(8.0, timeout * 0.25))
+            proxy_reply = wait_for_next_normal_reply(
+                runtime,
+                chain_id=active_chain_id,
+                previous_count=previous_count,
+                timeout=proxy_timeout,
+                sender_prefixes=["user_proxy_agent"],
+                max_total_timeout=max(proxy_timeout + 10.0, proxy_timeout * 2),
+            )
+            instruction, instruction_source = self._extract_user_proxy_request(proxy_reply, fallback_instruction)
+            proxy_ms = int((time.perf_counter() - proxy_started) * 1000)
+            return room_stage, acceptance_item_id, instruction, instruction_source, proxy_ms
+        except Exception:
+            proxy_ms = int((time.perf_counter() - proxy_started) * 1000)
+            return room_stage, acceptance_item_id, fallback_instruction, "fallback", proxy_ms
+
+    def _run_autopilot_sync(
+        self,
+        project_id: str,
+        *,
+        job_id: str | None = None,
+        max_steps: int = 4,
+        stop_stage: str = "draft_available",
+        timeout: float = 120.0,
+        progress_callback=None,
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> dict:
+        steps: list[dict] = []
+        metrics = self._build_auto_run_metrics()
+        session = self._get_or_create_session(project_id)
+        target_rank = workflow_stage_rank(stop_stage)
+        initial_workflow = self._workflow(project_id)
+        continue_from_existing_draft = (
+            stop_stage == "draft_available"
+            and initial_workflow.stage == "draft_available"
+        )
+        last_step_id: str | None = None
+
+        try:
+            for step_index in range(max_steps):
+                if should_stop is not None and should_stop():
+                    metrics["ended_at"] = datetime.now().isoformat()
+                    metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
+                    return {"steps": steps, "snapshot": self.get_snapshot(project_id), "stopped": True, "metrics": metrics}
+                workflow = self._workflow(project_id)
+                if workflow_stage_rank(workflow.stage) >= target_rank and not continue_from_existing_draft:
+                    break
+
+                stage_before = workflow.stage
+                room_stage, acceptance_item_id, instruction, instruction_source, proxy_ms = self._build_autopilot_instruction_with_proxy(
+                    project_id=project_id,
+                    runtime=session.runtime,
+                    workflow=workflow,
+                    timeout=timeout,
+                )
+                send_started = time.perf_counter()
+                step_id = self._make_auto_run_step_id(
+                    job_id=job_id or "autorun-sync",
+                    step_index=step_index,
+                    room_stage=room_stage,
+                    stage_before=stage_before,
+                    instruction=instruction,
+                )
+                last_step_id = step_id
+                result = self._send_message_sync(
+                    project_id,
+                    instruction,
+                    room_stage=room_stage,
+                    timeout=timeout,
+                    sender_id="user_proxy_agent",
+                    acceptance_item_id=acceptance_item_id,
+                )
+                send_ms = int((time.perf_counter() - send_started) * 1000)
+                stage_after = result["snapshot"]["workflow"]["stage"]
+                step = {
+                    "step_id": step_id,
+                    "room_stage": room_stage,
+                    "acceptance_item_id": acceptance_item_id,
+                    "owner_agent": self._owner_for_stage(project_id, room_stage),
+                    "instruction": instruction,
+                    "reply": result["reply"],
+                    "workflow_stage": stage_after,
+                    "stage_before": stage_before,
+                    "stage_after": stage_after,
+                    "duration_ms": proxy_ms + send_ms,
+                    "instruction_source": instruction_source,
+                }
+                steps, _ = self._merge_auto_run_steps(steps, [step])
+                metrics["proxy_ms_total"] += proxy_ms
+                metrics["send_ms_total"] += send_ms
+                metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
+                if progress_callback is not None:
+                    progress_callback(step, result["snapshot"], result["chain_id"], dict(metrics))
+                if should_stop is not None and should_stop():
+                    metrics["ended_at"] = datetime.now().isoformat()
+                    metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
+                    return {"steps": steps, "snapshot": result["snapshot"], "stopped": True, "metrics": metrics}
+                if (
+                    workflow_stage_rank(result["snapshot"]["workflow"]["stage"]) >= target_rank
+                    and not continue_from_existing_draft
+                ):
+                    metrics["ended_at"] = datetime.now().isoformat()
+                    metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
+                    return {"steps": steps, "snapshot": result["snapshot"], "metrics": metrics}
+        except Exception as exc:
+            metrics["error_step_id"] = last_step_id
+            metrics["ended_at"] = datetime.now().isoformat()
+            metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
+            setattr(exc, "_auto_run_error_step_id", last_step_id)
+            raise
+
+        metrics["ended_at"] = datetime.now().isoformat()
+        metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
+        return {"steps": steps, "snapshot": self.get_snapshot(project_id), "metrics": metrics}
+
+    def _mark_stale_job_if_needed(self, job: dict, stale_after_seconds: float = 120.0) -> dict:
+        if job["status"] != "running":
+            return job
+        updated_at = datetime.fromisoformat(job["updated_at"])
+        if (datetime.now() - updated_at).total_seconds() <= stale_after_seconds:
+            return job
+        persisted = self.backend.services.background_job_service.upsert(
+            job_id=job["job_id"],
+            project_id=job["project_id"],
+            kind=job["kind"],
+            chain_id=job["chain_id"],
+            status="failed",
+            payload=job.get("payload", {}),
+            result=job.get("result"),
+            steps=job.get("steps", []),
+            error="Background job became stale and was closed automatically.",
+        )
+        return persisted.to_dict()
+
+    def list_projects(self) -> list[dict]:
+        return [project.to_dict() for project in self.backend.list_projects()]
+
+    def list_project_agents(self, project_id: str) -> list[dict]:
+        return [agent.to_dict() for agent in self.backend.services.agent_registry_service.list_project_agents(project_id)]
+
+    def list_agent_evaluations(self, project_id: str, agent_id: str) -> list[dict]:
+        return [evaluation.to_dict() for evaluation in self.backend.services.agent_evaluation_service.list_for_agent(project_id, agent_id)]
+
+    def optimize_agent(self, project_id: str, agent_id: str, extra_guidance: str = "") -> dict:
+        profile = self.backend.services.agent_evaluation_service.optimize_agent(project_id, agent_id, extra_guidance=extra_guidance)
+        if profile is None:
+            raise ValueError(f"Unknown agent_id for project: {agent_id}")
+        return {"agent": profile.to_dict(), "snapshot": self.get_snapshot(project_id)}
+
+    def list_project_rooms(self, project_id: str) -> list[dict]:
+        return [self._snapshot_builder._serialize_room(project_id, room) for room in self.backend.services.room_service.list_rooms(project_id)]
+
+    def list_project_chapters(self, project_id: str) -> list[dict]:
+        return [chapter.to_dict() for chapter in self.backend.services.chapter_sequence_service.list_project_chapters(project_id)]
+
+    def list_project_characters(self, project_id: str) -> list[dict]:
+        return [character.to_dict() for character in self.backend.services.character_registry_service.list_project_characters(project_id)]
+
+    def list_project_foreshadows(self, project_id: str) -> list[dict]:
+        return [entry.to_dict() for entry in self.backend.services.foreshadow_service.list_project_foreshadows(project_id)]
+
+    def review_story(self, project_id: str) -> dict:
+        summary = self.backend.services.summarize_project_state(project_id)
+        warnings = list(summary["consistency"].get("warnings", []))
+        recommendations = []
+        workflow = self._workflow(project_id)
+        if workflow.stage == "awaiting_canon_confirmation":
+            recommendations.append("先确认当前设定，再推进结构阶段。")
+        elif workflow.stage == "ready_for_outline":
+            recommendations.append("当前最优先是生成正式大纲。")
+        elif workflow.stage == "ready_for_detail_outline":
+            recommendations.append("当前最优先是生成目标章节的 chapter plan。")
+        elif workflow.stage == "ready_for_director_review":
+            recommendations.append("当前最优先是产出 director notes。")
+        elif workflow.stage == "ready_for_chapter":
+            recommendations.append("当前可以交给章节写手生成 brief 和 draft。")
+        else:
+            recommendations.append("当前已有章节草稿，可以继续推进下一章或安排修订。")
+        return {
+            "project_id": project_id,
+            "summary": summary,
+            "warnings": warnings,
+            "recommendations": recommendations,
+            "snapshot": self.get_snapshot(project_id),
+        }
+
+    def generate_next_chapter(
+        self,
+        project_id: str,
+        chain_id: str | None = None,
+        room_stage: str | None = None,
+        timeout: float = 120.0,
+    ) -> dict:
+        workflow = self._workflow(project_id)
+        if workflow.stage == "ready_for_detail_outline":
+            target_stage = room_stage or "stage2_outline"
+            message = "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+        elif workflow.stage == "ready_for_director_review":
+            target_stage = room_stage or "stage3_director"
+            message = "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
+        elif workflow.stage == "ready_for_chapter":
+            target_stage = room_stage or "stage3_director"
+            message = "@director 请继续生成下一章。"
+        else:
+            target_stage = room_stage or workflow_room_stage(workflow)
+            message = "@director 继续生成下一章。"
+        return self._send_message_sync(
+            project_id=project_id,
+            message=message,
+            chain_id=chain_id,
+            timeout=timeout,
+            room_stage=target_stage,
+        )
+
+    def generate_next_chapter(
+        self,
+        project_id: str,
+        chain_id: str | None = None,
+        room_stage: str | None = None,
+        timeout: float = 120.0,
+    ) -> dict:
+        workflow = self._workflow(project_id)
+        def _compat_room_gate_summary(project_summary: dict | None = None) -> dict | None:
+            if project_summary is not None:
+                room_order = list(project_summary.get("room_order") or [])
+                pending_stages = list(project_summary.get("pending_room_stages") or [])
+                return {
+                    "total": int(project_summary.get("total_rooms") or len(room_order)),
+                    "completed": int(project_summary.get("completed_rooms") or 0),
+                    "all_passed": bool(project_summary.get("all_rooms_completed")),
+                    "passed_stages": [stage for stage in room_order if stage not in pending_stages],
+                    "pending_stages": pending_stages,
+                }
+            return getattr(workflow, "room_gate_summary", None)
+        missing = set(workflow.chapter_gate.get("missing", []))
+        if "outline" in missing:
+            target_stage = room_stage or "stage1_world"
+            snapshot = self.get_snapshot(project_id, chain_id=chain_id, room_stage=target_stage)
+            return {
+                "project_id": project_id,
+                "chain_id": snapshot["chain_id"],
+                "reply": "下一章前置未通过：缺少 outline。",
+                "chapter_gate": workflow.chapter_gate,
+                "room_gate_summary": _compat_room_gate_summary(),
+                "snapshot": snapshot,
+            }
+        if "chapter_plan" in missing:
+            target_stage = room_stage or "stage2_outline"
+            message = "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+        elif "director_notes" in missing:
+            target_stage = room_stage or "stage3_director"
+            message = "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
+        else:
+            target_stage = room_stage or "stage3_director"
+            message = "@director 请继续生成下一章。"
+        if not missing:
+            acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+            summary = acceptance_state["project_summary"]
+            if not summary["all_rooms_completed"]:
+                target_stage = summary["pending_room_stages"][0] if summary["pending_room_stages"] else (room_stage or "stage3_director")
+                snapshot = self.get_snapshot(project_id, chain_id=chain_id, room_stage=target_stage)
+                room = self.backend.services.room_service.get_room_by_stage(project_id, target_stage)
+                room_label = room.title if room is not None else target_stage
+                return {
+                    "project_id": project_id,
+                    "chain_id": snapshot["chain_id"],
+                    "reply": f"下一章前置未通过：{room_label} 的推进清单尚未通过，请先补齐该频道要求。",
+                    "chapter_gate": workflow.chapter_gate,
+                    "room_gate_summary": _compat_room_gate_summary(summary),
+                    "project_acceptance_summary": summary,
+                    "snapshot": snapshot,
+                }
+        result = self._send_message_sync(
+            project_id=project_id,
+            message=message,
+            chain_id=chain_id,
+            timeout=timeout,
+            room_stage=target_stage,
+        )
+        result["chapter_gate"] = self._workflow(project_id).chapter_gate
+        project_acceptance_summary = self.backend.services.build_acceptance_snapshot(project_id)["project_summary"]
+        result["project_acceptance_summary"] = project_acceptance_summary
+        result["room_gate_summary"] = _compat_room_gate_summary(project_acceptance_summary)
+        return result
+
+    def cancel_canon_entry(self, project_id: str, canon_id: str) -> dict:
+        entry = self.backend.services.canon_service.update_entry_status(canon_id, "proposed")
+        if entry is None or entry.project_id != project_id:
+            raise ValueError(f"Unknown canon_id for project: {canon_id}")
+        return {"canon_entry": entry.to_dict(), "snapshot": self.get_snapshot(project_id)}
+
+    def create_auto_run_job(
+        self,
+        project_id: str,
+        *,
+        max_steps: int = 4,
+        stop_stage: str = "draft_available",
+        timeout: float = 120.0,
+    ) -> dict:
+        existing = self.backend.services.background_job_service.list_running_by_project(project_id, "auto_run")
+        if existing:
+            return self.get_auto_run_job(existing[0].job_id)
+
+        stage = self._resolve_room_stage(project_id)
+        chain_id = self._resolve_chain(project_id, stage)
+        job_id = f"autorun-{uuid.uuid4().hex[:12]}"
+        self._upsert_auto_run_job(
+            job_id=job_id,
+            project_id=project_id,
+            chain_id=chain_id,
+            status="running",
+            max_steps=max_steps,
+            stop_stage=stop_stage,
+            timeout=timeout,
+            pause_requested=False,
+            steps=[],
+            metrics=self._build_auto_run_metrics(),
+        )
+
+        def worker() -> None:
+            def should_stop() -> bool:
+                current = self.backend.services.background_job_service.get(job_id)
+                if current is None:
+                    return True
+                if current.status != "running":
+                    return True
+                return bool(current.payload.get("pause_requested"))
+
+            try:
+                def progress(step: dict, snapshot: dict, next_chain: str, metrics: dict) -> None:
+                    current = self.backend.services.background_job_service.get(job_id)
+                    pause_requested = bool(current is not None and current.payload.get("pause_requested"))
+                    self._upsert_auto_run_job(
+                        job_id=job_id,
+                        project_id=project_id,
+                        chain_id=next_chain,
+                        status="running",
+                        max_steps=max_steps,
+                        stop_stage=stop_stage,
+                        timeout=timeout,
+                        pause_requested=pause_requested,
+                        steps=[step],
+                        metrics=metrics,
+                    )
+
+                result = self._run_autopilot_sync(
+                    project_id,
+                    job_id=job_id,
+                    max_steps=max_steps,
+                    stop_stage=stop_stage,
+                    timeout=timeout,
+                    progress_callback=progress,
+                    should_stop=should_stop,
+                )
+                if result.get("stopped"):
+                    self._upsert_auto_run_job(
+                        job_id=job_id,
+                        project_id=project_id,
+                        chain_id=result["snapshot"]["chain_id"],
+                        status="paused",
+                        max_steps=max_steps,
+                        stop_stage=stop_stage,
+                        timeout=timeout,
+                        pause_requested=True,
+                        result=result,
+                        steps=result["steps"],
+                        metrics=result.get("metrics"),
+                        error="Paused by user.",
+                    )
+                    return
+                self._upsert_auto_run_job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    chain_id=result["snapshot"]["chain_id"],
+                    status="completed",
+                    max_steps=max_steps,
+                    stop_stage=stop_stage,
+                    timeout=timeout,
+                    pause_requested=False,
+                    result=result,
+                    steps=result["steps"],
+                    metrics=result.get("metrics"),
+                )
+            except Exception as exc:  # pragma: no cover - defensive background path
+                current = self.backend.services.background_job_service.get(job_id)
+                existing_metrics = (
+                    current.payload.get("metrics")
+                    if current is not None and isinstance(current.payload.get("metrics"), dict)
+                    else self._build_auto_run_metrics()
+                )
+                existing_metrics["error_step_id"] = getattr(exc, "_auto_run_error_step_id", existing_metrics.get("error_step_id"))
+                existing_metrics["ended_at"] = datetime.now().isoformat()
+                existing_metrics["total_duration_ms"] = int(existing_metrics.get("proxy_ms_total", 0)) + int(existing_metrics.get("send_ms_total", 0))
+                self._upsert_auto_run_job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    chain_id=current.chain_id if current is not None else chain_id,
+                    status="failed",
+                    max_steps=max_steps,
+                    stop_stage=stop_stage,
+                    timeout=timeout,
+                    pause_requested=False,
+                    steps=current.steps if current is not None else [],
+                    metrics=existing_metrics,
+                    error=str(exc),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+        return self.get_auto_run_job(job_id)
+
+    def get_auto_run_job(self, job_id: str) -> dict:
+        job = self.backend.services.background_job_service.get(job_id)
+        if job is None or job.kind != "auto_run":
+            raise ValueError(f"Unknown auto_run job_id: {job_id}")
+        payload = self._mark_stale_job_if_needed(job.to_dict(), stale_after_seconds=max(120.0, float(job.payload.get("timeout", 120.0)) + 20.0))
+        payload["snapshot"] = self.get_snapshot(payload["project_id"], chain_id=payload["chain_id"])
+        return payload
+
+    def pause_auto_run_job(self, job_id: str) -> dict:
+        job = self.backend.services.background_job_service.get(job_id)
+        if job is None or job.kind != "auto_run":
+            raise ValueError(f"Unknown auto_run job_id: {job_id}")
+        if job.status != "running":
+            return self.get_auto_run_job(job_id)
+        payload = dict(job.payload)
+        payload["pause_requested"] = True
+        self.backend.services.background_job_service.upsert(
+            job_id=job.job_id,
+            project_id=job.project_id,
+            kind=job.kind,
+            chain_id=job.chain_id,
+            status="running",
+            payload=payload,
+            result=job.result,
+            steps=job.steps,
+            error=job.error,
+        )
+        return self.get_auto_run_job(job_id)
+
+    def auto_run_project(
+        self,
+        project_id: str,
+        *,
+        max_steps: int = 4,
+        stop_stage: str = "draft_available",
+        timeout: float = 120.0,
+    ) -> dict:
+        return self._run_autopilot_sync(project_id, max_steps=max_steps, stop_stage=stop_stage, timeout=timeout)
+
+    def create_room(
+        self,
+        project_id: str,
+        title: str,
+        description: str = "",
+        owner_agent_id: str | None = None,
+        stage: str | None = None,
+    ) -> dict:
+        room = self.backend.services.room_service.create_room(project_id, title, description, owner_agent_id, stage)
+        self.backend.services.room_thread_service.ensure_thread(room)
+        workflow = self._workflow(project_id)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=room.stage)
+        return {"room": self._snapshot_builder._serialize_room(project_id, room), "snapshot": self.get_snapshot(project_id)}
+
+    def reorder_rooms(self, project_id: str, room_ids: list[str]) -> dict:
+        rooms = self.backend.services.room_service.reorder_rooms(project_id, room_ids)
+        return {
+            "rooms": [self._snapshot_builder._serialize_room(project_id, room) for room in rooms],
+            "snapshot": self.get_snapshot(project_id),
+        }
+
+    def create_acceptance_item(
+        self,
+        *,
+        project_id: str,
+        room_stage: str,
+        title: str,
+        supplemental_content: str = "",
+        expected_result: str = "",
+        discussion_direction: str = "",
+        acceptance_criteria: Optional[list[str]] = None,
+    ) -> dict:
+        item = self.backend.services.acceptance_checklist_service.create_custom_item(
+            project_id=project_id,
+            room_stage=room_stage,
+            title=title,
+            supplemental_content=supplemental_content,
+            expected_result=expected_result,
+            discussion_direction=discussion_direction,
+            acceptance_criteria=list(acceptance_criteria or []),
+        )
+        return {"item": item.to_dict(), "snapshot": self.get_snapshot(project_id, room_stage=room_stage)}
+
+    def update_acceptance_item(
+        self,
+        *,
+        project_id: str,
+        item_id: str,
+        title: str | None = None,
+        supplemental_content: str | None = None,
+        expected_result: str | None = None,
+        discussion_direction: str | None = None,
+        acceptance_criteria: Optional[list[str]] = None,
+    ) -> dict:
+        item = self.backend.services.acceptance_checklist_service.update_item(
+            item_id,
+            title=title,
+            supplemental_content=supplemental_content,
+            expected_result=expected_result,
+            discussion_direction=discussion_direction,
+            acceptance_criteria=list(acceptance_criteria) if acceptance_criteria is not None else None,
+        )
+        if item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+        return {"item": item.to_dict(), "snapshot": self.get_snapshot(project_id, room_stage=item.room_stage)}
+
+    def reorder_acceptance_items(self, project_id: str, room_stage: str, item_ids: list[str]) -> dict:
+        items = self.backend.services.acceptance_checklist_service.reorder_room_items(project_id, room_stage, item_ids)
+        return {"items": [item.to_dict() for item in items], "snapshot": self.get_snapshot(project_id, room_stage=room_stage)}
+
+    def reopen_acceptance_item(self, project_id: str, item_id: str) -> dict:
+        item = self.backend.services.acceptance_checklist_service.reopen_item(item_id)
+        if item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+        return {"item": item.to_dict(), "snapshot": self.get_snapshot(project_id, room_stage=item.room_stage)}
+
+    def archive_acceptance_item(self, project_id: str, item_id: str) -> dict:
+        item = self.backend.services.acceptance_checklist_service.archive_item(item_id)
+        if item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+        return {"item": item.to_dict(), "snapshot": self.get_snapshot(project_id, room_stage=item.room_stage)}
+
+    def restore_acceptance_item(self, project_id: str, item_id: str) -> dict:
+        item = self.backend.services.acceptance_checklist_service.restore_item(item_id)
+        if item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+        return {"item": item.to_dict(), "snapshot": self.get_snapshot(project_id, room_stage=item.room_stage)}
+
+    def delete_acceptance_item(self, project_id: str, item_id: str) -> dict:
+        item = self.backend.services.acceptance_checklist_service.get_item(item_id)
+        if item is None or item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+        room_stage = item.room_stage
+        self.backend.services.acceptance_checklist_service.delete_item(item_id)
+        return {"deleted": True, "item_id": item_id, "snapshot": self.get_snapshot(project_id, room_stage=room_stage)}
+
+    def invite_agent_to_room(self, project_id: str, stage: str, agent_id: str) -> dict:
+        agent = self.backend.services.room_service.invite_agent(project_id, stage, agent_id)
+        with self._lock:
+            if project_id in self._sessions:
+                session = self._sessions.pop(project_id)
+                session.runtime.workspace.close()
+        return {"agent": agent.to_dict(), "stage": stage, "snapshot": self.get_snapshot(project_id)}
+
+    def create_agent(
+        self,
+        project_id: str,
+        name: str,
+        label: str,
+        description: str,
+        kind: str = "specialist",
+        system_prompt: str | None = None,
+    ) -> dict:
+        agent = self.backend.services.agent_registry_service.create_agent(
+            project_id=project_id,
+            name=name,
+            label=label,
+            description=description,
+            kind=kind,
+            system_prompt=system_prompt,
+        )
+        with self._lock:
+            if project_id in self._sessions:
+                session = self._sessions.pop(project_id)
+                session.runtime.workspace.close()
+        return {"agent": agent.to_dict(), "snapshot": self.get_snapshot(project_id)}
+
+    def activate_room(self, project_id: str, stage: str) -> dict:
+        room, _ = self._ensure_room_thread(project_id, stage)
+        workflow = self._workflow(project_id)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=stage)
+        return {"stage": stage, "snapshot": self.get_snapshot(project_id, room_stage=room.stage)}
+
+    def get_status(self) -> dict:
+        env_path = self.config.env_path.resolve() if isinstance(self.config.env_path, Path) else self.config.env_path
+        return {
+            "status": "ok" if self.agent_runtime is not None else "error",
+            "provider": self.agent_runtime.llm_config.provider if self.agent_runtime is not None else "openai",
+            "model": self.agent_runtime.llm_config.model if self.agent_runtime is not None else None,
+            "provider_source": self.agent_runtime.mode_source if self.agent_runtime is not None else None,
+            "config_valid": self.agent_runtime is not None,
+            "error": self._runtime_error,
+            "env_path": str(env_path) if env_path else None,
+            "env_exists": bool(env_path and Path(env_path).exists()),
+            "data_dir": str(self.config.data_dir),
+        }
+
+    def reload_runtime(self) -> dict:
+        with self._lock:
+            self._resolve_runtime()
+            for session in self._sessions.values():
+                session.runtime.workspace.close()
+            self._sessions.clear()
+        return self.get_status()
+
+    def create_project(self, title: str, genre: str, premise: str) -> dict:
+        project = self.backend.create_project(title=title, genre=genre, premise=premise)
+        return self.get_snapshot(project.project_id)
+
+    def delete_project(self, project_id: str) -> dict:
+        project = self.backend.get_project(project_id)
+        if project is None:
+            raise ValueError(f"Unknown project_id: {project_id}")
+
+        with self._lock:
+            session = self._sessions.pop(project_id, None)
+            if session is not None:
+                session.runtime.workspace.close()
+
+        deleted = self.backend.delete_project(project_id)
+        if not deleted:
+            raise ValueError(f"Unknown project_id: {project_id}")
+
+        workspace_path = Path(self._workspace_db_path(project_id))
+        for suffix in ("", "-wal", "-shm"):
+            target = workspace_path if not suffix else Path(f"{workspace_path}{suffix}")
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+        return {
+            "project_id": project_id,
+            "title": project.title,
+            "deleted": True,
+        }
+
+    def send_message(
+        self,
+        project_id: str,
+        message: str,
+        chain_id: str | None = None,
+        timeout: float = 60.0,
+        room_stage: str | None = None,
+        acceptance_item_id: str | None = None,
+    ) -> dict:
+        return self._send_message_sync(
+            project_id,
+            message,
+            chain_id=chain_id,
+            timeout=timeout,
+            room_stage=room_stage,
+            acceptance_item_id=acceptance_item_id,
+        )
+
+    def create_chat_job(
+        self,
+        project_id: str,
+        message: str,
+        chain_id: str | None = None,
+        timeout: float = 60.0,
+        room_stage: str | None = None,
+        acceptance_item_id: str | None = None,
+    ) -> dict:
+        stage = self._resolve_room_stage(project_id, room_stage)
+        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id)
+        job_id = f"job-{uuid.uuid4().hex[:12]}"
+        self.backend.services.background_job_service.upsert(
+            job_id=job_id,
+            project_id=project_id,
+            kind="chat",
+            chain_id=resolved_chain_id,
+            status="running",
+            payload={
+                "message": message,
+                "timeout": timeout,
+                "room_stage": room_stage,
+                "acceptance_item_id": acceptance_item_id,
+            },
+            steps=[],
+        )
+
+        def worker() -> None:
+            try:
+                result = self._send_message_sync(
+                    project_id=project_id,
+                    message=message,
+                    chain_id=resolved_chain_id,
+                    timeout=timeout,
+                    room_stage=room_stage,
+                    acceptance_item_id=acceptance_item_id,
+                )
+                self.backend.services.background_job_service.upsert(
+                    job_id=job_id,
+                    project_id=project_id,
+                    kind="chat",
+                    chain_id=result["chain_id"],
+                    status="completed",
+                    payload={
+                        "message": message,
+                        "timeout": timeout,
+                        "room_stage": room_stage,
+                        "acceptance_item_id": acceptance_item_id,
+                    },
+                    result=result,
+                    steps=[],
+                )
+            except Exception as exc:  # pragma: no cover - defensive background path
+                self.backend.services.background_job_service.upsert(
+                    job_id=job_id,
+                    project_id=project_id,
+                    kind="chat",
+                    chain_id=resolved_chain_id,
+                    status="failed",
+                    payload={
+                        "message": message,
+                        "timeout": timeout,
+                        "room_stage": room_stage,
+                        "acceptance_item_id": acceptance_item_id,
+                    },
+                    steps=[],
+                    error=str(exc),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+        return self.get_chat_job(job_id)
+
+    def get_chat_job(self, job_id: str) -> dict:
+        job = self.backend.services.background_job_service.get(job_id)
+        if job is None or job.kind != "chat":
+            raise ValueError(f"Unknown job_id: {job_id}")
+        payload = self._mark_stale_job_if_needed(job.to_dict(), stale_after_seconds=max(90.0, float(job.payload.get("timeout", 60.0)) + 20.0))
+        payload["snapshot"] = self.get_snapshot(payload["project_id"], chain_id=payload["chain_id"])
+        payload["activity"] = payload["snapshot"]["activity"]
+        payload["message"] = payload["payload"].get("message", "")
+        return payload
+
+    def _snapshot_stream_payload(self, snapshot: dict) -> dict:
+        return {
+            "project": snapshot["project"],
+            "chain_id": snapshot["chain_id"],
+            "provider": snapshot["provider"],
+            "model": snapshot["model"],
+            "provider_source": snapshot["provider_source"],
+            "conversation": snapshot["conversation"],
+            "stream_preview": snapshot["stream_preview"],
+            "summary": snapshot["summary"],
+            "workflow": snapshot["workflow"],
+            "room_workflows": snapshot.get("room_workflows"),
+            "rooms": snapshot.get("rooms", []),
+            "current_room": snapshot["current_room"],
+            "acceptance_items_by_room": snapshot.get("acceptance_items_by_room", {}),
+            "acceptance_summary_by_room": snapshot.get("acceptance_summary_by_room", {}),
+            "project_acceptance_summary": snapshot.get("project_acceptance_summary"),
+            "activity": snapshot["activity"][-12:],
+        }
+
+    def get_chat_job_stream_payload(self, job_id: str, include_snapshot: bool = False) -> dict:
+        payload = self.get_chat_job(job_id)
+        if include_snapshot:
+            return payload
+        result = dict(payload)
+        snapshot = result.pop("snapshot")
+        result["preview"] = self._snapshot_stream_payload(snapshot)
+        return result
+
+    def get_snapshot(
+        self,
+        project_id: str,
+        chain_id: str | None = None,
+        room_stage: str | None = None,
+    ) -> dict:
+        session = self._get_or_create_session(project_id)
+        stage = self._resolve_room_stage(project_id, room_stage)
+        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id)
+        resolved_chain_id = self._sync_rollover(project_id, stage, session.runtime, resolved_chain_id)
+        workflow = self._workflow(project_id)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=stage)
+        return self._snapshot_builder.build_snapshot(
+            runtime=session.runtime,
+            project_id=project_id,
+            chain_id=resolved_chain_id,
+            current_room_stage=stage,
+        )

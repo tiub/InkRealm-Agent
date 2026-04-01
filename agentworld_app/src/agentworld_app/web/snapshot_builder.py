@@ -1,0 +1,585 @@
+from __future__ import annotations
+
+import json
+
+from agentflow import PacketType, format_chain_trace, get_chain_packets
+
+from ..domain.models import AgentProfile, Room
+from ..domain.services import ServiceContainer
+from ..domain.workflow import WorkflowState, room_gate_summary
+from ..runtime.agents import describe_agent_permissions, resolve_agent_prompt
+from ..runtime.workspace_factory import NovelRuntime
+
+
+class SnapshotBuilder:
+    def __init__(self, services: ServiceContainer):
+        self.services = services
+
+    def _append_unique_chain(self, chain_ids: list[str], chain_id: str | None) -> None:
+        if not chain_id:
+            return
+        if chain_id in chain_ids:
+            return
+        chain_ids.append(chain_id)
+
+    def _find_rollover_predecessor(self, runtime: NovelRuntime, chain_id: str) -> str | None:
+        for packet in get_chain_packets(runtime.workspace, chain_id):
+            previous_chain = packet.get_metadata("rollover_from_chain")
+            if previous_chain is None:
+                continue
+            previous_chain_id = str(previous_chain).strip()
+            if previous_chain_id:
+                return previous_chain_id
+        return None
+        if tool_name == "save_acceptance_result":
+            title = str(content.get("title") or content.get("summary") or "验收结果").strip()
+            return f"已写入验收结果：{title}"
+
+        if tool_name == "review_acceptance_result":
+            score = content.get("review_score")
+            passed = content.get("review_passed")
+            return f"验收复核{'通过' if passed else '未通过'}：{score} 分"
+
+        if tool_name == "complete_acceptance_item":
+            title = str(content.get("title") or "验收项").strip()
+            return f"已完结验收项：{title}"
+
+        return None
+
+    def _rollover_ancestors(
+        self,
+        runtime: NovelRuntime,
+        start_chain_id: str,
+        max_hops: int = 12,
+    ) -> list[str]:
+        ancestors: list[str] = []
+        visited = {start_chain_id}
+        current_chain = start_chain_id
+
+        for _ in range(max_hops):
+            previous_chain = self._find_rollover_predecessor(runtime, current_chain)
+            if not previous_chain or previous_chain in visited:
+                break
+            ancestors.append(previous_chain)
+            visited.add(previous_chain)
+            current_chain = previous_chain
+
+        return ancestors
+
+    def _sender_label(self, project_id: str, sender_id: str) -> str:
+        if sender_id == "user":
+            return "用户"
+        if sender_id == "user_proxy_agent":
+            return "用户代办"
+        if sender_id == "workflow_orchestrator":
+            return "流程系统"
+        for agent in self.services.agent_registry_service.list_project_agents(project_id):
+            if sender_id.startswith(agent.name):
+                return agent.label
+        return sender_id
+
+    def _serialize_agent_profile(self, profile: AgentProfile) -> dict:
+        payload = profile.to_dict()
+        payload["effective_system_prompt"] = resolve_agent_prompt(profile)
+        payload["permissions"] = describe_agent_permissions(profile)
+        return payload
+
+    def _room_chain_ids(
+        self,
+        project_id: str,
+        room_stage: str,
+        fallback_chain_id: str | None = None,
+        runtime: NovelRuntime | None = None,
+    ) -> list[str]:
+        thread = self.services.room_thread_service.get_by_stage(project_id, room_stage)
+        if thread is None:
+            return [fallback_chain_id] if fallback_chain_id else []
+
+        ids: list[str] = []
+        if runtime is not None:
+            ancestors = self._rollover_ancestors(runtime, thread.current_chain_id)
+            for chain_id in reversed(ancestors):
+                self._append_unique_chain(ids, chain_id)
+
+        self._append_unique_chain(ids, thread.previous_chain_id)
+        self._append_unique_chain(ids, thread.current_chain_id)
+        self._append_unique_chain(ids, fallback_chain_id)
+        return ids
+
+    def _snapshot_chain_ids(
+        self,
+        runtime: NovelRuntime,
+        project_id: str,
+        current_room_stage: str,
+        chain_id: str,
+    ) -> list[str]:
+        ids = self._room_chain_ids(
+            project_id,
+            current_room_stage,
+            fallback_chain_id=chain_id,
+            runtime=runtime,
+        )
+        self._append_unique_chain(ids, chain_id)
+        return ids
+
+    def _iter_snapshot_packets(
+        self,
+        runtime: NovelRuntime,
+        chain_ids: list[str],
+    ) -> list:
+        packets = []
+        seen_ids: set[str] = set()
+        for target_chain_id in chain_ids:
+            for packet in get_chain_packets(runtime.workspace, target_chain_id):
+                if packet.id in seen_ids:
+                    continue
+                seen_ids.add(packet.id)
+                packets.append(packet)
+        packets.sort(key=lambda packet: packet.timestamp)
+        return packets
+
+    def _strip_internal_context(self, content: str) -> str:
+        normalized = content.strip()
+        if not normalized.startswith("<<ROOM_CONTEXT>>"):
+            return normalized
+        for separator in ("\n\n", "\n"):
+            marker_pos = normalized.find(separator)
+            if marker_pos >= 0:
+                stripped = normalized[marker_pos + len(separator) :].strip()
+                if stripped:
+                    return stripped
+        return ""
+
+    def _display_content(self, packet) -> str:
+        content = str(packet.content)
+        if str(packet.sender_id) in {"user", "user_proxy_agent"}:
+            return self._strip_internal_context(content)
+        return content.strip()
+
+    def _strip_tool_trace_lines(self, text: str) -> str:
+        lines = text.splitlines()
+        kept = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[Tool Call]"):
+                continue
+            if stripped.startswith("[Tool Result]"):
+                continue
+            if stripped.startswith("[Tool Error]"):
+                continue
+            kept.append(line)
+        return "\n".join(kept).strip()
+
+    def _truncate_text(self, text: str, limit: int = 180) -> str:
+        normalized = " ".join(text.split())
+        if len(normalized) <= limit:
+            return normalized
+        return f"{normalized[:limit].rstrip()}..."
+
+    def _tool_response_summary(self, tool_name: str, content: object) -> str | None:
+        if not isinstance(content, dict):
+            return None
+
+        if tool_name == "publish_canon":
+            category = str(content.get("category") or "设定").strip()
+            title = str(content.get("title") or "未命名条目").strip()
+            status = str(content.get("status") or "proposed").strip().lower()
+            prefix = "已确认设定" if status == "approved" else "已入库设定"
+            return f"{prefix}：[{category}] {title}"
+
+        if tool_name == "approve_canon":
+            approved_count = int(content.get("approved_count") or 0)
+            return f"已确认设定 {approved_count} 条"
+
+        if tool_name == "save_artifact":
+            kind = str(content.get("kind") or "artifact").strip()
+            title = str(content.get("title") or "未命名产物").strip()
+            kind_mapping = {
+                "outline": "故事大纲",
+                "chapter_plan": "章节计划",
+                "director_notes": "导演笔记",
+                "chapter_brief": "章节 brief",
+                "chapter_draft": "章节草稿",
+            }
+            kind_label = kind_mapping.get(kind, kind.replace("_", " "))
+            return f"已保存产物：{kind_label} · {title}"
+
+        if tool_name == "upsert_character_profile":
+            name = str(content.get("name") or "未知角色").strip()
+            role = str(content.get("role") or "").strip()
+            return f"角色档案已更新：{name}{f'（{role}）' if role else ''}"
+
+        if tool_name == "publish_foreshadow":
+            title = str(content.get("title") or "未命名伏笔").strip()
+            return f"已登记伏笔：{title}"
+
+        if tool_name == "resolve_foreshadow":
+            title = str(content.get("title") or content.get("foreshadow_id") or "伏笔").strip()
+            status = str(content.get("status") or "paid_off").strip()
+            return f"伏笔状态已更新：{title} → {status}"
+
+        if tool_name == "create_project_agent":
+            agent = content.get("agent")
+            if isinstance(agent, dict):
+                label = str(agent.get("label") or agent.get("name") or "协作者").strip()
+                return f"已创建协作者：{label}"
+            return "已创建协作者"
+
+        if tool_name == "invite_agent_to_room":
+            agent = content.get("agent")
+            if isinstance(agent, dict):
+                label = str(agent.get("label") or agent.get("name") or "协作者").strip()
+                return f"已邀请协作者：{label}"
+            return "已邀请协作者"
+
+        if tool_name == "ensure_specialist_agent":
+            created = len(content.get("created_agents") or [])
+            invited = len(content.get("invited_agents") or [])
+            if created == 0 and invited == 0:
+                return "协作评估：当前不需要新增协作者"
+            return f"协作评估：新增 {created} 位，邀请 {invited} 位"
+
+        if tool_name == "advance_story_stage":
+            from_stage = str(content.get("from_stage") or "").strip()
+            to_stage = str(content.get("to_stage") or from_stage).strip()
+            allowed = bool(content.get("allowed"))
+            if allowed and from_stage and to_stage and from_stage != to_stage:
+                return f"阶段推进成功：{from_stage} → {to_stage}"
+            if allowed:
+                return f"阶段检查完成：{to_stage}"
+            return f"阶段推进未通过：仍停留在 {from_stage or to_stage}"
+
+        return None
+
+    def _compact_error_message(self, content: object) -> str:
+        if isinstance(content, dict):
+            for key in ("error", "message", "detail"):
+                value = content.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return self._truncate_text(json.dumps(content, ensure_ascii=False, sort_keys=True), 180)
+        if isinstance(content, str):
+            raw = content.strip()
+            if not raw:
+                return "未知错误"
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                return self._truncate_text(raw, 180)
+            if isinstance(parsed, dict):
+                for key in ("error", "message", "detail"):
+                    value = parsed.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+            return self._truncate_text(raw, 180)
+        return self._truncate_text(str(content), 180)
+
+    def _is_user_proxy_planning_reply(self, runtime: NovelRuntime, packet) -> bool:
+        if packet.type != PacketType.NORMAL:
+            return False
+        sender_id = str(packet.sender_id)
+        if not sender_id.startswith("user_proxy_agent"):
+            return False
+        if not packet.parent_id:
+            return False
+        parent = runtime.workspace.info_manager.get_by_id(packet.parent_id)
+        if parent is None:
+            return False
+        if str(parent.sender_id) != "autopilot_orchestrator":
+            return False
+        if not isinstance(parent.content, dict):
+            return False
+        if parent.content.get("mode") != "all":
+            return False
+        request = parent.content.get("request")
+        return isinstance(request, str) and "user_proxy_agent" in request
+
+    def _conversation(
+        self,
+        runtime: NovelRuntime,
+        project_id: str,
+        chain_ids: list[str],
+    ) -> list[dict]:
+        items: list[dict] = []
+        for packet in self._iter_snapshot_packets(runtime, chain_ids):
+            if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
+                continue
+            if packet.get_metadata("rollover_summary") or packet.get_metadata("rollover_handoff"):
+                continue
+
+            if packet.type == PacketType.NORMAL:
+                if self._is_user_proxy_planning_reply(runtime, packet):
+                    continue
+                sender_id = str(packet.sender_id)
+                display_content = self._strip_tool_trace_lines(self._display_content(packet))
+                if not display_content:
+                    continue
+                items.append(
+                    {
+                        "role": "assistant" if sender_id not in {"user", "user_proxy_agent"} else "user",
+                        "content": display_content,
+                        "label": self._sender_label(project_id, sender_id),
+                        "sender": sender_id,
+                        "packet_id": packet.id,
+                        "chain_id": packet.chain_id,
+                        "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
+                        "timestamp": packet.timestamp.isoformat(),
+                    }
+                )
+                continue
+
+            # Surface nested agent collaboration as readable conversation:
+            # when an owner agent calls another *_agent and receives RESPONSE,
+            # render it as assistant speech in timeline.
+            if packet.type == PacketType.RESPONSE:
+                tool_name = packet.get_metadata("tool_name")
+                if tool_name == "save_artifact" and isinstance(packet.content, dict):
+                    kind = str(packet.content.get("kind") or "").strip().lower()
+                    if kind in {"outline", "chapter_plan", "director_notes"}:
+                        title = str(packet.content.get("title") or "").strip()
+                        body = str(packet.content.get("content") or "").strip()
+                        if body:
+                            requester = str(packet.get_metadata("requester") or packet.sender_id)
+                            header = f"[{kind}] {title}".strip()
+                            merged = f"{header}\n\n{body}" if header else body
+                            items.append(
+                                {
+                                    "role": "assistant",
+                                    "content": merged.strip(),
+                                    "label": self._sender_label(project_id, requester),
+                                    "sender": requester,
+                                    "packet_id": packet.id,
+                                    "chain_id": packet.chain_id,
+                                    "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
+                                    "timestamp": packet.timestamp.isoformat(),
+                                }
+                            )
+                    continue
+                if not (isinstance(tool_name, str) and tool_name.endswith("_agent")):
+                    continue
+                display_content = self._strip_tool_trace_lines(self._display_content(packet))
+                if not display_content:
+                    continue
+                sender_id = str(packet.sender_id)
+                items.append(
+                    {
+                        "role": "assistant",
+                        "content": display_content,
+                        "label": self._sender_label(project_id, sender_id),
+                        "sender": sender_id,
+                        "packet_id": packet.id,
+                        "chain_id": packet.chain_id,
+                        "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
+                        "timestamp": packet.timestamp.isoformat(),
+                    }
+                )
+        return items
+
+    def _activity(
+        self,
+        runtime: NovelRuntime,
+        project_id: str,
+        chain_ids: list[str],
+        limit: int = 40,
+    ) -> list[dict]:
+        items: list[dict] = []
+        for packet in self._iter_snapshot_packets(runtime, chain_ids):
+            if packet.type == PacketType.STREAM:
+                continue
+            if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
+                continue
+            if packet.get_metadata("rollover_summary") or packet.get_metadata("rollover_handoff"):
+                continue
+            content = self._display_content(packet)
+            if packet.type == PacketType.CALL and isinstance(packet.content, dict):
+                tool_name = packet.content.get("tool_name") or packet.get_metadata("tool_name") or "call"
+                content = f"{tool_name}"
+            elif packet.type == PacketType.RESPONSE and packet.get_metadata("tool_name"):
+                tool_name = str(packet.get_metadata("tool_name"))
+                summary = self._tool_response_summary(tool_name, packet.content)
+                content = summary or f"{tool_name} completed"
+            elif packet.type == PacketType.ERROR and packet.get_metadata("tool_name"):
+                content = f"{packet.get_metadata('tool_name')} failed: {self._compact_error_message(content)}"
+            elif packet.type == PacketType.INTERRUPT:
+                content = self._truncate_text(content, 140)
+            else:
+                content = self._truncate_text(content, 200)
+            if not content:
+                continue
+            items.append(
+                {
+                    "id": packet.id,
+                    "packet_id": packet.id,
+                    "chain_id": packet.chain_id,
+                    "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
+                    "kind": packet.type.value,
+                    "label": self._sender_label(project_id, str(packet.sender_id)),
+                    "content": content,
+                    "timestamp": packet.timestamp.isoformat(),
+                }
+            )
+        return items[-limit:]
+
+    def _stream_preview(self, runtime: NovelRuntime, project_id: str, chain_id: str) -> list[dict]:
+        preview_by_sender: dict[str, dict] = {}
+        active_sender_ids: list[str] = []
+        packets = [packet for packet in runtime.sink.packets if packet.chain_id == chain_id]
+        packets.sort(key=lambda packet: packet.timestamp)
+
+        for packet in packets:
+            sender_id = str(packet.sender_id)
+            if packet.type == PacketType.STREAM:
+                item = preview_by_sender.get(sender_id)
+                if item is None:
+                    item = {
+                        "sender": sender_id,
+                        "label": self._sender_label(project_id, sender_id),
+                        "content": "",
+                    }
+                    preview_by_sender[sender_id] = item
+                    active_sender_ids.append(sender_id)
+                item["content"] += str(packet.content)
+                continue
+
+            if sender_id in preview_by_sender:
+                preview_by_sender.pop(sender_id, None)
+                active_sender_ids = [active_id for active_id in active_sender_ids if active_id != sender_id]
+
+        return [
+            preview_by_sender[sender_id]
+            for sender_id in active_sender_ids
+            if sender_id in preview_by_sender and preview_by_sender[sender_id]["content"].strip()
+        ]
+
+    def _serialize_room(self, project_id: str, room: Room, runtime: NovelRuntime | None = None) -> dict:
+        owner = self.services.agent_registry_service.get_agent(room.owner_agent_id)
+        thread = self.services.room_thread_service.get_by_stage(project_id, room.stage)
+        fallback_chain_id = thread.current_chain_id if thread is not None else None
+        chain_aliases = self._room_chain_ids(
+            project_id,
+            room.stage,
+            fallback_chain_id=fallback_chain_id,
+            runtime=runtime,
+        )
+
+        latest = None
+        if runtime is not None and thread is not None:
+            activity = self._activity(runtime, project_id, chain_aliases, limit=1)
+            latest = activity[-1] if activity else None
+
+        payload = room.to_dict()
+        payload["owner_agent_name"] = owner.name if owner is not None else room.owner_agent_id
+        payload["owner_agent_label"] = owner.label if owner is not None else room.owner_agent_id
+        payload["chain_id"] = fallback_chain_id
+        payload["chain_aliases"] = chain_aliases
+        payload["latest_activity_at"] = latest["timestamp"] if latest else None
+        payload["latest_activity_preview"] = latest["content"] if latest else None
+        return payload
+
+    def _current_room_snapshot(
+        self,
+        runtime: NovelRuntime,
+        project_id: str,
+        workflow: WorkflowState,
+        stage: str | None,
+    ) -> tuple[dict | None, list[dict], list[dict], list[dict]]:
+        current_stage = stage or self.services.workflow_state_service.get(project_id).active_room_stage
+        rooms = self.services.room_service.list_rooms(project_id)
+        current_room = next((room for room in rooms if room.stage == current_stage), None)
+        serialized_rooms = [self._serialize_room(project_id, room, runtime=runtime) for room in rooms]
+        if current_room is None:
+            return None, serialized_rooms, [], []
+        members = [self._serialize_agent_profile(member) for member in self.services.room_service.list_room_members(current_room.room_id)]
+        invitable = [
+            self._serialize_agent_profile(agent)
+            for agent in self.services.room_service.list_invitable_agents(project_id, current_room.room_id)
+        ]
+        return self._serialize_room(project_id, current_room, runtime=runtime), serialized_rooms, members, invitable
+
+    def _available_agents(self, project_id: str, stage: str) -> list[dict]:
+        room = self.services.room_service.get_room_by_stage(project_id, stage)
+        if room is None:
+            return []
+        member_ids = {agent.agent_id for agent in self.services.room_service.list_room_members(room.room_id)}
+        payload: list[dict] = []
+        for agent in self.services.agent_registry_service.list_project_agents(project_id):
+            if agent.kind == "meta":
+                continue
+            mention = agent.name.replace("_agent", "")
+            mention = mention.replace("world_spirit", "world").replace("chapter_writer", "chapter")
+            payload.append(
+                {
+                    "name": agent.name,
+                    "agent_id": agent.agent_id,
+                    "label": agent.label,
+                    "mention": f"@{mention}",
+                    "description": agent.description,
+                    "membership": "member" if agent.agent_id in member_ids else "invitable",
+                }
+            )
+        return payload
+
+    def build_snapshot(
+        self,
+        *,
+        runtime: NovelRuntime,
+        project_id: str,
+        chain_id: str,
+        current_room_stage: str,
+    ) -> dict:
+        project = self.services.project_service.get_project(project_id)
+        if project is None:
+            raise ValueError(f"Unknown project_id: {project_id}")
+
+        canon_entries = [entry.to_dict() for entry in self.services.canon_service.query_entries(project_id=project_id, limit=200)]
+        artifacts = [artifact.to_dict() for artifact in self.services.artifact_service.list_project_artifacts(project_id)]
+        chapters = [chapter.to_dict() for chapter in self.services.chapter_sequence_service.list_project_chapters(project_id)]
+        characters = [character.to_dict() for character in self.services.character_registry_service.list_project_characters(project_id)]
+        foreshadows = [entry.to_dict() for entry in self.services.foreshadow_service.list_project_foreshadows(project_id)]
+        summary = self.services.summarize_project_state(project_id)
+        workflow = self.services.compute_workflow(project_id)
+        room_workflows = self.services.compute_room_workflows(project_id)
+        gate_summary = room_gate_summary(room_workflows)
+        acceptance_state = self.services.build_acceptance_snapshot(project_id)
+        workflow_payload = workflow.to_dict()
+        workflow_payload["room_gate_summary"] = gate_summary
+        workflow_payload["blocking_room_stages"] = list(acceptance_state["project_summary"]["pending_room_stages"])
+        workflow_payload["can_generate_chapter"] = bool(workflow.chapter_gate.get("allowed")) and bool(
+            acceptance_state["project_summary"]["all_rooms_completed"]
+        )
+        workflow_payload["acceptance_summary"] = acceptance_state["project_summary"]
+        current_room, rooms, room_members, invitable_agents = self._current_room_snapshot(
+            runtime,
+            project_id,
+            workflow,
+            current_room_stage,
+        )
+        chain_ids = self._snapshot_chain_ids(runtime, project_id, current_room_stage, chain_id)
+
+        return {
+            "project": project.to_dict(),
+            "chain_id": chain_id,
+            "provider": runtime.provider,
+            "model": runtime.model,
+            "provider_source": runtime.provider_source,
+            "conversation": self._conversation(runtime, project_id, chain_ids),
+            "summary": summary,
+            "workflow": workflow_payload,
+            "room_workflows": {stage: item.to_dict() for stage, item in room_workflows.items()},
+            "acceptance_items_by_room": acceptance_state["items_by_room"],
+            "acceptance_summary_by_room": acceptance_state["summary_by_room"],
+            "project_acceptance_summary": acceptance_state["project_summary"],
+            "activity": self._activity(runtime, project_id, chain_ids),
+            "stream_preview": self._stream_preview(runtime, project_id, chain_id),
+            "current_room": current_room,
+            "rooms": rooms,
+            "room_members": room_members,
+            "invitable_agents": invitable_agents,
+            "available_agents": self._available_agents(project_id, current_room_stage),
+            "canon_entries": canon_entries,
+            "artifacts": artifacts,
+            "chapters": chapters,
+            "characters": characters,
+            "foreshadows": foreshadows,
+            "trace": format_chain_trace(runtime.workspace, chain_id),
+        }

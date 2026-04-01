@@ -1,0 +1,968 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+import sys
+import time
+
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT.parent))
+
+from agentflow import InfoPacket, LLMConfig, PacketType
+from agentflow.llm.base import BaseLLM, LLMResponse
+from agentworld_app.config import AppConfig
+from agentworld_app.web import create_app
+
+
+class FakeAgentLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"fake-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+        if len(last_message) > 120:
+            last_message = last_message[-120:]
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def fake_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return FakeAgentLLM(agent_name)
+
+
+def build_live_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=fake_llm_factory,
+        )
+    )
+
+
+def create_project(client: TestClient) -> dict:
+    response = client.post(
+        "/api/projects",
+        json={
+            "title": "霸王塾师",
+            "genre": "历史穿越",
+            "premise": "现代历史老师穿越到楚汉时期，成为项羽的老师并尝试逆转结局。",
+        },
+    )
+    assert response.status_code == 200
+    return response.json()["snapshot"]
+
+
+def test_health_is_error_without_runtime_provider_config(tmp_path: Path):
+    app = create_app(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["status"] == "error"
+        assert health["config_valid"] is False
+        assert health["provider"] == "openai"
+        assert health["model"] is None
+        assert "API_KEY" in (health["error"] or "")
+
+
+def test_live_only_api_endpoints_work_with_fake_llm_factory(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok"
+        assert health["config_valid"] is True
+        assert health["provider"] == "openai"
+        assert health["model"] == "test-openai-compatible"
+
+        root_response = client.get("/")
+        assert root_response.status_code == 200
+        assert "AgentWorld Studio" in root_response.text
+
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        assert snapshot["provider"] == "openai"
+        assert snapshot["model"] == "test-openai-compatible"
+        assert snapshot["current_room"]["stage"] == "stage1_world"
+
+        chat_response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={"message": "请给我当前阶段的推进建议。", "chain_id": chain_id},
+        )
+        assert chat_response.status_code == 200
+        chat_payload = chat_response.json()
+        assert chat_payload["reply"]
+        assert chat_payload["snapshot"]["project"]["project_id"] == project_id
+
+        projects_response = client.get("/api/projects")
+        assert projects_response.status_code == 200
+        assert len(projects_response.json()["projects"]) == 1
+
+        reload_response = client.post("/api/runtime/reload", json={})
+        assert reload_response.status_code == 200
+        assert reload_response.json()["status"] == "ok"
+
+
+def test_cancel_confirmed_canon_entry_updates_snapshot(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        entry = studio.backend.services.canon_service.publish_entry(
+            project_id=project_id,
+            category="world",
+            title="第一条设定",
+            content="世界观的基础规则。",
+        )
+        studio.backend.services.canon_service.approve_all(project_id)
+
+        response = client.post(f"/api/projects/{project_id}/canon/{entry.canon_id}/cancel")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["canon_entry"]["status"] == "proposed"
+        assert payload["snapshot"]["workflow"]["approved_canon"] == 0
+        assert payload["snapshot"]["workflow"]["proposed_canon"] == 1
+
+
+def test_acceptance_item_crud_and_reorder(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage1_world",
+                "title": "补充世界观冲突主线",
+                "supplemental_content": "需要明确主角与核心势力的冲突来源。",
+                "expected_result": "输出可落地的大纲级冲突说明。",
+                "discussion_direction": "先明确冲突双方，再明确代价。",
+                "acceptance_criteria": ["必须点明双方目标", "必须说明失败代价"],
+            },
+        )
+        assert created.status_code == 200
+        snapshot = created.json()["snapshot"]
+        custom_items = [
+            item
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["source_type"] == "custom"
+        ]
+        assert len(custom_items) == 1
+        first_item = custom_items[0]
+        assert first_item["title"] == "补充世界观冲突主线"
+        assert first_item["expected_result"] == "输出可落地的大纲级冲突说明。"
+
+        updated = client.patch(
+            f"/api/projects/{project_id}/acceptance-items/{first_item['item_id']}",
+            json={
+                "title": "补充世界观冲突主线（更新）",
+                "discussion_direction": "先明确冲突双方，再确认冲突升级节点。",
+            },
+        )
+        assert updated.status_code == 200
+        snapshot = updated.json()["snapshot"]
+        updated_item = next(
+            item
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == first_item["item_id"]
+        )
+        assert updated_item["title"] == "补充世界观冲突主线（更新）"
+        assert "冲突升级节点" in updated_item["discussion_direction"]
+
+        second_created = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage1_world",
+                "title": "补充世界规则边界",
+                "acceptance_criteria": ["必须说明至少一条不可突破规则"],
+            },
+        )
+        assert second_created.status_code == 200
+        snapshot = second_created.json()["snapshot"]
+        pending_custom_ids = [
+            item["item_id"]
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["source_type"] == "custom" and item["status"] == "pending"
+        ]
+        assert len(pending_custom_ids) == 2
+
+        reordered = client.post(
+            f"/api/projects/{project_id}/acceptance-items/reorder",
+            json={
+                "room_stage": "stage1_world",
+                "item_ids": list(reversed(pending_custom_ids)),
+            },
+        )
+        assert reordered.status_code == 200
+        snapshot = reordered.json()["snapshot"]
+        reordered_pending_custom_ids = [
+            item["item_id"]
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["source_type"] == "custom" and item["status"] == "pending"
+        ]
+        assert reordered_pending_custom_ids[:2] == list(reversed(pending_custom_ids))
+
+        deleted = client.delete(f"/api/projects/{project_id}/acceptance-items/{first_item['item_id']}")
+        assert deleted.status_code == 200
+        snapshot = deleted.json()["snapshot"]
+        remaining_custom_ids = {
+            item["item_id"]
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["source_type"] == "custom"
+        }
+        assert first_item["item_id"] not in remaining_custom_ids
+
+
+def test_room_reorder_persists_in_snapshot(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = client.post(
+            f"/api/projects/{project_id}/rooms",
+            json={
+                "title": "资料频道",
+                "description": "专门整理史料、设定补充和参考信息。",
+            },
+        )
+        assert created.status_code == 200
+        snapshot = created.json()["snapshot"]
+        custom_room = next(room for room in snapshot["rooms"] if room["stage"].startswith("custom_"))
+        reordered_room_ids = [custom_room["room_id"]] + [
+            room["room_id"] for room in snapshot["rooms"] if room["room_id"] != custom_room["room_id"]
+        ]
+
+        reordered = client.post(
+            f"/api/projects/{project_id}/rooms/reorder",
+            json={"room_ids": reordered_room_ids},
+        )
+        assert reordered.status_code == 200
+        snapshot = reordered.json()["snapshot"]
+        assert snapshot["rooms"][0]["room_id"] == custom_room["room_id"]
+        assert snapshot["project_acceptance_summary"]["room_order"][0] == custom_room["stage"]
+
+        refreshed = client.get(f"/api/projects/{project_id}")
+        assert refreshed.status_code == 200
+        refreshed_snapshot = refreshed.json()["snapshot"]
+        assert refreshed_snapshot["rooms"][0]["room_id"] == custom_room["room_id"]
+        assert refreshed_snapshot["project_acceptance_summary"]["room_order"][0] == custom_room["stage"]
+
+
+def test_auto_run_job_is_persisted_and_pollable(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 2, "stop_stage": "ready_for_outline", "timeout": 30},
+        )
+        assert created.status_code == 200
+        job = created.json()
+        assert job["status"] in {"running", "completed"}
+
+        for _ in range(60):
+            polled = client.get(f"/api/auto-run-jobs/{job['job_id']}")
+            assert polled.status_code == 200
+            job = polled.json()
+            if job["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+        assert job["status"] == "completed"
+        assert isinstance(job["steps"], list)
+        assert "snapshot" in job
+        assert job["snapshot"]["project"]["project_id"] == project_id
+        assert "metrics" in job["payload"]
+        assert job["payload"]["metrics"]["steps_total"] == len(job["steps"])
+        assert len({step["step_id"] for step in job["steps"]}) == len(job["steps"])
+        for step in job["steps"]:
+            assert step["stage_before"]
+            assert step["stage_after"]
+            assert step["duration_ms"] >= 0
+            assert step["instruction_source"] in {"proxy", "fallback"}
+
+
+def test_auto_run_uses_user_proxy_agent_for_instruction(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/auto-run",
+            json={"max_steps": 1, "stop_stage": "ready_for_outline", "timeout": 30},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["steps"], "auto-run should produce at least one step"
+
+        instruction = payload["steps"][0]["instruction"]
+        assert isinstance(instruction, str) and instruction.strip()
+        assert "user_proxy_agent" in instruction
+        assert payload["steps"][0]["step_id"]
+
+
+def test_auto_run_job_pause_endpoint_returns_job_state(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 6, "stop_stage": "draft_available", "timeout": 60},
+        )
+        assert created.status_code == 200
+        job = created.json()
+
+        paused = client.post(f"/api/auto-run-jobs/{job['job_id']}/pause")
+        assert paused.status_code == 200
+        payload = paused.json()
+        assert payload["job_id"] == job["job_id"]
+        assert payload["status"] in {"running", "paused", "completed", "failed"}
+        assert payload.get("payload", {}).get("pause_requested") in {True, False, None}
+
+        for _ in range(80):
+            polled = client.get(f"/api/auto-run-jobs/{job['job_id']}")
+            assert polled.status_code == 200
+            payload = polled.json()
+            if payload["status"] in {"paused", "completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+
+def test_snapshot_workflow_includes_stage_and_chapter_gates(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        workflow = snapshot["workflow"]
+
+        assert workflow["next_chapter_number"] == 1
+        assert set(workflow["stage_gate"]) >= {"allowed", "rules_passed", "quality_passed", "threshold", "checks", "missing_items"}
+        assert set(workflow["chapter_gate"]) >= {"allowed", "required", "missing", "target_chapter_number", "fallback_used"}
+        assert workflow["chapter_gate"]["target_chapter_number"] == 1
+
+
+def test_snapshot_includes_room_specific_workflows(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        services.canon_service.publish_entry(
+            project_id=project_id,
+            category="world",
+            title="已确认世界设定",
+            content="世界规则已经确认。",
+        )
+        services.canon_service.approve_all(project_id)
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="outline",
+            title="故事大纲",
+            content="题材 世界 主角 剧情 " + ("设定" * 600),
+            source_chain_id=None,
+            created_by="test",
+            room_stage="stage1_world",
+        )
+
+        workflow = studio._workflow(project_id)
+        services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage2_outline",
+            metadata={
+                "room_stage_reviews": {
+                    "stage1_world": {
+                        "quality_score": 85,
+                        "quality_reason": "大纲已通过频道检查。",
+                    }
+                }
+            },
+        )
+
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage2_outline")
+        room_workflows = latest_snapshot["room_workflows"]
+
+        assert room_workflows["stage1_world"]["stage_gate"]["checks"][0]["key"].startswith("outline.")
+        assert room_workflows["stage2_outline"]["stage_gate"]["checks"][0]["key"].startswith("chapter_plan.")
+        assert room_workflows["stage3_director"]["stage_gate"]["checks"][0]["key"].startswith("director_notes.")
+        assert latest_snapshot["workflow"]["room_gate_summary"]["completed"] == 1
+        assert latest_snapshot["workflow"]["room_gate_summary"]["pending_stages"] == [
+            "stage2_outline",
+            "stage3_director",
+        ]
+
+
+def test_next_chapter_requires_all_room_checklists_to_pass(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        services.canon_service.publish_entry(
+            project_id=project_id,
+            category="world",
+            title="已确认世界设定",
+            content="世界规则已经确认。",
+        )
+        services.canon_service.approve_all(project_id)
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="outline",
+            title="故事大纲",
+            content="题材 世界 主角 剧情 " + ("设定" * 600),
+            source_chain_id=None,
+            created_by="test",
+            room_stage="stage1_world",
+        )
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="chapter_plan",
+            title="第一章计划",
+            content="章节目标 冲突 结果 " + ("计划" * 320),
+            source_chain_id=None,
+            created_by="test",
+            room_stage="stage2_outline",
+        )
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="director_notes",
+            title="第一章导演笔记",
+            content="场景 角色 重点 " + ("笔记" * 220),
+            source_chain_id=None,
+            created_by="test",
+            room_stage="stage3_director",
+        )
+
+        workflow = studio._workflow(project_id)
+        services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage3_director",
+            metadata={
+                "room_stage_reviews": {
+                    "stage1_world": {
+                        "quality_score": 88,
+                        "quality_reason": "大纲频道已通过。",
+                    },
+                    "stage2_outline": {
+                        "quality_score": 82,
+                        "quality_reason": "细纲频道已通过。",
+                    },
+                }
+            },
+        )
+
+        response = client.post(f"/api/projects/{project_id}/next-chapter")
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert "推进清单" in payload["reply"]
+        assert payload["room_gate_summary"]["pending_stages"] == ["stage3_director"]
+        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+        assert payload["snapshot"]["workflow"]["can_generate_chapter"] is False
+
+
+def test_next_chapter_endpoint_returns_gate_reason_when_outline_missing(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        response = client.post(f"/api/projects/{project_id}/next-chapter")
+        assert response.status_code == 200
+        payload = response.json()
+        assert "reply" in payload
+        assert "outline" in payload["reply"]
+        assert payload["chapter_gate"]["missing"][0] == "outline"
+        assert payload["snapshot"]["workflow"]["chapter_gate"]["missing"][0] == "outline"
+
+
+def test_chat_stream_emits_job_update_and_complete_events(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        events: list[tuple[str, dict]] = []
+        current_event = "message"
+
+        with client.stream(
+            "POST",
+            f"/api/projects/{project_id}/chat-stream",
+            json={"message": "请继续推进。", "chain_id": chain_id},
+        ) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+
+            for raw_line in response.iter_lines():
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+                if line.startswith("event:"):
+                    current_event = line.split(":", 1)[1].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+
+                payload = json.loads(line.split(":", 1)[1].strip())
+                events.append((current_event, payload))
+                if current_event in {"complete", "error"}:
+                    break
+
+        event_names = [name for name, _ in events]
+        assert "job" in event_names
+        assert "update" in event_names
+        assert "complete" in event_names
+
+        complete_payload = next(payload for name, payload in events if name == "complete")
+        assert "snapshot" in complete_payload
+        assert complete_payload["snapshot"]["project"]["project_id"] == project_id
+        assert complete_payload["snapshot"]["stream_preview"] == []
+
+
+def _save_manual_packet(
+    manager,
+    *,
+    packet_id: str,
+    sender_id: str,
+    chain_id: str,
+    content: str,
+    at: datetime,
+    packet_type: PacketType = PacketType.NORMAL,
+    parent_id: str | None = None,
+    metadata: dict | None = None,
+) -> None:
+    packet = InfoPacket(
+        id=packet_id,
+        sender_id=sender_id,
+        parent_id=parent_id,
+        chain_id=chain_id,
+        content=content,
+        type=packet_type,
+        timestamp=at,
+    )
+    for key, value in (metadata or {}).items():
+        packet.add_metadata(key, value)
+    manager.save(packet)
+
+
+def _append_sink_packet(
+    sink,
+    *,
+    packet_id: str,
+    sender_id: str,
+    chain_id: str,
+    content: str,
+    at: datetime,
+    packet_type: PacketType = PacketType.NORMAL,
+    parent_id: str | None = None,
+    metadata: dict | None = None,
+) -> None:
+    packet = InfoPacket(
+        id=packet_id,
+        sender_id=sender_id,
+        parent_id=parent_id,
+        chain_id=chain_id,
+        content=content,
+        type=packet_type,
+        timestamp=at,
+    )
+    for key, value in (metadata or {}).items():
+        packet.add_metadata(key, value)
+    sink.packets.append(packet)
+
+
+def test_snapshot_stream_preview_only_keeps_unfinished_sender(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+
+        chain_id = "chain-stream-preview-regression"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        base_time = datetime.now()
+        _append_sink_packet(
+            session.runtime.sink,
+            packet_id="stream-closed-1",
+            sender_id="world_spirit_agent_runtimeid",
+            chain_id=chain_id,
+            content="这是一段",
+            packet_type=PacketType.STREAM,
+            at=base_time,
+        )
+        _append_sink_packet(
+            session.runtime.sink,
+            packet_id="stream-closed-2",
+            sender_id="world_spirit_agent_runtimeid",
+            chain_id=chain_id,
+            content="已经结束的流式内容。",
+            packet_type=PacketType.STREAM,
+            at=base_time + timedelta(milliseconds=50),
+        )
+        _append_sink_packet(
+            session.runtime.sink,
+            packet_id="stream-closed-final",
+            sender_id="world_spirit_agent_runtimeid",
+            chain_id=chain_id,
+            content="这是一条已经正式落地的最终回复。",
+            packet_type=PacketType.NORMAL,
+            at=base_time + timedelta(milliseconds=100),
+        )
+        _append_sink_packet(
+            session.runtime.sink,
+            packet_id="stream-active-1",
+            sender_id="outline_agent_runtimeid",
+            chain_id=chain_id,
+            content="仍在",
+            packet_type=PacketType.STREAM,
+            at=base_time + timedelta(milliseconds=150),
+        )
+        _append_sink_packet(
+            session.runtime.sink,
+            packet_id="stream-active-2",
+            sender_id="outline_agent_runtimeid",
+            chain_id=chain_id,
+            content="持续生成中",
+            packet_type=PacketType.STREAM,
+            at=base_time + timedelta(milliseconds=200),
+        )
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world", chain_id=chain_id)
+
+        assert len(latest_snapshot["stream_preview"]) == 1
+        assert latest_snapshot["stream_preview"][0]["sender"] == "outline_agent_runtimeid"
+        assert latest_snapshot["stream_preview"][0]["content"] == "仍在持续生成中"
+
+
+def test_chat_with_previous_chain_id_keeps_current_room_chain(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        thread = studio.backend.services.room_thread_service.get_by_stage(project_id, "stage1_world")
+        assert thread is not None
+
+        current_chain_id = thread.current_chain_id
+        stale_previous_chain_id = "stale-chain-id-for-regression"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=current_chain_id,
+            previous_chain_id=stale_previous_chain_id,
+            metadata={"updated_by": "test"},
+        )
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请继续推进当前频道讨论。",
+                "room_stage": "stage1_world",
+                "chain_id": stale_previous_chain_id,
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["chain_id"] == current_chain_id
+        assert payload["snapshot"]["current_room"]["chain_id"] == current_chain_id
+
+        updated_thread = studio.backend.services.room_thread_service.get_by_stage(project_id, "stage1_world")
+        assert updated_thread is not None
+        assert updated_thread.current_chain_id == current_chain_id
+
+
+def test_snapshot_hides_user_proxy_planning_reply_but_keeps_actual_user_proxy_message(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-user-proxy-filter"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        now = datetime.now()
+        planning_parent = InfoPacket(
+            id="planning-parent",
+            sender_id="autopilot_orchestrator",
+            parent_id=None,
+            chain_id=chain_id,
+            content={"mode": "all", "request": "你是 user_proxy_agent，请生成一条推进请求。"},
+            type=PacketType.NORMAL,
+            timestamp=now,
+        )
+        session.runtime.workspace.info_manager.save(planning_parent)
+
+        planning_reply = InfoPacket(
+            id="planning-reply",
+            sender_id="user_proxy_agent_runtimeid",
+            parent_id="planning-parent",
+            chain_id=chain_id,
+            content="这是规划阶段的代办建议，不应显示在聊天区。",
+            type=PacketType.NORMAL,
+            timestamp=now + timedelta(seconds=1),
+        )
+        session.runtime.workspace.info_manager.save(planning_reply)
+
+        actual_user_proxy_message = InfoPacket(
+            id="actual-user-proxy-msg",
+            sender_id="user_proxy_agent_runtimeid",
+            parent_id=None,
+            chain_id=chain_id,
+            content="这是实际发送给频道主的用户代办请求，应显示在聊天区。",
+            type=PacketType.NORMAL,
+            timestamp=now + timedelta(seconds=2),
+        )
+        session.runtime.workspace.info_manager.save(actual_user_proxy_message)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+
+        assert "这是规划阶段的代办建议，不应显示在聊天区。" not in conversation_text
+        assert "这是实际发送给频道主的用户代办请求，应显示在聊天区。" in conversation_text
+
+
+def test_snapshot_conversation_includes_outline_artifact_content(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-outline-artifact-visible"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        response_packet = InfoPacket(
+            id="save-artifact-response",
+            sender_id="save_artifact_runtimeid",
+            parent_id="save-artifact-call",
+            chain_id=chain_id,
+            content={
+                "kind": "outline",
+                "title": "三幕九转总纲",
+                "content": "第一幕：立势。第二幕：反转。第三幕：收束。",
+            },
+            type=PacketType.RESPONSE,
+            timestamp=datetime.now(),
+            _metadata={"tool_name": "save_artifact", "requester": "world_spirit_agent_runtimeid"},
+        )
+        session.runtime.workspace.info_manager.save(response_packet)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+
+        assert "三幕九转总纲" in conversation_text
+        assert "第一幕：立势。第二幕：反转。第三幕：收束。" in conversation_text
+
+
+def test_snapshot_includes_rollover_ancestor_chains(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+
+        chain_old = "chain-old-regression"
+        chain_mid = "chain-mid-regression"
+        chain_new = "chain-new-regression"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_new,
+            previous_chain_id=chain_mid,
+            metadata={"updated_by": "test"},
+        )
+
+        base_time = datetime.now()
+        manager = session.runtime.workspace.info_manager
+        _save_manual_packet(
+            manager,
+            packet_id="manual-old-msg",
+            sender_id="user",
+            chain_id=chain_old,
+            content="旧链消息：楚军主线设定",
+            at=base_time,
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="manual-mid-summary",
+            sender_id="world_spirit_agent",
+            chain_id=chain_mid,
+            content="中链摘要",
+            at=base_time + timedelta(seconds=1),
+            metadata={"rollover_from_chain": chain_old, "rollover_summary": True},
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="manual-mid-msg",
+            sender_id="world_spirit_agent",
+            chain_id=chain_mid,
+            content="中链消息：补充人物关系",
+            at=base_time + timedelta(seconds=2),
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="manual-new-summary",
+            sender_id="world_spirit_agent",
+            chain_id=chain_new,
+            content="新链摘要",
+            at=base_time + timedelta(seconds=3),
+            metadata={"rollover_from_chain": chain_mid, "rollover_summary": True},
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="manual-new-msg",
+            sender_id="world_spirit_agent",
+            chain_id=chain_new,
+            content="新链消息：推进章节冲突",
+            at=base_time + timedelta(seconds=4),
+        )
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+        assert "旧链消息：楚军主线设定" in conversation_text
+        assert "中链消息：补充人物关系" in conversation_text
+        assert "新链消息：推进章节冲突" in conversation_text
+def _current_room_owner(snapshot: dict) -> dict:
+    owner_id = snapshot["current_room"]["owner_agent_id"]
+    return next(agent for agent in snapshot["room_members"] if agent["agent_id"] == owner_id)
+
+
+def test_snapshot_agent_permissions_are_structured_and_stage_specific(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        stage1_owner = _current_room_owner(snapshot)
+        stage1_permissions = stage1_owner["permissions"]
+        assert stage1_owner["name"] == "world_spirit_agent"
+        assert isinstance(stage1_permissions["readable_resources"], list)
+        assert isinstance(stage1_permissions["writable_resources"], list)
+        assert stage1_permissions["readable_resources"]
+        assert stage1_permissions["writable_resources"]
+
+        readable_resource = stage1_permissions["readable_resources"][0]
+        writable_resource = stage1_permissions["writable_resources"][0]
+        assert isinstance(readable_resource, dict)
+        assert isinstance(writable_resource, dict)
+        assert {"key", "label", "description", "scope", "resource_kind", "supports_detail"} <= set(readable_resource)
+        assert {"key", "label", "description", "scope", "resource_kind", "supports_detail"} <= set(writable_resource)
+        assert any(resource["detail_key"] == "canon_entries" for resource in stage1_permissions["readable_resources"])
+        assert any(resource["detail_key"] == "artifacts" for resource in stage1_permissions["writable_resources"])
+        assert "approve_canon" in stage1_permissions["tool_permissions"]
+        assert stage1_permissions["permission_note"]
+
+        activated = client.post(
+            f"/api/projects/{project_id}/activate-room",
+            json={"stage": "stage2_outline"},
+        )
+        assert activated.status_code == 200
+        stage2_snapshot = activated.json()["snapshot"]
+
+        stage2_owner = _current_room_owner(stage2_snapshot)
+        stage2_permissions = stage2_owner["permissions"]
+        assert stage2_owner["name"] == "outline_agent"
+        assert "approve_canon" not in stage2_permissions["tool_permissions"]
+        assert "publish_canon" in stage2_permissions["tool_permissions"]
+        assert stage1_permissions["tool_permissions"] != stage2_permissions["tool_permissions"]

@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+from datetime import datetime
+import time
+from typing import Iterable, Optional
+
+from agentflow import InfoPacket, PacketType, get_chain_packets
+
+from .config import AppConfig
+from .domain.services import (
+    AcceptanceChecklistService,
+    AgentEvaluationService,
+    AgentRegistryService,
+    ArtifactService,
+    BackgroundJobService,
+    CanonService,
+    CharacterRegistryService,
+    ChapterSequenceService,
+    ForeshadowService,
+    ProjectService,
+    RoomThreadService,
+    RoomService,
+    ServiceContainer,
+    WorkflowStateService,
+)
+from .runtime.workspace_factory import NovelRuntime, build_runtime
+from .storage.db import AgentWorldDatabase
+from .storage.repositories import (
+    AcceptanceItemRepository,
+    AcceptanceItemResultRepository,
+    AgentEvaluationRepository,
+    AgentProfileRepository,
+    ArtifactRepository,
+    BackgroundJobRepository,
+    CanonRepository,
+    ChapterRepository,
+    CharacterProfileRepository,
+    ForeshadowRepository,
+    ProjectRepository,
+    RoomMemberRepository,
+    RoomRepository,
+    RoomThreadRepository,
+    WorkflowStateRepository,
+)
+
+
+class AgentWorldBackend:
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.database = AgentWorldDatabase(config.product_db_path)
+
+        project_repo = ProjectRepository(self.database)
+        canon_repo = CanonRepository(self.database)
+        artifact_repo = ArtifactRepository(self.database)
+        chapter_repo = ChapterRepository(self.database)
+        character_repo = CharacterProfileRepository(self.database)
+        foreshadow_repo = ForeshadowRepository(self.database)
+        agent_repo = AgentProfileRepository(self.database)
+        agent_evaluation_repo = AgentEvaluationRepository(self.database)
+        room_repo = RoomRepository(self.database)
+        room_member_repo = RoomMemberRepository(self.database)
+        workflow_state_repo = WorkflowStateRepository(self.database)
+        room_thread_repo = RoomThreadRepository(self.database)
+        acceptance_item_repo = AcceptanceItemRepository(self.database)
+        acceptance_item_result_repo = AcceptanceItemResultRepository(self.database)
+        background_job_repo = BackgroundJobRepository(self.database)
+
+        agent_registry_service = AgentRegistryService(agent_repo)
+        room_service = RoomService(room_repo, room_member_repo, agent_registry_service)
+
+        self.services = ServiceContainer(
+            project_service=ProjectService(project_repo),
+            canon_service=CanonService(canon_repo),
+            artifact_service=ArtifactService(artifact_repo),
+            chapter_sequence_service=ChapterSequenceService(chapter_repo),
+            character_registry_service=CharacterRegistryService(character_repo),
+            foreshadow_service=ForeshadowService(foreshadow_repo),
+            agent_registry_service=agent_registry_service,
+            agent_evaluation_service=AgentEvaluationService(agent_evaluation_repo, agent_registry_service),
+            room_service=room_service,
+            workflow_state_service=WorkflowStateService(workflow_state_repo),
+            room_thread_service=RoomThreadService(room_thread_repo),
+            acceptance_checklist_service=AcceptanceChecklistService(
+                acceptance_item_repo,
+                acceptance_item_result_repo,
+                room_service,
+            ),
+            background_job_service=BackgroundJobService(background_job_repo),
+        )
+
+    def create_project(self, title: str, genre: str, premise: str):
+        project = self.services.project_service.create_project(title=title, genre=genre, premise=premise)
+        self.services.bootstrap_project(project.project_id)
+        return project
+
+    def list_projects(self):
+        return self.services.project_service.list_projects()
+
+    def get_project(self, project_id: str):
+        return self.services.project_service.get_project(project_id)
+
+    def delete_project(self, project_id: str) -> bool:
+        return self.services.project_service.delete_project(project_id)
+
+    def build_runtime(self, project_id: str) -> NovelRuntime:
+        project = self.get_project(project_id)
+        if project is None:
+            raise ValueError(f"Unknown project_id: {project_id}")
+        return build_runtime(project=project, services=self.services, workspace_db_path=self.config.workspace_db_path)
+
+    def close(self) -> None:
+        self.database.close()
+
+
+def send_request(
+    runtime: NovelRuntime,
+    content: str,
+    chain_id: str,
+    target_processor: str = "world_spirit_agent",
+) -> None:
+    packet = InfoPacket(
+        id=f"agentworld-{int(time.time() * 1000)}",
+        sender_id="user",
+        parent_id=None,
+        chain_id=chain_id,
+        content=content,
+        type=PacketType.NORMAL,
+        timestamp=datetime.now(),
+    )
+    packet.add_metadata("target_processor", target_processor)
+    runtime.workspace.input(packet)
+
+
+def _matches_sender(packet: InfoPacket, sender_prefixes: Optional[Iterable[str]]) -> bool:
+    if sender_prefixes is None:
+        return True
+    sender_id = str(packet.sender_id)
+    return any(sender_id.startswith(prefix) for prefix in sender_prefixes)
+
+
+def _is_visible_normal(packet: InfoPacket) -> bool:
+    if packet.type != PacketType.NORMAL:
+        return False
+    if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
+        return False
+    return True
+
+
+def count_normal_packets(
+    runtime: NovelRuntime,
+    chain_id: str,
+    sender_prefixes: Optional[Iterable[str]] = None,
+) -> int:
+    return len(
+        [
+            packet
+            for packet in get_chain_packets(runtime.workspace, chain_id)
+            if _is_visible_normal(packet) and _matches_sender(packet, sender_prefixes)
+        ]
+    )
+
+
+def wait_for_next_normal_reply(
+    runtime: NovelRuntime,
+    chain_id: str,
+    previous_count: int,
+    timeout: float = 20.0,
+    sender_prefixes: Optional[Iterable[str]] = None,
+    max_total_timeout: Optional[float] = None,
+) -> str:
+    idle_timeout = max(timeout, 1.0)
+    absolute_timeout = max_total_timeout if max_total_timeout is not None else max(idle_timeout * 3, idle_timeout + 30.0)
+    idle_deadline = time.time() + idle_timeout
+    absolute_deadline = time.time() + absolute_timeout
+    last_packet_id: Optional[str] = None
+
+    while time.time() < absolute_deadline and time.time() < idle_deadline:
+        chain_packets = get_chain_packets(runtime.workspace, chain_id)
+
+        errors = [packet for packet in chain_packets if packet.type == PacketType.ERROR]
+        if errors:
+            raise RuntimeError(errors[-1].content)
+
+        normals = [
+            packet
+            for packet in chain_packets
+            if _is_visible_normal(packet) and _matches_sender(packet, sender_prefixes)
+        ]
+        if len(normals) > previous_count:
+            return str(normals[-1].content)
+
+        current_last_id = chain_packets[-1].id if chain_packets else None
+        if current_last_id != last_packet_id:
+            last_packet_id = current_last_id
+            idle_deadline = time.time() + idle_timeout
+
+        time.sleep(0.1)
+
+    raise TimeoutError("Timed out waiting for a normal reply.")

@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import sqlite3
+import threading
+from pathlib import Path
+
+
+class AgentWorldDatabase:
+    SCHEMA_VERSION = 3
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
+        self.connection.row_factory = sqlite3.Row
+        self.lock = threading.RLock()
+        self._configure_connection()
+        self.initialize_schema()
+
+    def _configure_connection(self) -> None:
+        with self.lock:
+            self.connection.execute("PRAGMA busy_timeout=30000;")
+            self.connection.execute("PRAGMA foreign_keys=ON;")
+            try:
+                self.connection.execute("PRAGMA journal_mode=WAL;")
+                self.connection.execute("PRAGMA synchronous=NORMAL;")
+            except sqlite3.OperationalError:
+                pass
+            self.connection.commit()
+
+    def initialize_schema(self) -> None:
+        with self.lock:
+            self._create_base_schema()
+            self._apply_migrations()
+            self._create_artifact_indexes()
+            self.connection.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
+            self.connection.commit()
+
+    def _create_base_schema(self) -> None:
+        cursor = self.connection.cursor()
+        cursor.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS novel_projects (
+                project_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                genre TEXT NOT NULL,
+                premise TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS canon_entries (
+                canon_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source_chain_id TEXT,
+                source_packet_id TEXT,
+                version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_canon_project_status
+            ON canon_entries(project_id, status);
+
+            CREATE INDEX IF NOT EXISTS idx_canon_project_category
+            ON canon_entries(project_id, category);
+
+            CREATE TABLE IF NOT EXISTS artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                source_chain_id TEXT,
+                created_by TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                source_packet_id TEXT,
+                chapter_number INTEGER,
+                volume_number INTEGER,
+                room_stage TEXT,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_artifacts_project_kind
+            ON artifacts(project_id, kind);
+
+            CREATE TABLE IF NOT EXISTS chapter_records (
+                chapter_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                volume_number INTEGER NOT NULL,
+                chapter_number INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                brief_artifact_id TEXT,
+                draft_artifact_id TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_chapter_records_position
+            ON chapter_records(project_id, volume_number, chapter_number);
+
+            CREATE TABLE IF NOT EXISTS character_profiles (
+                character_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                status TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_character_profiles_name
+            ON character_profiles(project_id, name);
+
+            CREATE TABLE IF NOT EXISTS foreshadow_entries (
+                foreshadow_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                setup TEXT NOT NULL,
+                payoff_target TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source_chapter_id TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_foreshadow_entries_status
+            ON foreshadow_entries(project_id, status);
+
+            CREATE TABLE IF NOT EXISTS agent_profiles (
+                agent_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                label TEXT NOT NULL,
+                description TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                system_prompt TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_profiles_project
+            ON agent_profiles(project_id);
+
+            CREATE TABLE IF NOT EXISTS agent_evaluations (
+                evaluation_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                evaluator_agent_id TEXT,
+                score INTEGER NOT NULL,
+                strengths TEXT NOT NULL,
+                weaknesses TEXT NOT NULL,
+                recommendations TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(agent_id) REFERENCES agent_profiles(agent_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_evaluations_agent
+            ON agent_evaluations(project_id, agent_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS rooms (
+                room_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                owner_agent_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(owner_agent_id) REFERENCES agent_profiles(agent_id)
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_project_stage
+            ON rooms(project_id, stage);
+
+            CREATE TABLE IF NOT EXISTS room_members (
+                room_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                joined_at TEXT NOT NULL,
+                PRIMARY KEY(room_id, agent_id),
+                FOREIGN KEY(room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
+                FOREIGN KEY(agent_id) REFERENCES agent_profiles(agent_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_room_members_room
+            ON room_members(room_id);
+
+            CREATE TABLE IF NOT EXISTS workflow_states (
+                project_id TEXT PRIMARY KEY,
+                current_stage TEXT NOT NULL,
+                active_room_stage TEXT NOT NULL,
+                status TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS room_threads (
+                room_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                current_chain_id TEXT NOT NULL,
+                previous_chain_id TEXT,
+                metadata_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_room_threads_project_stage
+            ON room_threads(project_id, stage);
+
+            CREATE TABLE IF NOT EXISTS acceptance_items (
+                item_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                room_stage TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                supplemental_content TEXT NOT NULL DEFAULT '',
+                expected_result TEXT NOT NULL DEFAULT '',
+                discussion_direction TEXT NOT NULL DEFAULT '',
+                acceptance_criteria_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                has_history INTEGER NOT NULL DEFAULT 0,
+                latest_result_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_acceptance_items_unique_source
+            ON acceptance_items(project_id, room_stage, source_type, source_key);
+
+            CREATE INDEX IF NOT EXISTS idx_acceptance_items_room_status
+            ON acceptance_items(project_id, room_stage, status, sort_order, created_at);
+
+            CREATE TABLE IF NOT EXISTS acceptance_item_results (
+                result_id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                result_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                content TEXT NOT NULL,
+                linked_canon_id TEXT,
+                linked_artifact_id TEXT,
+                linked_chapter_id TEXT,
+                source_chain_id TEXT,
+                source_packet_id TEXT,
+                review_score INTEGER,
+                review_passed INTEGER,
+                review_reason TEXT,
+                review_gaps_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(item_id) REFERENCES acceptance_items(item_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_acceptance_item_results_item
+            ON acceptance_item_results(item_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS background_jobs (
+                job_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                chain_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                result_json TEXT,
+                steps_json TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_background_jobs_project_kind
+            ON background_jobs(project_id, kind, updated_at DESC);
+            """
+        )
+
+    def _apply_migrations(self) -> None:
+        version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+        if version < 1:
+            version = 1
+        if version < 2:
+            self._migrate_to_v2()
+            version = 2
+        if version < 3:
+            self._migrate_to_v3()
+
+    def _migrate_to_v2(self) -> None:
+        self._ensure_column("rooms", "description", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("artifacts", "source_packet_id", "TEXT")
+        self._ensure_column("artifacts", "chapter_number", "INTEGER")
+        self._ensure_column("artifacts", "volume_number", "INTEGER")
+        self._ensure_column("artifacts", "room_stage", "TEXT")
+        self._create_base_schema()
+
+    def _migrate_to_v3(self) -> None:
+        self._ensure_column("rooms", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        self._backfill_room_sort_order()
+        self._create_base_schema()
+
+    def _backfill_room_sort_order(self) -> None:
+        rows = self.connection.execute(
+            """
+            SELECT room_id, project_id, stage, created_at
+            FROM rooms
+            ORDER BY project_id ASC, created_at ASC
+            """
+        ).fetchall()
+        if not rows:
+            return
+
+        default_orders = {
+            "stage1_world": 100,
+            "stage2_outline": 200,
+            "stage3_director": 300,
+        }
+        custom_order_by_project: dict[str, int] = {}
+
+        for row in rows:
+            project_id = row["project_id"]
+            stage = row["stage"]
+            if stage in default_orders:
+                sort_order = default_orders[stage]
+            else:
+                next_order = custom_order_by_project.get(project_id, 400)
+                sort_order = next_order
+                custom_order_by_project[project_id] = next_order + 10
+            self.connection.execute(
+                "UPDATE rooms SET sort_order = ? WHERE room_id = ?",
+                (sort_order, row["room_id"]),
+            )
+
+    def _create_artifact_indexes(self) -> None:
+        self.connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_artifacts_project_kind_chapter
+            ON artifacts(project_id, kind, chapter_number, volume_number, version DESC)
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_artifacts_room_stage
+            ON artifacts(project_id, room_stage, created_at)
+            """
+        )
+
+    def _ensure_column(self, table: str, column: str, ddl: str) -> None:
+        columns = {row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column in columns:
+            return
+        self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+    def close(self) -> None:
+        with self.lock:
+            self.connection.close()

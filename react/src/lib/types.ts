@@ -1,0 +1,530 @@
+export interface WorkflowGateCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  category: "presence" | "length" | "keyword" | "content_block" | "quality" | "target";
+  reason: string;
+  expected: unknown;
+  actual: unknown;
+  action: string;
+}
+
+export interface RoomGateSummary {
+  total: number;
+  completed: number;
+  all_passed: boolean;
+  passed_stages: string[];
+  pending_stages: string[];
+}
+
+export interface StageGate {
+  allowed: boolean;
+  rules_passed: boolean;
+  quality_passed: boolean;
+  threshold: number;
+  checks: WorkflowGateCheck[];
+  missing_items: string[];
+  quality_score?: number;
+  quality_reason?: string;
+}
+
+export interface ChapterGate {
+  allowed: boolean;
+  required: string[];
+  missing: string[];
+  target_chapter_number: number;
+  fallback_used: boolean;
+}
+
+export interface NovelProject {
+  project_id: string;
+  title: string;
+  genre: string;
+  premise: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowState {
+  stage: string;
+  approved_canon: number;
+  proposed_canon: number;
+  artifacts: string[];
+  recommended_action: string;
+  next_chapter_number: number;
+  stage_gate: StageGate;
+  chapter_gate: ChapterGate;
+  room_gate_summary?: RoomGateSummary;
+  blocking_room_stages?: string[];
+  acceptance_summary?: ProjectAcceptanceSummary;
+  can_confirm: boolean;
+  can_generate_outline: boolean;
+  can_generate_chapter: boolean;
+}
+
+export interface ConversationItem {
+  role: "user" | "assistant";
+  content: string;
+  label: string;
+  sender?: string;
+  packet_id?: string;
+  chain_id?: string;
+  acceptance_item_id?: string | null;
+  timestamp: string;
+}
+
+export interface ActivityItem {
+  id: string;
+  packet_id?: string;
+  chain_id?: string;
+  acceptance_item_id?: string | null;
+  kind: string;
+  label: string;
+  content: string;
+  timestamp: string;
+}
+
+export interface StreamPreviewItem {
+  sender: string;
+  label: string;
+  content: string;
+}
+
+export interface CanonEntry {
+  canon_id: string;
+  project_id: string;
+  category: string;
+  title: string;
+  content: string;
+  status: string;
+  source_chain_id: string | null;
+  source_packet_id: string | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactRecord {
+  artifact_id: string;
+  project_id: string;
+  kind: string;
+  title: string;
+  content: string;
+  version: number;
+  source_chain_id: string | null;
+  source_packet_id?: string | null;
+  created_by: string;
+  chapter_number?: number | null;
+  volume_number?: number | null;
+  room_stage?: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ChapterRecord {
+  chapter_id: string;
+  project_id: string;
+  volume_number: number;
+  chapter_number: number;
+  title: string;
+  status: string;
+  brief_artifact_id: string | null;
+  draft_artifact_id: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CharacterProfile {
+  character_id: string;
+  project_id: string;
+  name: string;
+  role: string;
+  summary: string;
+  status: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ForeshadowEntry {
+  foreshadow_id: string;
+  project_id: string;
+  title: string;
+  setup: string;
+  payoff_target: string;
+  status: string;
+  source_chapter_id: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentProfile {
+  agent_id: string;
+  project_id: string;
+  name: string;
+  label: string;
+  description: string;
+  kind: string;
+  source: string;
+  status: string;
+  system_prompt: string | null;
+  effective_system_prompt?: string | null;
+  permissions?: AgentPermissionProfile | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentPermissionResource {
+  key: string;
+  label: string;
+  description: string;
+  scope: string;
+  resource_kind: string;
+  supports_detail: boolean;
+  detail_key?: string | null;
+}
+
+export interface AgentPermissionProfile {
+  tool_permissions: string[];
+  delegation_permissions: string[];
+  readable_resources: AgentPermissionResource[];
+  writable_resources: AgentPermissionResource[];
+  file_access_scope: string[];
+  permission_note?: string;
+}
+
+export interface Room {
+  room_id: string;
+  project_id: string;
+  stage: string;
+  title: string;
+  description: string;
+  owner_agent_id: string;
+  owner_agent_name: string;
+  owner_agent_label: string;
+  chain_id: string;
+  chain_aliases: string[];
+  latest_activity_at?: string | null;
+  latest_activity_preview?: string | null;
+  status: string;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AcceptanceResult {
+  result_id: string;
+  item_id: string;
+  result_type: string;
+  title: string;
+  summary: string;
+  content: string;
+  linked_canon_id?: string | null;
+  linked_artifact_id?: string | null;
+  linked_chapter_id?: string | null;
+  source_chain_id?: string | null;
+  source_packet_id?: string | null;
+  review_score?: number | null;
+  review_passed?: boolean | null;
+  review_reason?: string | null;
+  review_gaps: unknown[];
+  created_at: string;
+}
+
+export interface AcceptanceSystemCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  category: string;
+  reason: string;
+  expected: unknown;
+  actual: unknown;
+  action: string;
+}
+
+export interface AcceptanceItem {
+  item_id: string;
+  project_id: string;
+  room_stage: string;
+  source_type: "system" | "custom";
+  source_key: string;
+  title: string;
+  supplemental_content: string;
+  expected_result: string;
+  discussion_direction: string;
+  acceptance_criteria: unknown[];
+  status: "pending" | "discussing" | "review_pending" | "completed" | "archived";
+  sort_order: number;
+  has_history: boolean;
+  latest_result_id?: string | null;
+  latest_result?: AcceptanceResult | null;
+  results: AcceptanceResult[];
+  system_check?: AcceptanceSystemCheck | null;
+  can_edit?: boolean;
+  can_archive?: boolean;
+  can_delete?: boolean;
+  is_current?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AcceptanceRoomSummary {
+  room_stage: string;
+  room_title: string;
+  total: number;
+  pending: number;
+  discussing: number;
+  review_pending: number;
+  completed: number;
+  archived: number;
+  open_items: number;
+  stage_gate_allowed: boolean;
+  is_completed: boolean;
+  current_item_id?: string | null;
+}
+
+export interface ProjectAcceptanceSummary {
+  total_rooms: number;
+  completed_rooms: number;
+  all_rooms_completed: boolean;
+  pending_room_stages: string[];
+  current_room_stage?: string | null;
+  current_item_id?: string | null;
+  room_order: string[];
+}
+
+export interface AvailableAgent {
+  name: string;
+  agent_id: string;
+  label: string;
+  mention: string;
+  description: string;
+  membership: "member" | "invitable";
+}
+
+export interface SummarySnapshot {
+  project: NovelProject | null;
+  canon: {
+    approved: number;
+    proposed: number;
+    total: number;
+  };
+  artifacts: ArtifactRecord[];
+  chapters: ChapterRecord[];
+  characters: CharacterProfile[];
+  foreshadows: ForeshadowEntry[];
+  agent_health: Array<{
+    agent_id: string;
+    name: string;
+    label: string;
+    kind: string;
+    quality_score: number;
+    evaluation_count: number;
+    optimized_from_evaluation?: string | null;
+    last_recommendations?: string | null;
+  }>;
+  consistency: {
+    open_foreshadows: number;
+    characters: number;
+    chapters: number;
+    drafted_chapters: number;
+    next_chapter_number: number;
+    warning_count: number;
+    warnings: string[];
+    low_score_agents?: Array<{
+      agent_id: string;
+      name: string;
+      label: string;
+      quality_score: number;
+    }>;
+  };
+  rooms: Array<Record<string, unknown>>;
+}
+
+export interface ProjectSnapshot {
+  project: NovelProject;
+  chain_id: string;
+  provider: string;
+  model: string;
+  provider_source: string;
+  conversation: ConversationItem[];
+  summary: SummarySnapshot;
+  workflow: WorkflowState;
+  room_workflows?: Record<string, WorkflowState>;
+  acceptance_items_by_room: Record<string, AcceptanceItem[]>;
+  acceptance_summary_by_room: Record<string, AcceptanceRoomSummary>;
+  project_acceptance_summary: ProjectAcceptanceSummary;
+  activity: ActivityItem[];
+  stream_preview: StreamPreviewItem[];
+  current_room: Room | null;
+  rooms: Room[];
+  room_members: AgentProfile[];
+  invitable_agents: AgentProfile[];
+  available_agents: AvailableAgent[];
+  canon_entries: CanonEntry[];
+  artifacts: ArtifactRecord[];
+  chapters: ChapterRecord[];
+  characters: CharacterProfile[];
+  foreshadows: ForeshadowEntry[];
+  trace: string;
+}
+
+export interface HealthStatus {
+  status: string;
+  provider: string;
+  model: string | null;
+  provider_source: string | null;
+  config_valid: boolean;
+  error: string | null;
+  env_path: string | null;
+  env_exists: boolean;
+  data_dir: string;
+}
+
+export interface StoryReviewResponse {
+  project_id: string;
+  summary: SummarySnapshot;
+  warnings: string[];
+  recommendations: string[];
+  snapshot: ProjectSnapshot;
+}
+
+export interface AutoRunResponse {
+  steps: AutoRunStep[];
+  snapshot: ProjectSnapshot;
+}
+
+export interface AutoRunStep {
+  step_id: string;
+  room_stage: string;
+  acceptance_item_id?: string | null;
+  owner_agent: string;
+  instruction: string;
+  reply: string;
+  workflow_stage: string;
+  stage_before: string;
+  stage_after: string;
+  duration_ms: number;
+  instruction_source: "proxy" | "fallback";
+}
+
+export interface AutoRunMetrics {
+  started_at: string | null;
+  ended_at: string | null;
+  total_duration_ms: number;
+  steps_total: number;
+  steps_deduped: number;
+  proxy_ms_total: number;
+  send_ms_total: number;
+  error_step_id: string | null;
+}
+
+export interface AutoRunJobResponse {
+  job_id: string;
+  project_id: string;
+  kind: string;
+  chain_id: string;
+  status: string;
+  payload: {
+    max_steps?: number;
+    stop_stage?: string;
+    timeout?: number;
+    pause_requested?: boolean;
+    metrics?: AutoRunMetrics;
+    [key: string]: unknown;
+  };
+  steps: AutoRunStep[];
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  snapshot: ProjectSnapshot;
+}
+
+export interface ChatResponse {
+  project_id: string;
+  chain_id: string;
+  reply: string;
+  snapshot: ProjectSnapshot;
+}
+
+export interface ChatJobResponse {
+  job_id: string;
+  project_id: string;
+  chain_id: string;
+  message: string;
+  status: string;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  result: ChatResponse | null;
+  snapshot?: ProjectSnapshot;
+  preview?: ChatJobPreview;
+}
+
+export interface ChatJobPreview {
+  project: NovelProject;
+  chain_id: string;
+  provider: string;
+  model: string;
+  provider_source: string;
+  conversation: ConversationItem[];
+  stream_preview: StreamPreviewItem[];
+  summary: SummarySnapshot;
+  workflow: WorkflowState;
+  room_workflows?: Record<string, WorkflowState>;
+  rooms: Room[];
+  current_room: Room | null;
+  acceptance_items_by_room: Record<string, AcceptanceItem[]>;
+  acceptance_summary_by_room: Record<string, AcceptanceRoomSummary>;
+  project_acceptance_summary?: ProjectAcceptanceSummary;
+  activity: ActivityItem[];
+}
+
+export interface CreateProjectInput {
+  title: string;
+  genre: string;
+  premise: string;
+}
+
+export interface CreateRoomInput {
+  title: string;
+  description: string;
+  owner_agent_id?: string | null;
+}
+
+export interface CreateAgentInput {
+  name: string;
+  label: string;
+  description: string;
+  kind: "owner" | "specialist";
+  system_prompt?: string | null;
+}
+
+export interface ChatInput {
+  message: string;
+  chain_id?: string | null;
+  room_stage?: string | null;
+  acceptance_item_id?: string | null;
+  timeout?: number;
+}
+
+export interface CreateAcceptanceItemInput {
+  room_stage: string;
+  title: string;
+  supplemental_content?: string;
+  expected_result?: string;
+  discussion_direction?: string;
+  acceptance_criteria?: string[];
+}
+
+export interface UpdateAcceptanceItemInput {
+  title?: string;
+  supplemental_content?: string;
+  expected_result?: string;
+  discussion_direction?: string;
+  acceptance_criteria?: string[];
+}

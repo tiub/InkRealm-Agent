@@ -1,0 +1,3714 @@
+﻿import {
+  Archive,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CircleAlert,
+  GripVertical,
+  LoaderCircle,
+  ListTodo,
+  MessageSquare,
+  PencilLine,
+  Plus,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Trash2,
+  UserPlus,
+  WandSparkles,
+  Wrench,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent } from "react";
+import { toast } from "sonner";
+
+import {
+  archiveAcceptanceItem,
+  createAcceptanceItem,
+  createAgent,
+  cancelCanonEntry,
+  createRoom,
+  deleteAcceptanceItem,
+  fetchProjectSnapshot,
+  generateNextChapter,
+  inviteAgentToRoom,
+  reorderAcceptanceItems,
+  reorderRooms,
+  reopenAcceptanceItem,
+  restoreAcceptanceItem,
+  streamChat,
+  updateAcceptanceItem,
+} from "@/lib/api";
+import { artifactDisplayName, formatDate } from "@/lib/story";
+import type {
+  AgentPermissionProfile,
+  AgentPermissionResource,
+  AgentProfile,
+  AcceptanceItem,
+  AcceptanceRoomSummary,
+  ArtifactRecord,
+  CanonEntry,
+  AutoRunJobResponse,
+  ChatJobPreview,
+  CreateAgentInput,
+  CreateAcceptanceItemInput,
+  ProjectAcceptanceSummary,
+  ProjectSnapshot,
+  Room,
+  UpdateAcceptanceItemInput,
+  WorkflowState,
+} from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { Avatar, AvatarFallback } from "./ui/avatar";
+import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
+import { Input } from "./ui/input";
+import { ScrollArea } from "./ui/scroll-area";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
+import { Textarea } from "./ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+
+interface ChannelDiscussionProps {
+  projectId: string;
+  snapshot: ProjectSnapshot;
+  autoRunJob?: AutoRunJobResponse | null;
+  onSnapshotChange: (snapshot: ProjectSnapshot) => void;
+  onActivateRoom: (stage: string) => Promise<void>;
+  isRoomSwitching: boolean;
+}
+
+type SidebarTab = "details" | "members" | "canon" | "activity";
+type DragTarget = "left" | "right" | null;
+
+interface ExpandableTextProps {
+  content: string;
+  collapsedHeightClassName?: string;
+  contentClassName?: string;
+  buttonClassName?: string;
+  defaultExpanded?: boolean;
+}
+
+type FeedItem =
+  | {
+      id: string;
+      type: "message";
+      role: "user" | "assistant";
+      label: string;
+      content: string;
+      acceptanceItemId?: string | null;
+      timestamp: string;
+    }
+  | {
+      id: string;
+      type: "event";
+      label: string;
+      content: string;
+      acceptanceItemId?: string | null;
+      timestamp: string;
+      kind: string;
+    }
+  | {
+      id: string;
+      type: "stream";
+      label: string;
+      content: string;
+    };
+
+type TimedFeedItem = Extract<FeedItem, { type: "message" | "event" }>;
+
+const ROOM_SEEN_STORAGE_KEY = "agentworld:room-seen";
+const LOW_SIGNAL_EVENT_KINDS = new Set(["call", "response"]);
+const ALWAYS_EXPAND_EVENT_KINDS = new Set(["error", "interrupt"]);
+const FEED_EVENT_KINDS = new Set(["error", "interrupt", "response"]);
+const FEED_EVENT_KEYWORDS = [
+  "已入库设定",
+  "已确认设定",
+  "已保存产物",
+  "闃舵鎺ㄨ繘",
+  "角色档案已更新",
+  "已登记伏笔",
+  "浼忕瑪鐘舵€佸凡鏇存柊",
+  "已邀请协作者",
+  "已创建协作者",
+  "鍗忎綔璇勪及",
+];
+
+const GATE_ACTION_LABELS: Record<string, string> = {
+  outline: "生成大纲",
+  chapter_plan: "补齐章节计划",
+  director_notes: "补齐导演笔记",
+};
+
+function fallbackPermissionResource(
+  key: string,
+  label: string,
+  description: string,
+  resourceKind = "generic",
+  detailKey?: string | null
+): AgentPermissionResource {
+  return {
+    key,
+    label,
+    description,
+    scope: "project",
+    resource_kind: resourceKind,
+    supports_detail: Boolean(detailKey),
+    detail_key: detailKey ?? null,
+  };
+}
+
+function gateActionKey(item: string): string | null {
+  if (item === "outline" || item.startsWith("outline.")) {
+    return "outline";
+  }
+  if (item === "chapter_plan" || item.startsWith("chapter_plan.")) {
+    return "chapter_plan";
+  }
+  if (item === "director_notes" || item.startsWith("director_notes.")) {
+    return "director_notes";
+  }
+  return null;
+}
+
+function gateItemLabel(item: string): string {
+  const actionKey = gateActionKey(item);
+  if (!actionKey) {
+    return item;
+  }
+  if (item === actionKey) {
+    return GATE_ACTION_LABELS[actionKey];
+  }
+  return item.replace(`${actionKey}.`, `${GATE_ACTION_LABELS[actionKey]} / `).replaceAll(".", " / ");
+}
+
+const FALLBACK_AGENT_PERMISSIONS: AgentPermissionProfile = {
+  tool_permissions: [],
+  delegation_permissions: [],
+  readable_resources: [
+    fallbackPermissionResource(
+      "project_resources",
+      "项目资料",
+      "可读取项目内设定、产物、角色、伏笔与历史记录等结构化资料。",
+      "generic",
+      "workflow"
+    ),
+  ],
+  writable_resources: [
+    fallbackPermissionResource(
+      "project_writes",
+      "项目写入",
+      "可在权限范围内写入设定、产物、角色与伏笔等结构化内容。",
+      "generic",
+      "artifacts"
+    ),
+  ],
+  file_access_scope: ["当前未开放本地文件系统读写能力。"],
+};
+
+const TOOL_DESCRIPTION_MAP: Record<string, string> = {
+  query_canon: "查询项目中的设定条目，适合先核对世界观、规则、人物或历史共识。",
+  load_latest_artifact: "读取某类最新产物，例如大纲、chapter plan、director notes、brief 或草稿。",
+  save_artifact: "保存新的项目产物，例如大纲、章节计划、导演笔记、章节 brief 或正文草稿。",
+  summarize_project_state: "汇总当前项目状态，包括 workflow、章节、角色、伏笔和一致性摘要。",
+  query_character_profiles: "查询角色档案，查看角色定位、状态和摘要。",
+  upsert_character_profile: "新建或更新角色档案，让角色信息随着创作同步维护。",
+  query_foreshadows: "查询已登记的伏笔与悬念，了解当前埋设和回收状态。",
+  resolve_foreshadow: "将某条伏笔标记为已回收或已解决。",
+  review_story_state: "检查当前故事状态和连续性风险，帮助发现结构或设定问题。",
+  query_history: "查看频道或项目内的历史消息和上下文记录。",
+  publish_canon: "把讨论结果登记成设定条目，并进入待确认状态。",
+  approve_canon: "确认设定条目，使其成为项目内已确认共识。",
+  publish_foreshadow: "登记新的伏笔、承诺或悬念线索。",
+  list_project_agents: "查看项目内已有 agent 与协作者，优先复用现成角色。",
+  create_project_agent: "创建新的项目协作者，用于补足当前缺失的专项能力。",
+  ensure_specialist_agent: "根据任务复杂度评估是否需要专项协作者，并在需要时自动补齐。",
+  review_project_agent: "评估某个项目 agent 的表现和适配度。",
+  optimize_project_agent: "根据评估结果优化 agent 的职责或提示词。",
+  invite_agent_to_room: "把现有 agent 邀请进当前频道参与协作。",
+  list_project_rooms: "查看项目内所有频道和房间。",
+  advance_story_stage: "判断当前阶段是否完成，并尝试推进到下一个创作阶段。",
+};
+
+function describeToolPermission(tool: string): string {
+  return TOOL_DESCRIPTION_MAP[tool] ?? `项目内工具：${tool}。用于读取、维护或推进当前项目状态。`;
+}
+
+function describeDelegationPermission(target: string): string {
+  if (target === "项目内 specialist 协作者") {
+    return "可委托项目内的专项协作者处理细分问题，例如历史、设定、人物或写作执行。";
+  }
+  if (target.endsWith("_agent")) {
+    return `可把部分任务委托给 ${target}，由对应角色继续处理。`;
+  }
+  return `可把部分任务委托给 ${target}。`;
+}
+
+function HoverHintBadge({
+  label,
+  description,
+  className = "",
+}: {
+  label: string;
+  description: string;
+  className?: string;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Badge variant="outline" className={className}>
+          {label}
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent sideOffset={6} className="max-w-[320px] px-3 py-2 text-xs leading-5">
+        {description}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function buildAgentName(label: string) {
+  const normalized = label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `${normalized || `specialist_${Date.now()}`}_agent`;
+}
+
+function sanitizeConversationMessage(content: string): string {
+  const normalized = content.trim();
+  if (!normalized.startsWith("<<ROOM_CONTEXT>>")) {
+    return stripInlineToolTelemetry(normalized);
+  }
+  for (const separator of ["\n\n", "\n"]) {
+    const index = normalized.indexOf(separator);
+    if (index < 0) {
+      continue;
+    }
+    const stripped = normalized.slice(index + separator.length).trim();
+    if (stripped) {
+      return stripInlineToolTelemetry(stripped);
+    }
+  }
+  return "";
+}
+
+function stripInlineToolTelemetry(content: string): string {
+  if (!content.includes("[Tool ")) {
+    return content;
+  }
+  const cutIndex = content.search(/\[Tool (?:Call|Result|Error)\]/);
+  if (cutIndex > 0) {
+    const before = content.slice(0, cutIndex).trim();
+    if (before) {
+      return before;
+    }
+  }
+
+  const directNarrative = content
+    .replace(/\[Tool Call\][\s\S]*/g, "")
+    .replace(/\[Tool Result\][\s\S]*/g, "")
+    .replace(/\[Tool Error\][\s\S]*/g, "")
+    .trim();
+  if (directNarrative) {
+    return directNarrative;
+  }
+
+  const jsonishNarrative = content.replace(/\{[\s\S]*\}/g, "").trim();
+  return jsonishNarrative || content;
+}
+
+function hasStableStreamingEnding(content: string): boolean {
+  if (!content) {
+    return false;
+  }
+  return /[\s\n\r，。！？；：、,.!?;:)\]】》」』"`]$/.test(content);
+}
+
+function buildStableStreamingContent(content: string): string {
+  const normalized = content.replace(/\r\n/g, "\n");
+  if (!normalized.trim()) {
+    return "";
+  }
+  if (hasStableStreamingEnding(normalized)) {
+    return normalized;
+  }
+
+  let lastBoundary = -1;
+  const boundaryPattern = /[\s\n\r，。！？；：、,.!?;:)\]】》」』"`]/g;
+  let match = boundaryPattern.exec(normalized);
+  while (match) {
+    lastBoundary = match.index;
+    match = boundaryPattern.exec(normalized);
+  }
+
+  if (lastBoundary < 0) {
+    return normalized.length <= 24 ? normalized : "";
+  }
+
+  const stablePrefix = normalized.slice(0, lastBoundary + 1);
+  const unstableTail = normalized.slice(lastBoundary + 1);
+  if (unstableTail.length > 24) {
+    return normalized;
+  }
+  return stablePrefix.trimEnd();
+}
+
+function shouldShowActivityInFeed(item: { kind: string; content: string }): boolean {
+  if (item.kind === "error" || item.kind === "interrupt") {
+    return true;
+  }
+  if (!FEED_EVENT_KINDS.has(item.kind)) {
+    return false;
+  }
+  if (item.kind !== "response") {
+    return true;
+  }
+  return FEED_EVENT_KEYWORDS.some((keyword) => item.content.includes(keyword));
+}
+
+function initials(label: string): string {
+  const normalized = label.trim();
+  if (!normalized) {
+    return "A";
+  }
+  if (/[\u4e00-\u9fff]/.test(normalized)) {
+    return normalized.slice(0, 1).toUpperCase();
+  }
+  return normalized
+    .split(/\s+/)
+    .map((item) => item.slice(0, 1))
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
+}
+
+function normalizePermissionResource(
+  resource: AgentPermissionResource | string,
+  index: number,
+  fallbackPrefix: string
+): AgentPermissionResource {
+  if (typeof resource === "string") {
+    return fallbackPermissionResource(
+      `${fallbackPrefix}_${index}`,
+      resource,
+      resource,
+      "generic",
+      null
+    );
+  }
+  return {
+    key: resource.key,
+    label: resource.label,
+    description: resource.description,
+    scope: resource.scope,
+    resource_kind: resource.resource_kind,
+    supports_detail: Boolean(resource.supports_detail),
+    detail_key: resource.detail_key ?? resource.key,
+  };
+}
+
+function resolveAgentPermissions(agent: AgentProfile | null): AgentPermissionProfile {
+  if (!agent?.permissions) {
+    return FALLBACK_AGENT_PERMISSIONS;
+  }
+  return {
+    ...FALLBACK_AGENT_PERMISSIONS,
+    ...agent.permissions,
+    tool_permissions: agent.permissions.tool_permissions ?? [],
+    delegation_permissions: agent.permissions.delegation_permissions ?? [],
+    readable_resources: (agent.permissions.readable_resources ?? []).map((resource, index) =>
+      normalizePermissionResource(resource, index, "readable")
+    ),
+    writable_resources: (agent.permissions.writable_resources ?? []).map((resource, index) =>
+      normalizePermissionResource(resource, index, "writable")
+    ),
+    file_access_scope: agent.permissions.file_access_scope ?? [],
+  };
+}
+
+type DetailItem =
+  | {
+      kind: "artifact";
+      title: string;
+      subtitle: string;
+      status: string;
+      content: string;
+    }
+  | {
+      kind: "canon";
+      title: string;
+      subtitle: string;
+      status: string;
+      content: string;
+      canonId: string;
+      category: string;
+      version: number;
+      canCancel: boolean;
+    }
+  | {
+      kind: "acceptance";
+      item: AcceptanceItem;
+      roomTitle: string;
+      roomStage: string;
+    };
+
+type AcceptanceEditorState = {
+  mode: "create" | "edit";
+  itemId: string | null;
+  roomStage: string;
+  title: string;
+  supplementalContent: string;
+  expectedResult: string;
+  discussionDirection: string;
+  criteriaText: string;
+};
+
+const ACCEPTANCE_STATUS_META: Record<
+  AcceptanceItem["status"],
+  {
+    label: string;
+    badgeClassName: string;
+    cardClassName: string;
+  }
+> = {
+  pending: {
+    label: "待讨论",
+    badgeClassName: "border-slate-300 bg-slate-50 text-slate-700",
+    cardClassName: "border-slate-200 bg-white hover:border-primary/35",
+  },
+  discussing: {
+    label: "当前讨论",
+    badgeClassName: "border-blue-300 bg-blue-50 text-blue-700",
+    cardClassName: "border-blue-200 bg-blue-50/60 hover:border-blue-300",
+  },
+  review_pending: {
+    label: "待复核",
+    badgeClassName: "border-amber-300 bg-amber-50 text-amber-700",
+    cardClassName: "border-amber-200 bg-amber-50/70 hover:border-amber-300",
+  },
+  completed: {
+    label: "已完成",
+    badgeClassName: "border-emerald-300 bg-emerald-50 text-emerald-700",
+    cardClassName: "border-emerald-200 bg-emerald-50/70 hover:border-emerald-300",
+  },
+  archived: {
+    label: "已归档",
+    badgeClassName: "border-zinc-300 bg-zinc-50 text-zinc-600",
+    cardClassName: "border-zinc-200 bg-zinc-50/80 hover:border-zinc-300",
+  },
+};
+
+function AgentAvatar({
+  label,
+  onClick,
+}: {
+  label: string;
+  onClick?: () => void;
+}) {
+  const avatar = (
+    <Avatar className="size-8 border border-border/70 bg-white">
+      <AvatarFallback className="bg-transparent text-[11px] font-semibold text-primary">{initials(label)}</AvatarFallback>
+    </Avatar>
+  );
+
+  if (!onClick) {
+    return avatar;
+  }
+
+  return (
+    <button className="rounded-full transition hover:scale-[1.02]" onClick={onClick} type="button">
+      {avatar}
+    </button>
+  );
+}
+
+function truncateInline(text: string, limit = 120): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= limit) {
+    return normalized;
+  }
+  return `${normalized.slice(0, limit).trimEnd()}...`;
+}
+
+function compactEventHeadline(label: string, kind: string, content: string): string {
+  const normalized = content.trim();
+  if (!normalized) {
+    return `${label} 路 ${kind}`;
+  }
+  const firstLine = normalized.split("\n")[0] ?? normalized;
+  return truncateInline(firstLine, 90);
+}
+
+type StructuredMessageSummary = {
+  title: string;
+  highlights: string[];
+  details: string;
+};
+
+function extractNumberField(raw: string, key: string): string | null {
+  const pattern = new RegExp(`['"]${key}['"]\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)`, "i");
+  const match = raw.match(pattern);
+  return match?.[1] ?? null;
+}
+
+function extractBooleanField(raw: string, key: string): boolean | null {
+  const pattern = new RegExp(`['"]${key}['"]\\s*:\\s*(True|False|true|false)`, "i");
+  const match = raw.match(pattern);
+  if (!match?.[1]) {
+    return null;
+  }
+  return match[1].toLowerCase() === "true";
+}
+
+function extractListSection(raw: string, key: string): string | null {
+  const pattern = new RegExp(`['"]${key}['"]\\s*:\\s*\\[([\\s\\S]*?)\\]`, "i");
+  const match = raw.match(pattern);
+  return match?.[1] ?? null;
+}
+
+function extractQuotedValues(raw: string): string[] {
+  const values: string[] = [];
+  const pattern = /['"]([^'"]+)['"]/g;
+  let match = pattern.exec(raw);
+  while (match) {
+    const value = match[1]?.trim();
+    if (value) {
+      values.push(value);
+    }
+    match = pattern.exec(raw);
+  }
+  return values;
+}
+
+function prettyLooseObject(raw: string): string {
+  const normalized = raw.trim();
+  if (!normalized) {
+    return normalized;
+  }
+  try {
+    return JSON.stringify(JSON.parse(normalized), null, 2);
+  } catch {
+    return normalized
+      .replace(/^\{\s*/, "{\n")
+      .replace(/\s*\}$/, "\n}")
+      .replace(/,\s*(['"])/g, ",\n$1");
+  }
+}
+
+function buildStructuredMessageSummary(content: string): StructuredMessageSummary | null {
+  const raw = content.trim();
+  if (!raw.startsWith("{")) {
+    return null;
+  }
+  if (!/complexity_score|threshold_hit|created_agents|invited_agents|specialties/i.test(raw)) {
+    return null;
+  }
+
+  const highlights: string[] = [];
+  const complexity = extractNumberField(raw, "complexity_score");
+  if (complexity) {
+    highlights.push(`复杂度 ${complexity}`);
+  }
+
+  const thresholdHit = extractBooleanField(raw, "threshold_hit");
+  if (thresholdHit !== null) {
+    highlights.push(thresholdHit ? "触发协作" : "未触发协作");
+  }
+
+  const specialtiesSection = extractListSection(raw, "specialties");
+  if (specialtiesSection) {
+    const specialties = Array.from(new Set(extractQuotedValues(specialtiesSection))).slice(0, 3);
+    if (specialties.length) {
+      highlights.push(`专长: ${specialties.join(", ")}`);
+    }
+  }
+
+  const createdSection = extractListSection(raw, "created_agents");
+  if (createdSection) {
+    const createdCount = (createdSection.match(/['"]agent_id['"]\s*:/g) ?? []).length;
+    highlights.push(`新建 ${createdCount}`);
+  }
+
+  const invitedSection = extractListSection(raw, "invited_agents");
+  if (invitedSection) {
+    const invitedCount = (invitedSection.match(/['"]agent_id['"]\s*:/g) ?? []).length;
+    highlights.push(`邀请 ${invitedCount}`);
+  }
+
+  if (!highlights.length) {
+    return null;
+  }
+
+  return {
+    title: "协作调度摘要",
+    highlights,
+    details: prettyLooseObject(raw),
+  };
+}
+
+const stageSuggestions: Record<string, string[]> = {
+  stage1_world: [
+    "请先梳理这个故事的世界设定和核心冲突。",
+    "我想写历史穿越题材，请先给出三个方向不同的设定提案。",
+    "请补全主角与核心势力之间的关系设定。",
+  ],
+  stage2_outline: [
+    "请把故事拆成三幕结构，再展开卷纲和章节推进。",
+    "请围绕当前主线转折，给出主线和三条副线。",
+    "把第一卷的细纲拆到章节级。",
+  ],
+  stage3_director: [
+    "请继续推进到下一章，并兼顾伏笔与角色状态。",
+    "请把这一章的冲突再推高一些，但不要破坏设定可信度。",
+    "请重写这一章，让主角的策略更聪明。",
+  ],
+};
+
+const stageNames: Record<string, string> = {
+  stage1_world: "大纲频道",
+  stage2_outline: "细纲频道",
+  stage3_director: "章节频道",
+};
+
+function resolveRoomStageLabel(stage: string): string {
+  return stageNames[stage] ?? stage;
+}
+
+function moveItem<T>(items: T[], fromId: string, toId: string, getId: (item: T) => string): T[] {
+  if (fromId === toId) {
+    return items;
+  }
+  const next = [...items];
+  const fromIndex = next.findIndex((item) => getId(item) === fromId);
+  const toIndex = next.findIndex((item) => getId(item) === toId);
+  if (fromIndex < 0 || toIndex < 0) {
+    return items;
+  }
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+function formatAcceptanceCriteria(criteria: unknown[]): string[] {
+  return criteria
+    .map((entry) => {
+      if (typeof entry === "string") {
+        return entry.trim();
+      }
+      if (!entry || typeof entry !== "object") {
+        return "";
+      }
+      const parts: string[] = [];
+      const category = String((entry as { category?: unknown }).category ?? "").trim();
+      const expected = (entry as { expected?: unknown }).expected;
+      const action = String((entry as { action?: unknown }).action ?? "").trim();
+      if (category) {
+        parts.push(`类型：${category}`);
+      }
+      if (expected !== undefined && expected !== null && `${expected}`.trim()) {
+        if (Array.isArray(expected)) {
+          parts.push(`要求：${expected.map((item) => String(item)).join("、")}`);
+        } else if (typeof expected === "object") {
+          parts.push(`要求：${JSON.stringify(expected, null, 2)}`);
+        } else {
+          parts.push(`要求：${String(expected).trim()}`);
+        }
+      }
+      if (action) {
+        parts.push(`动作：${action}`);
+      }
+      return parts.join(" · ");
+    })
+    .filter(Boolean);
+}
+
+function criteriaTextFromItem(item: AcceptanceItem): string {
+  return formatAcceptanceCriteria(item.acceptance_criteria).join("\n");
+}
+
+function buildAcceptanceHoverSummary(item: AcceptanceItem): string {
+  const latestSummary = item.latest_result?.summary?.trim();
+  if (latestSummary) {
+    return latestSummary;
+  }
+  if (item.expected_result.trim()) {
+    return item.expected_result.trim();
+  }
+  if (item.supplemental_content.trim()) {
+    return item.supplemental_content.trim();
+  }
+  return item.title;
+}
+
+function stringifyDetailValue(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "暂无";
+  }
+  if (typeof value === "string") {
+    return value.trim() || "暂无";
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return value.length ? value.map((item) => stringifyDetailValue(item)).join("、") : "暂无";
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function buildRoomRecommendedAction(
+  roomStage: string,
+  workflow: WorkflowState,
+  rooms: Room[],
+  roomSummary?: AcceptanceRoomSummary | null,
+  projectSummary?: ProjectAcceptanceSummary | null,
+  currentItem?: AcceptanceItem | null
+): string {
+  if (currentItem) {
+    if (currentItem.status === "review_pending") {
+      return `当前先收口「${currentItem.title}」的复核结论，reviewer 通过后才能进入下一项。`;
+    }
+    return `当前优先围绕「${currentItem.title}」推进讨论，先产出满足要求的阶段结果。`;
+  }
+
+  if (!roomSummary || roomSummary.total === 0) {
+    return roomStage.startsWith("custom_")
+      ? "这个频道还没有推进清单，可以先添加一个自定义讨论项。"
+      : "当前频道暂无可见清单项，可以先补充阶段要求或继续查看公共资料。";
+  }
+
+  if (roomSummary.is_completed) {
+    if (projectSummary && !projectSummary.all_rooms_completed) {
+      const nextStage = projectSummary.pending_room_stages.find((stage) => stage !== roomStage);
+      if (nextStage) {
+        const nextRoomLabel = rooms.find((room) => room.stage === nextStage)?.title ?? resolveRoomStageLabel(nextStage);
+        return `当前频道验收已完成，下一步优先推进 ${nextRoomLabel}。`;
+      }
+    }
+    if (workflow.can_generate_chapter) {
+      return `全部频道验收已完成，可以生成第 ${workflow.chapter_gate.target_chapter_number} 章。`;
+    }
+    return "当前频道验收已完成，可以继续补齐章节门禁，或新增需要补充的讨论项。";
+  }
+
+  if (roomSummary.review_pending > 0) {
+    return `当前频道有 ${roomSummary.review_pending} 个结果待复核，复核通过后才能往下走。`;
+  }
+
+  if (roomSummary.pending > 0) {
+    return `当前频道还有 ${roomSummary.pending} 个待讨论项，用户可以先拖动排序再推进。`;
+  }
+
+  return "当前频道仍有未完结项，请继续补齐结果并完成复核。";
+}
+
+function buildChecklistSummary(
+  stageLabel: string,
+  roomSummary?: AcceptanceRoomSummary | null,
+  projectSummary?: ProjectAcceptanceSummary | null,
+  currentItem?: AcceptanceItem | null
+): string {
+  const roomStatus = roomSummary
+    ? `${roomSummary.open_items} 项未完结，已完成 ${roomSummary.completed} 项`
+    : `${stageLabel} 暂无清单`;
+  const currentStatus = currentItem
+    ? `${ACCEPTANCE_STATUS_META[currentItem.status].label}：${currentItem.title}`
+    : roomSummary?.is_completed
+      ? "本频道已完成"
+      : "等待进入下一项";
+  const overallStatus = projectSummary
+    ? `整体 ${projectSummary.completed_rooms}/${projectSummary.total_rooms} 频道完成`
+    : "";
+  return [currentStatus, roomStatus, overallStatus].filter(Boolean).join(" · ");
+}
+
+function ExpandableText({
+  content,
+  collapsedHeightClassName = "max-h-[12rem]",
+  contentClassName = "",
+  buttonClassName = "",
+  defaultExpanded = false,
+}: ExpandableTextProps) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const normalized = content.trim();
+  const shouldCollapse = normalized.length > 220 || normalized.split("\n").length > 5;
+
+  if (!normalized) {
+    return null;
+  }
+
+  return (
+    <div className="space-y-2">
+      <div
+        className={`${contentClassName} ${
+          shouldCollapse && !expanded ? `${collapsedHeightClassName} overflow-hidden` : ""
+        }`}
+      >
+        {normalized}
+      </div>
+      {shouldCollapse ? (
+        <button
+          className={`inline-flex items-center gap-1 rounded-full border border-border/80 bg-white/80 px-2.5 py-1 text-[11px] text-muted-foreground transition hover:border-primary/35 hover:text-foreground ${buttonClassName}`}
+          onClick={() => setExpanded((value) => !value)}
+          type="button"
+        >
+          {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+          {expanded ? "收起" : "展开"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function readRoomSeenMap(projectId: string): Record<string, string> {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  try {
+    const raw = window.localStorage.getItem(`${ROOM_SEEN_STORAGE_KEY}:${projectId}`);
+    if (!raw) {
+      return {};
+    }
+    return JSON.parse(raw) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function saveRoomSeenMap(projectId: string, payload: Record<string, string>) {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.localStorage.setItem(`${ROOM_SEEN_STORAGE_KEY}:${projectId}`, JSON.stringify(payload));
+}
+
+const ChannelDiscussion = ({
+  projectId,
+  snapshot: incomingSnapshot,
+  autoRunJob,
+  onSnapshotChange,
+  onActivateRoom,
+  isRoomSwitching,
+}: ChannelDiscussionProps) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [message, setMessage] = useState("");
+  const [streamPreview, setStreamPreview] = useState<ChatJobPreview | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const [roomDialogOpen, setRoomDialogOpen] = useState(false);
+  const [agentDialogOpen, setAgentDialogOpen] = useState(false);
+  const [newRoomTitle, setNewRoomTitle] = useState("");
+  const [newRoomDescription, setNewRoomDescription] = useState("");
+  const [newAgentLabel, setNewAgentLabel] = useState("");
+  const [newAgentDescription, setNewAgentDescription] = useState("");
+  const [autoInviteAgent, setAutoInviteAgent] = useState(true);
+  const [isMutatingRoom, setIsMutatingRoom] = useState(false);
+  const [isMutatingAgent, setIsMutatingAgent] = useState(false);
+  const [agentProfileOpen, setAgentProfileOpen] = useState(false);
+  const [selectedAgent, setSelectedAgent] = useState<AgentProfile | null>(null);
+  const [selectedAgentResource, setSelectedAgentResource] = useState<AgentPermissionResource | null>(null);
+  const [detailDialogOpen, setDetailDialogOpen] = useState(false);
+  const [selectedDetail, setSelectedDetail] = useState<DetailItem | null>(null);
+  const [acceptanceEditorOpen, setAcceptanceEditorOpen] = useState(false);
+  const [acceptanceEditor, setAcceptanceEditor] = useState<AcceptanceEditorState | null>(null);
+  const [isMutatingAcceptance, setIsMutatingAcceptance] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("details");
+  const [leftWidth, setLeftWidth] = useState(320);
+  const [rightWidth, setRightWidth] = useState(540);
+  const [dragging, setDragging] = useState<DragTarget>(null);
+  const [draggingRoomId, setDraggingRoomId] = useState<string | null>(null);
+  const [roomDropTargetId, setRoomDropTargetId] = useState<string | null>(null);
+  const [draggingAcceptanceItemId, setDraggingAcceptanceItemId] = useState<string | null>(null);
+  const [acceptanceDropTargetId, setAcceptanceDropTargetId] = useState<string | null>(null);
+  const [roomSeenMap, setRoomSeenMap] = useState<Record<string, string>>(() => readRoomSeenMap(projectId));
+  const [expandedEventIds, setExpandedEventIds] = useState<Record<string, boolean>>({});
+  const [checklistExpanded, setChecklistExpanded] = useState(false);
+
+  const currentRoom = incomingSnapshot.current_room;
+  const activeConversation = streamPreview?.conversation ?? incomingSnapshot.conversation;
+  const activeActivity = streamPreview?.activity ?? incomingSnapshot.activity;
+  const activeStreamPreview = (streamPreview?.stream_preview ?? incomingSnapshot.stream_preview).filter(
+    (item) => item.content.trim() || item.label.trim()
+  );
+
+  const approvedCanon = useMemo(
+    () =>
+      incomingSnapshot.canon_entries
+        .filter((entry) => entry.status === "approved")
+        .slice(-8)
+        .reverse(),
+    [incomingSnapshot.canon_entries]
+  );
+  const proposedCanon = useMemo(
+    () =>
+      incomingSnapshot.canon_entries
+        .filter((entry) => entry.status === "proposed")
+        .slice(-8)
+        .reverse(),
+    [incomingSnapshot.canon_entries]
+  );
+
+  const owner = incomingSnapshot.room_members.find((agent) => agent.agent_id === currentRoom?.owner_agent_id);
+  const collaborators = incomingSnapshot.room_members.filter((agent) => agent.agent_id !== currentRoom?.owner_agent_id);
+  const roomStage = currentRoom?.stage ?? incomingSnapshot.rooms[0]?.stage ?? "stage1_world";
+  const roomWorkflowMap = incomingSnapshot.room_workflows ?? {};
+  const currentRoomWorkflow = roomWorkflowMap[roomStage] ?? incomingSnapshot.workflow;
+  const roomScopedWorkflow = useMemo(
+    () => ({
+      ...incomingSnapshot.workflow,
+      ...currentRoomWorkflow,
+      chapter_gate: {
+        ...currentRoomWorkflow.chapter_gate,
+        allowed: incomingSnapshot.workflow.can_generate_chapter,
+      },
+      room_gate_summary: incomingSnapshot.workflow.room_gate_summary,
+      blocking_room_stages: incomingSnapshot.workflow.blocking_room_stages,
+      can_confirm: roomStage === "stage1_world" ? incomingSnapshot.workflow.can_confirm : false,
+      can_generate_outline: roomStage === "stage1_world" ? incomingSnapshot.workflow.can_generate_outline : false,
+      can_generate_chapter: incomingSnapshot.workflow.can_generate_chapter,
+    }),
+    [currentRoomWorkflow, incomingSnapshot.workflow, roomStage]
+  );
+  const snapshot = useMemo(
+    () => ({
+      ...incomingSnapshot,
+      workflow: roomScopedWorkflow,
+    }),
+    [incomingSnapshot, roomScopedWorkflow]
+  );
+  const acceptanceItemsByRoom = snapshot.acceptance_items_by_room ?? {};
+  const acceptanceSummaryByRoom = snapshot.acceptance_summary_by_room ?? {};
+  const projectAcceptanceSummary = snapshot.project_acceptance_summary;
+  const roomAcceptanceItems = acceptanceItemsByRoom[roomStage] ?? [];
+  const roomAcceptanceSummary = acceptanceSummaryByRoom[roomStage];
+  const acceptanceItemMap = useMemo(
+    () =>
+      Object.values(acceptanceItemsByRoom)
+        .flat()
+        .reduce<Record<string, AcceptanceItem>>((accumulator, item) => {
+          accumulator[item.item_id] = item;
+          return accumulator;
+        }, {}),
+    [acceptanceItemsByRoom]
+  );
+  const currentAcceptanceItem =
+    roomAcceptanceItems.find((item) => item.item_id === roomAcceptanceSummary?.current_item_id) ??
+    roomAcceptanceItems.find((item) => item.is_current) ??
+    roomAcceptanceItems.find((item) => item.status === "discussing" || item.status === "review_pending") ??
+    null;
+  const activeComposerAcceptanceItemId = currentAcceptanceItem?.item_id ?? roomAcceptanceSummary?.current_item_id ?? null;
+  const currentAcceptanceItems = useMemo(
+    () => {
+      if (currentAcceptanceItem) {
+        return roomAcceptanceItems.filter((item) => item.item_id === currentAcceptanceItem.item_id);
+      }
+      return roomAcceptanceItems.filter(
+        (item) => item.status === "discussing" || item.status === "review_pending"
+      );
+    },
+    [currentAcceptanceItem, roomAcceptanceItems]
+  );
+  const pendingAcceptanceItems = useMemo(
+    () => roomAcceptanceItems.filter((item) => item.status === "pending"),
+    [roomAcceptanceItems]
+  );
+  const completedAcceptanceItems = useMemo(
+    () => roomAcceptanceItems.filter((item) => item.status === "completed"),
+    [roomAcceptanceItems]
+  );
+  const archivedAcceptanceItems = useMemo(
+    () => roomAcceptanceItems.filter((item) => item.status === "archived"),
+    [roomAcceptanceItems]
+  );
+  const roomAcceptanceStatuses = useMemo(
+    () =>
+      snapshot.rooms.map((room) => ({
+        room,
+        summary: acceptanceSummaryByRoom[room.stage],
+        currentItem:
+          (acceptanceItemsByRoom[room.stage] ?? []).find(
+            (item) => item.item_id === acceptanceSummaryByRoom[room.stage]?.current_item_id
+          ) ??
+          (acceptanceItemsByRoom[room.stage] ?? []).find((item) => item.is_current) ??
+          null,
+      })),
+    [acceptanceItemsByRoom, acceptanceSummaryByRoom, snapshot.rooms]
+  );
+  const selectedAgentPermissions = selectedAgent ? resolveAgentPermissions(selectedAgent) : FALLBACK_AGENT_PERMISSIONS;
+  const promptSuggestions = stageSuggestions[roomStage] ?? stageSuggestions.stage1_world;
+  const stageLabel = stageNames[roomStage] ?? roomStage;
+  const recommendedAction = buildRoomRecommendedAction(
+    roomStage,
+    roomScopedWorkflow,
+    incomingSnapshot.rooms,
+    roomAcceptanceSummary,
+    projectAcceptanceSummary,
+    currentAcceptanceItem
+  );
+  const checklistSummary = buildChecklistSummary(
+    stageLabel,
+    roomAcceptanceSummary,
+    projectAcceptanceSummary,
+    currentAcceptanceItem
+  );
+  const checklistStatusText = projectAcceptanceSummary
+    ? `${projectAcceptanceSummary.completed_rooms}/${projectAcceptanceSummary.total_rooms} 频道完成`
+    : `目标第 ${snapshot.workflow.chapter_gate.target_chapter_number} 章`;
+  const roomAutoRunSteps = useMemo(
+    () =>
+      (autoRunJob?.steps ?? [])
+        .filter((step) => step.room_stage === roomStage)
+        .slice(-4),
+    [autoRunJob, roomStage]
+  );
+  const autoRunTraceVisible = Boolean(autoRunJob) && roomAutoRunSteps.length > 0;
+  const roomSharedArtifacts = useMemo(
+    () =>
+      snapshot.artifacts
+        .filter((artifact) => {
+          if (artifact.room_stage && artifact.room_stage === roomStage) {
+            return true;
+          }
+          if (!artifact.room_stage) {
+            return ["outline", "chapter_plan", "director_notes"].includes(artifact.kind);
+          }
+          return false;
+        })
+        .slice(-8)
+        .reverse(),
+    [roomStage, snapshot.artifacts]
+  );
+  const latestCanonForRoom = useMemo(
+    () => [...proposedCanon, ...approvedCanon].slice(0, 8),
+    [approvedCanon, proposedCanon]
+  );
+  const checklistActionKeys = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          currentRoomWorkflow.stage_gate.missing_items
+            .map(gateActionKey)
+            .filter((item): item is "outline" | "chapter_plan" | "director_notes" => Boolean(item))
+        )
+      ),
+    [currentRoomWorkflow.stage_gate.missing_items]
+  );
+  const canTriggerNextChapter = snapshot.workflow.can_generate_chapter;
+  const selectedAcceptanceDetail = selectedDetail?.kind === "acceptance" ? selectedDetail : null;
+  const selectedAcceptanceArtifact = useMemo(() => {
+    const artifactId = selectedAcceptanceDetail?.item.latest_result?.linked_artifact_id;
+    if (!artifactId) {
+      return null;
+    }
+    return snapshot.artifacts.find((artifact) => artifact.artifact_id === artifactId) ?? null;
+  }, [selectedAcceptanceDetail, snapshot.artifacts]);
+  const selectedAcceptanceCanon = useMemo(() => {
+    const canonId = selectedAcceptanceDetail?.item.latest_result?.linked_canon_id;
+    if (!canonId) {
+      return null;
+    }
+    return snapshot.canon_entries.find((entry) => entry.canon_id === canonId) ?? null;
+  }, [selectedAcceptanceDetail, snapshot.canon_entries]);
+  const selectedAcceptanceChapter = useMemo(() => {
+    const chapterId = selectedAcceptanceDetail?.item.latest_result?.linked_chapter_id;
+    if (!chapterId) {
+      return null;
+    }
+    return snapshot.chapters.find((chapter) => chapter.chapter_id === chapterId) ?? null;
+  }, [selectedAcceptanceDetail, snapshot.chapters]);
+
+  useEffect(() => {
+    if (!agentProfileOpen || !selectedAgent) {
+      setSelectedAgentResource(null);
+      return;
+    }
+    const permissions = resolveAgentPermissions(selectedAgent);
+    const allResources = [...permissions.readable_resources, ...permissions.writable_resources];
+    setSelectedAgentResource((current) => {
+      if (current && allResources.some((resource) => resource.key === current.key)) {
+        return current;
+      }
+      return allResources.find((resource) => resource.supports_detail) ?? allResources[0] ?? null;
+    });
+  }, [agentProfileOpen, selectedAgent]);
+
+  const feed = useMemo<FeedItem[]>(() => {
+    const messageItems: TimedFeedItem[] = activeConversation
+      .map((item, index) => ({
+        id: `${item.role}-${item.timestamp}-${index}`,
+        type: "message" as const,
+        role: item.role,
+        label: item.label,
+        content: sanitizeConversationMessage(item.content),
+        acceptanceItemId: item.acceptance_item_id,
+        timestamp: item.timestamp,
+      }))
+      .filter((item) => item.content.trim().length > 0);
+
+    const eventItems: TimedFeedItem[] = activeActivity
+      .filter((item) => shouldShowActivityInFeed(item))
+      .map((item) => ({
+        id: item.id,
+        type: "event",
+        label: item.label,
+        content: item.content,
+        acceptanceItemId: item.acceptance_item_id,
+        timestamp: item.timestamp,
+        kind: item.kind,
+      }));
+
+    const merged: TimedFeedItem[] = [...messageItems, ...eventItems].sort((left, right) =>
+      left.timestamp.localeCompare(right.timestamp)
+    );
+
+    return [
+      ...merged,
+      ...activeStreamPreview.map((item, index) => ({
+        id: `stream-${item.sender}-${index}`,
+        type: "stream" as const,
+        label: item.label,
+        content: buildStableStreamingContent(item.content),
+      })),
+    ];
+  }, [activeActivity, activeConversation, activeStreamPreview]);
+
+  useEffect(() => {
+    setRoomSeenMap(readRoomSeenMap(projectId));
+  }, [projectId]);
+
+  useEffect(() => {
+    setChecklistExpanded(false);
+  }, [roomStage]);
+
+  useEffect(() => {
+    if (!currentRoom?.stage || !currentRoom.latest_activity_at) {
+      return;
+    }
+    setRoomSeenMap((current) => {
+      if (current[currentRoom.stage] === currentRoom.latest_activity_at) {
+        return current;
+      }
+      const next = { ...current, [currentRoom.stage]: currentRoom.latest_activity_at };
+      saveRoomSeenMap(projectId, next);
+      return next;
+    });
+  }, [projectId, currentRoom?.latest_activity_at, currentRoom?.stage]);
+
+  useEffect(() => {
+    if (!dragging) {
+      return;
+    }
+
+    const handleMove = (event: MouseEvent) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) {
+        return;
+      }
+      if (dragging === "left") {
+        setLeftWidth(Math.min(440, Math.max(280, event.clientX - rect.left)));
+      } else {
+        setRightWidth(Math.min(760, Math.max(420, rect.right - event.clientX)));
+      }
+    };
+
+    const handleUp = () => setDragging(null);
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+    return () => {
+      window.removeEventListener("mousemove", handleMove);
+      window.removeEventListener("mouseup", handleUp);
+    };
+  }, [dragging]);
+
+  async function handleSend(customMessage?: string, acceptanceItemId?: string | null) {
+    const nextMessage = (customMessage ?? message).trim();
+    if (!nextMessage || !currentRoom) {
+      return;
+    }
+    const resolvedAcceptanceItemId = acceptanceItemId ?? activeComposerAcceptanceItemId;
+    const restoreDraftOnError = !customMessage;
+    if (restoreDraftOnError) {
+      setMessage("");
+    }
+
+    setIsSending(true);
+    setStreamPreview(null);
+    let didSyncSnapshot = false;
+
+    try {
+      await streamChat(
+        projectId,
+        {
+          message: nextMessage,
+          room_stage: currentRoom.stage,
+          chain_id: currentRoom.chain_id,
+          acceptance_item_id: resolvedAcceptanceItemId,
+        },
+        {
+          onUpdate: (payload) => {
+            if (payload.preview) {
+              setStreamPreview(payload.preview);
+            }
+          },
+          onComplete: (payload) => {
+            if (payload.snapshot) {
+              onSnapshotChange(payload.snapshot);
+              didSyncSnapshot = true;
+            }
+            setStreamPreview(null);
+          },
+          onError: (payload) => {
+            if (payload.snapshot) {
+              onSnapshotChange(payload.snapshot);
+              didSyncSnapshot = true;
+            }
+            throw new Error(payload.error ?? "发送失败。");
+          },
+        }
+      );
+      if (!didSyncSnapshot) {
+        try {
+          const latestSnapshot = await fetchProjectSnapshot(projectId);
+          onSnapshotChange(latestSnapshot);
+        } catch {
+          // Ignore sync fallback failures; stream completion already returned.
+        }
+      }
+      setStreamPreview(null);
+    } catch (error) {
+      if (restoreDraftOnError) {
+        setMessage(nextMessage);
+      }
+      toast.error(error instanceof Error ? error.message : "发送失败。");
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  async function handleCreateRoom() {
+    if (!newRoomTitle.trim()) {
+      return;
+    }
+    setIsMutatingRoom(true);
+    try {
+      const nextSnapshot = await createRoom(projectId, {
+        title: newRoomTitle.trim(),
+        description: newRoomDescription.trim(),
+      });
+      onSnapshotChange(nextSnapshot);
+      setRoomDialogOpen(false);
+      setNewRoomTitle("");
+      setNewRoomDescription("");
+      toast.success("新频道已创建。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "创建频道失败。");
+    } finally {
+      setIsMutatingRoom(false);
+    }
+  }
+
+  async function handleCreateAgent() {
+    if (!newAgentLabel.trim() || !newAgentDescription.trim()) {
+      return;
+    }
+    setIsMutatingAgent(true);
+    try {
+      const payload: CreateAgentInput = {
+        name: buildAgentName(newAgentLabel),
+        label: newAgentLabel.trim(),
+        description: newAgentDescription.trim(),
+        kind: "specialist",
+      };
+      let nextSnapshot = await createAgent(projectId, payload);
+      if (autoInviteAgent && currentRoom) {
+        const createdAgent = nextSnapshot.invitable_agents.find((agent) => agent.label === payload.label);
+        if (createdAgent) {
+          nextSnapshot = await inviteAgentToRoom(projectId, currentRoom.stage, createdAgent.agent_id);
+        }
+      }
+      onSnapshotChange(nextSnapshot);
+      setAgentDialogOpen(false);
+      setNewAgentLabel("");
+      setNewAgentDescription("");
+      setAutoInviteAgent(true);
+      toast.success("新协作者已创建。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "创建协作者失败。");
+    } finally {
+      setIsMutatingAgent(false);
+    }
+  }
+
+  async function handleInviteAgent(agentId: string) {
+    if (!currentRoom) {
+      return;
+    }
+    try {
+      const nextSnapshot = await inviteAgentToRoom(projectId, currentRoom.stage, agentId);
+      onSnapshotChange(nextSnapshot);
+      toast.success("协作者已加入频道。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "邀请失败。");
+    }
+  }
+
+  function handleOpenAgentProfile(agent: AgentProfile) {
+    setSelectedAgent(agent);
+    setAgentProfileOpen(true);
+  }
+
+  function renderPermissionResourceCard(resource: AgentPermissionResource, tone: "read" | "write") {
+    const isActive = selectedAgentResource?.key === resource.key;
+    const content = (
+      <>
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-foreground">{resource.label}</div>
+            <div className="mt-1 text-xs leading-5 text-muted-foreground">{resource.description}</div>
+          </div>
+          <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+            <Badge variant="outline">{tone === "read" ? "可读" : "可写"}</Badge>
+            <Badge variant="outline">{resource.scope}</Badge>
+          </div>
+        </div>
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          <Badge variant="outline">{resource.resource_kind}</Badge>
+          <span className={cn("text-[11px]", resource.supports_detail ? "text-primary" : "text-muted-foreground")}>
+            {resource.supports_detail ? "点击查看当前详情" : "当前仅展示权限说明"}
+          </span>
+        </div>
+      </>
+    );
+
+    if (!resource.supports_detail) {
+      return (
+        <div key={resource.key} className="rounded-2xl border border-border bg-accent/20 px-3 py-3">
+          {content}
+        </div>
+      );
+    }
+
+    return (
+      <button
+        key={resource.key}
+        type="button"
+        onClick={() => setSelectedAgentResource(resource)}
+        className={cn(
+          "w-full rounded-2xl border px-3 py-3 text-left transition hover:border-primary/35 hover:bg-primary/5 hover:shadow-sm",
+          isActive ? "border-primary/45 bg-primary/5 shadow-sm" : "border-border bg-accent/20"
+        )}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  function renderAgentResourceDetail() {
+    if (!selectedAgentResource) {
+      return (
+        <div className="rounded-[22px] border border-dashed border-border p-5 text-sm leading-7 text-muted-foreground">
+          选择一项资料后，这里会显示当前项目里的具体内容、最近结果和可跳转入口。
+        </div>
+      );
+    }
+
+    const detailKey = selectedAgentResource.detail_key ?? selectedAgentResource.key;
+    const panelHeader = (
+      <div className="rounded-[20px] border border-border bg-accent/20 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-foreground">{selectedAgentResource.label}</div>
+            <div className="mt-1 text-sm leading-6 text-muted-foreground">{selectedAgentResource.description}</div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="outline">{selectedAgentResource.scope}</Badge>
+            <Badge variant="outline">{selectedAgentResource.resource_kind}</Badge>
+            <Badge variant="outline">{selectedAgentResource.supports_detail ? "可查看详情" : "权限说明"}</Badge>
+          </div>
+        </div>
+      </div>
+    );
+
+    if (detailKey === "canon_entries") {
+      const entries = [...snapshot.canon_entries].slice(-8).reverse();
+      const approvedCount = snapshot.canon_entries.filter((entry) => entry.status === "approved").length;
+      const proposedCount = snapshot.canon_entries.filter((entry) => entry.status === "proposed").length;
+      return (
+        <div className="space-y-4">
+          {panelHeader}
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="outline">已确认 {approvedCount}</Badge>
+            <Badge variant="outline">待确认 {proposedCount}</Badge>
+            <Badge variant="outline">总数 {snapshot.canon_entries.length}</Badge>
+          </div>
+          <div className="space-y-3">
+            {entries.length ? (
+              entries.map((entry) => (
+                <button
+                  key={entry.canon_id}
+                  type="button"
+                  onClick={() => handleOpenCanonDetail(entry, entry.status === "approved")}
+                  className="w-full rounded-[20px] border border-border bg-white p-4 text-left transition hover:border-primary/35 hover:shadow-sm"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 text-sm font-medium text-foreground">{entry.title}</div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">{entry.category}</Badge>
+                      <Badge variant="outline">{entry.status === "approved" ? "已确认" : "待确认"}</Badge>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xs leading-6 text-muted-foreground">{truncateInline(entry.content, 180)}</div>
+                </button>
+              ))
+            ) : (
+              <div className="rounded-[20px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                当前还没有设定条目。
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (detailKey === "artifacts") {
+      const artifacts = [...snapshot.artifacts].slice(-8).reverse();
+      return (
+        <div className="space-y-4">
+          {panelHeader}
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="outline">产物总数 {snapshot.artifacts.length}</Badge>
+            <Badge variant="outline">当前频道 {snapshot.artifacts.filter((artifact) => artifact.room_stage === roomStage).length}</Badge>
+          </div>
+          <div className="space-y-3">
+            {artifacts.length ? (
+              artifacts.map((artifact) => (
+                <button
+                  key={artifact.artifact_id}
+                  type="button"
+                  onClick={() => handleOpenArtifactDetail(artifact)}
+                  className="w-full rounded-[20px] border border-border bg-white p-4 text-left transition hover:border-primary/35 hover:shadow-sm"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 text-sm font-medium text-foreground">{artifact.title}</div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">{artifactDisplayName(artifact.kind)}</Badge>
+                      {artifact.room_stage ? <Badge variant="outline">{resolveRoomStageLabel(artifact.room_stage)}</Badge> : null}
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xs leading-6 text-muted-foreground">{truncateInline(artifact.content, 180)}</div>
+                </button>
+              ))
+            ) : (
+              <div className="rounded-[20px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                当前还没有项目产物。
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (detailKey === "characters") {
+      const characters = [...snapshot.characters].slice(-8).reverse();
+      return (
+        <div className="space-y-4">
+          {panelHeader}
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="outline">角色档案 {snapshot.characters.length}</Badge>
+          </div>
+          <div className="space-y-3">
+            {characters.length ? (
+              characters.map((character) => (
+                <div key={character.character_id} className="rounded-[20px] border border-border bg-white p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-medium text-foreground">{character.name}</div>
+                    <div className="flex flex-wrap gap-2">
+                      {character.role ? <Badge variant="outline">{character.role}</Badge> : null}
+                      <Badge variant="outline">{character.status}</Badge>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xs leading-6 text-muted-foreground">{character.summary.trim() || "暂无角色摘要。"}</div>
+                </div>
+              ))
+            ) : (
+              <div className="rounded-[20px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                当前还没有角色档案。
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (detailKey === "foreshadows") {
+      const foreshadows = [...snapshot.foreshadows].slice(-8).reverse();
+      return (
+        <div className="space-y-4">
+          {panelHeader}
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="outline">伏笔总数 {snapshot.foreshadows.length}</Badge>
+            <Badge variant="outline">未回收 {snapshot.foreshadows.filter((item) => item.status !== "resolved").length}</Badge>
+          </div>
+          <div className="space-y-3">
+            {foreshadows.length ? (
+              foreshadows.map((item) => (
+                <div key={item.foreshadow_id} className="rounded-[20px] border border-border bg-white p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-medium text-foreground">{item.title}</div>
+                    <Badge variant="outline">{item.status}</Badge>
+                  </div>
+                  <div className="mt-2 text-xs leading-6 text-muted-foreground">埋设：{item.setup.trim() || "暂无"}</div>
+                  <div className="mt-1 text-xs leading-6 text-muted-foreground">计划回收：{item.payoff_target.trim() || "暂无"}</div>
+                </div>
+              ))
+            ) : (
+              <div className="rounded-[20px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                当前还没有伏笔记录。
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (detailKey === "history") {
+      const recentActivity = [...snapshot.activity].slice(-10).reverse();
+      return (
+        <div className="space-y-4">
+          {panelHeader}
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="outline">活动记录 {snapshot.activity.length}</Badge>
+            <Badge variant="outline">当前对话 {snapshot.conversation.length}</Badge>
+          </div>
+          <div className="space-y-3">
+            {recentActivity.length ? (
+              recentActivity.map((item) => (
+                <div key={item.id} className="rounded-[20px] border border-border bg-white p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-medium text-foreground">{compactEventHeadline(item.label, item.kind, item.content)}</div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">{item.kind}</Badge>
+                      <Badge variant="outline">{formatDate(item.timestamp)}</Badge>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xs leading-6 text-muted-foreground">
+                    {item.content.trim() ? truncateInline(item.content, 180) : "当前活动没有额外文本内容。"}
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="rounded-[20px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                当前还没有可展示的历史活动。
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (detailKey === "workflow") {
+      const missingItems = currentRoomWorkflow.stage_gate.missing_items ?? [];
+      return (
+        <div className="space-y-4">
+          {panelHeader}
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="rounded-[20px] border border-border bg-white p-4">
+              <div className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">当前阶段</div>
+              <div className="mt-2 text-lg font-semibold text-foreground">{snapshot.workflow.stage}</div>
+              <div className="mt-2 text-sm leading-6 text-muted-foreground">{snapshot.workflow.recommended_action}</div>
+            </div>
+            <div className="rounded-[20px] border border-border bg-white p-4">
+              <div className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">频道推进</div>
+              <div className="mt-2 text-lg font-semibold text-foreground">
+                {roomAcceptanceSummary?.is_completed ? "当前频道已完成" : `${roomAcceptanceSummary?.open_items ?? 0} 项未完结`}
+              </div>
+              <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                {projectAcceptanceSummary
+                  ? `项目进度 ${projectAcceptanceSummary.completed_rooms}/${projectAcceptanceSummary.total_rooms} 频道完成`
+                  : "当前没有项目级频道进度摘要。"}
+              </div>
+            </div>
+            <div className="rounded-[20px] border border-border bg-white p-4">
+              <div className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">当前讨论项</div>
+              <div className="mt-2 text-sm font-medium text-foreground">{currentAcceptanceItem?.title ?? "暂无当前讨论项"}</div>
+              <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                {currentAcceptanceItem
+                  ? ACCEPTANCE_STATUS_META[currentAcceptanceItem.status].label
+                  : "当前频道还没有正在进行的阶段验收项。"}
+              </div>
+            </div>
+          </div>
+          <div className="rounded-[20px] border border-border bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-sm font-medium text-foreground">当前 Gate 缺口</div>
+              <Badge variant="outline">missing {missingItems.length}</Badge>
+            </div>
+            <div className="mt-3 space-y-2">
+              {missingItems.length ? (
+                missingItems.map((item) => (
+                  <div key={item} className="rounded-2xl border border-border bg-accent/15 px-3 py-2 text-sm leading-6 text-foreground">
+                    {gateItemLabel(item)}
+                  </div>
+                ))
+              ) : (
+                <div className="rounded-2xl border border-border bg-accent/15 px-3 py-2 text-sm leading-6 text-muted-foreground">
+                  当前频道的 stage gate 没有缺失项。
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-4">
+        {panelHeader}
+        <div className="rounded-[20px] border border-dashed border-border p-5 text-sm leading-7 text-muted-foreground">
+          当前这项资源还没有专门的详情视图，但权限边界已经可见，后续可以继续补更细的跳转或明细。
+        </div>
+      </div>
+    );
+  }
+
+  function handleOpenArtifactDetail(artifact: ArtifactRecord) {
+    setSelectedDetail({
+      kind: "artifact",
+      title: artifact.title,
+      subtitle: artifactDisplayName(artifact.kind),
+      status: artifact.room_stage ?? artifact.kind,
+      content: artifact.content,
+    });
+    setDetailDialogOpen(true);
+  }
+
+  function handleOpenCanonDetail(entry: CanonEntry, canCancel = false) {
+    setSelectedDetail({
+      kind: "canon",
+      title: entry.title,
+      subtitle: entry.category,
+      status: entry.status,
+      content: entry.content,
+      canonId: entry.canon_id,
+      category: entry.category,
+      version: entry.version,
+      canCancel,
+    });
+    setDetailDialogOpen(true);
+  }
+
+  function handleOpenAcceptanceDetail(item: AcceptanceItem) {
+    const room = snapshot.rooms.find((candidate) => candidate.stage === item.room_stage);
+    setSelectedDetail({
+      kind: "acceptance",
+      item,
+      roomTitle: room?.title ?? resolveRoomStageLabel(item.room_stage),
+      roomStage: item.room_stage,
+    });
+    setDetailDialogOpen(true);
+  }
+
+  function openAcceptanceEditor(item?: AcceptanceItem) {
+    const nextState: AcceptanceEditorState = {
+      mode: item ? "edit" : "create",
+      itemId: item?.item_id ?? null,
+      roomStage: item?.room_stage ?? roomStage,
+      title: item?.title ?? "",
+      supplementalContent: item?.supplemental_content ?? "",
+      expectedResult: item?.expected_result ?? "",
+      discussionDirection: item?.discussion_direction ?? "",
+      criteriaText: item ? criteriaTextFromItem(item) : "",
+    };
+    if (item) {
+      setDetailDialogOpen(false);
+      setSelectedDetail(null);
+    }
+    setAcceptanceEditor(nextState);
+    setAcceptanceEditorOpen(true);
+  }
+
+  function closeAcceptanceEditor() {
+    setAcceptanceEditorOpen(false);
+    setAcceptanceEditor(null);
+  }
+
+  function updateAcceptanceEditorField<Key extends keyof AcceptanceEditorState>(
+    key: Key,
+    value: AcceptanceEditorState[Key]
+  ) {
+    setAcceptanceEditor((current) => (current ? { ...current, [key]: value } : current));
+  }
+
+  async function handleSubmitAcceptanceEditor() {
+    if (!acceptanceEditor) {
+      return;
+    }
+    const title = acceptanceEditor.title.trim();
+    if (!title) {
+      toast.error("请先填写讨论项标题。");
+      return;
+    }
+    const criteria = acceptanceEditor.criteriaText
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    setIsMutatingAcceptance(true);
+    try {
+      let nextSnapshot: ProjectSnapshot;
+      if (acceptanceEditor.mode === "create") {
+        const payload: CreateAcceptanceItemInput = {
+          room_stage: acceptanceEditor.roomStage,
+          title,
+          supplemental_content: acceptanceEditor.supplementalContent.trim(),
+          expected_result: acceptanceEditor.expectedResult.trim(),
+          discussion_direction: acceptanceEditor.discussionDirection.trim(),
+          acceptance_criteria: criteria,
+        };
+        nextSnapshot = await createAcceptanceItem(projectId, payload);
+      } else {
+        const payload: UpdateAcceptanceItemInput = {
+          title,
+          supplemental_content: acceptanceEditor.supplementalContent.trim(),
+          expected_result: acceptanceEditor.expectedResult.trim(),
+          discussion_direction: acceptanceEditor.discussionDirection.trim(),
+          acceptance_criteria: criteria,
+        };
+        nextSnapshot = await updateAcceptanceItem(projectId, acceptanceEditor.itemId ?? "", payload);
+      }
+      onSnapshotChange(nextSnapshot);
+      setChecklistExpanded(true);
+      closeAcceptanceEditor();
+      toast.success(acceptanceEditor.mode === "create" ? "讨论项已创建。" : "讨论项已更新。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存讨论项失败。");
+    } finally {
+      setIsMutatingAcceptance(false);
+    }
+  }
+
+  function closeAcceptanceDetailIfNeeded(itemId: string) {
+    if (selectedDetail?.kind === "acceptance" && selectedDetail.item.item_id === itemId) {
+      setDetailDialogOpen(false);
+      setSelectedDetail(null);
+    }
+  }
+
+  async function handleArchiveAcceptance(item: AcceptanceItem) {
+    try {
+      const nextSnapshot = await archiveAcceptanceItem(projectId, item.item_id);
+      onSnapshotChange(nextSnapshot);
+      closeAcceptanceDetailIfNeeded(item.item_id);
+      toast.success("讨论项已归档。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "归档失败。");
+    }
+  }
+
+  async function handleRestoreAcceptance(item: AcceptanceItem) {
+    try {
+      const nextSnapshot = await restoreAcceptanceItem(projectId, item.item_id);
+      onSnapshotChange(nextSnapshot);
+      closeAcceptanceDetailIfNeeded(item.item_id);
+      toast.success("讨论项已恢复。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "恢复失败。");
+    }
+  }
+
+  async function handleDeleteAcceptance(item: AcceptanceItem) {
+    if (typeof window !== "undefined" && !window.confirm(`确认删除「${item.title}」吗？未讨论项才允许彻底删除。`)) {
+      return;
+    }
+    try {
+      const nextSnapshot = await deleteAcceptanceItem(projectId, item.item_id);
+      onSnapshotChange(nextSnapshot);
+      closeAcceptanceDetailIfNeeded(item.item_id);
+      toast.success("讨论项已删除。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "删除失败。");
+    }
+  }
+
+  async function handleReopenAcceptance(item: AcceptanceItem) {
+    try {
+      const nextSnapshot = await reopenAcceptanceItem(projectId, item.item_id);
+      onSnapshotChange(nextSnapshot);
+      closeAcceptanceDetailIfNeeded(item.item_id);
+      toast.success("讨论项已重新打开。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "重开失败。");
+    }
+  }
+
+  async function handleJumpToAcceptanceDiscussion(item: AcceptanceItem) {
+    setChecklistExpanded(true);
+    setDetailDialogOpen(false);
+    setSelectedDetail(null);
+    if (currentRoom?.stage !== item.room_stage) {
+      await onActivateRoom(item.room_stage);
+    }
+  }
+
+  async function handleRoomDrop(targetRoomId: string) {
+    if (!draggingRoomId || draggingRoomId === targetRoomId) {
+      setDraggingRoomId(null);
+      setRoomDropTargetId(null);
+      return;
+    }
+    try {
+      const nextRoomIds = moveItem(snapshot.rooms, draggingRoomId, targetRoomId, (room) => room.room_id).map(
+        (room) => room.room_id
+      );
+      const nextSnapshot = await reorderRooms(projectId, nextRoomIds);
+      onSnapshotChange(nextSnapshot);
+      toast.success("频道顺序已更新。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "频道排序失败。");
+    } finally {
+      setDraggingRoomId(null);
+      setRoomDropTargetId(null);
+    }
+  }
+
+  async function handlePendingItemDrop(targetItemId: string) {
+    if (!draggingAcceptanceItemId || draggingAcceptanceItemId === targetItemId) {
+      setDraggingAcceptanceItemId(null);
+      setAcceptanceDropTargetId(null);
+      return;
+    }
+    try {
+      const nextPendingIds = moveItem(
+        pendingAcceptanceItems,
+        draggingAcceptanceItemId,
+        targetItemId,
+        (item) => item.item_id
+      ).map((item) => item.item_id);
+      const nextSnapshot = await reorderAcceptanceItems(projectId, roomStage, nextPendingIds);
+      onSnapshotChange(nextSnapshot);
+      toast.success("待讨论顺序已更新。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "讨论项排序失败。");
+    } finally {
+      setDraggingAcceptanceItemId(null);
+      setAcceptanceDropTargetId(null);
+    }
+  }
+
+  async function handleCancelCanon(canonId: string) {
+    try {
+      const nextSnapshot = await cancelCanonEntry(projectId, canonId);
+      onSnapshotChange(nextSnapshot);
+      toast.success("已取消确认设定。");
+      setDetailDialogOpen(false);
+      setSelectedDetail(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "取消确认失败。");
+    }
+  }
+
+  async function handleGenerateNextChapter() {
+    try {
+      const nextSnapshot = await generateNextChapter(projectId);
+      onSnapshotChange(nextSnapshot);
+      toast.success("下一章任务已推进。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "生成下一章失败。");
+    }
+  }
+
+  async function handleChecklistAction(action: "outline" | "chapter_plan" | "director_notes" | "generate_next_chapter") {
+    if (action === "outline") {
+      await handleSend("请基于当前已确认设定，生成一份正式故事大纲。");
+      return;
+    }
+    if (action === "chapter_plan") {
+      await handleSend("请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。");
+      return;
+    }
+    if (action === "director_notes") {
+      await handleSend("请先生成下一章的 director notes，并说明还缺哪些信息。");
+      return;
+    }
+    await handleGenerateNextChapter();
+  }
+
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    const nativeEvent = event.nativeEvent as unknown as { isComposing?: boolean };
+    if (nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
+    if (event.key !== "Enter" || event.shiftKey) {
+      return;
+    }
+    event.preventDefault();
+    if (!isSending && message.trim()) {
+      void handleSend();
+    }
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      className="grid h-full min-h-0 gap-2 xl:grid-cols-[var(--left-width)_8px_minmax(0,1fr)_8px_var(--right-width)]"
+      style={
+        {
+          "--left-width": `${leftWidth}px`,
+          "--right-width": `${rightWidth}px`,
+        } as CSSProperties
+      }
+    >
+      <aside className="panel-border flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] bg-white">
+        <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+          <div>
+            <div className="text-xs font-semibold tracking-[0.14em] text-muted-foreground">频道</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">不同阶段与职责分工的讨论空间</div>
+          </div>
+          <Button size="icon" variant="outline" onClick={() => setRoomDialogOpen(true)}>
+            <Plus className="size-4" />
+          </Button>
+        </div>
+
+        <ScrollArea className="flex-1 px-2.5 py-2.5">
+          <div className="space-y-2">
+            {snapshot.rooms.map((room) => {
+              const active = room.stage === currentRoom?.stage;
+              const seenAt = roomSeenMap[room.stage];
+              const hasUnread = !active && !!room.latest_activity_at && room.latest_activity_at !== seenAt;
+              const summary = acceptanceSummaryByRoom[room.stage];
+              const currentItem =
+                (acceptanceItemsByRoom[room.stage] ?? []).find((item) => item.item_id === summary?.current_item_id) ??
+                (acceptanceItemsByRoom[room.stage] ?? []).find((item) => item.is_current) ??
+                null;
+
+              return (
+                <div
+                  key={room.room_id}
+                  className={cn(
+                    "rounded-[16px] border transition",
+                    roomDropTargetId === room.room_id && draggingRoomId !== room.room_id
+                      ? "border-primary/70 ring-2 ring-primary/20"
+                      : "border-transparent"
+                  )}
+                  draggable
+                  onDragEnd={() => {
+                    setDraggingRoomId(null);
+                    setRoomDropTargetId(null);
+                  }}
+                  onDragOver={(event: DragEvent<HTMLDivElement>) => {
+                    event.preventDefault();
+                    if (draggingRoomId && draggingRoomId !== room.room_id) {
+                      setRoomDropTargetId(room.room_id);
+                    }
+                  }}
+                  onDragStart={(event: DragEvent<HTMLDivElement>) => {
+                    event.dataTransfer.effectAllowed = "move";
+                    setDraggingRoomId(room.room_id);
+                  }}
+                  onDrop={(event: DragEvent<HTMLDivElement>) => {
+                    event.preventDefault();
+                    void handleRoomDrop(room.room_id);
+                  }}
+                >
+                  <button
+                    className={`w-full rounded-[16px] border px-3 py-2.5 text-left transition ${
+                      active
+                        ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                        : "border-border bg-accent/30 hover:border-primary/30 hover:bg-white"
+                    }`}
+                    onClick={() => onActivateRoom(room.stage)}
+                    type="button"
+                    title={`${room.title} · ${room.description}`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <span
+                          className={`mt-0.5 inline-flex rounded-full border px-1.5 py-1 ${
+                            active ? "border-primary-foreground/25 text-primary-foreground/80" : "border-border text-muted-foreground"
+                          }`}
+                          title="拖动调整频道顺序"
+                        >
+                          <GripVertical className="size-3.5" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase tracking-[0.14em] opacity-80">
+                            {stageNames[room.stage] ?? room.stage}
+                          </div>
+                          <div className="mt-1.5 line-clamp-1 text-sm font-semibold">{room.title}</div>
+                        </div>
+                      </div>
+                    <div
+                      className={cn(
+                        "inline-flex flex-col items-end gap-1",
+                        active ? "text-primary-foreground/80" : "text-muted-foreground"
+                      )}
+                    >
+                      {hasUnread ? (
+                        <span className="inline-flex items-center gap-1">
+                          <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                            新
+                          </span>
+                          <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-primary" />
+                        </span>
+                      ) : null}
+                      {summary ? (
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[10px]",
+                            summary.is_completed
+                              ? active
+                                ? "border-primary-foreground/30 text-primary-foreground"
+                                : "border-emerald-300 bg-emerald-50 text-emerald-700"
+                              : active
+                                ? "border-primary-foreground/30 text-primary-foreground"
+                                : "border-border bg-white text-muted-foreground"
+                          )}
+                        >
+                          {summary.completed}/{summary.total}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    </div>
+                    <div
+                      className={`mt-1.5 line-clamp-2 text-[11px] leading-5 ${
+                        active ? "text-primary-foreground/80" : "text-muted-foreground"
+                      }`}
+                      title={room.description}
+                    >
+                      {room.description}
+                    </div>
+                    {summary ? (
+                      <div className={`mt-2 text-[10px] leading-4 ${active ? "text-primary-foreground/75" : "text-muted-foreground/90"}`}>
+                        {currentItem ? `${ACCEPTANCE_STATUS_META[currentItem.status].label}：${currentItem.title}` : summary.is_completed ? "本频道清单已完成" : "当前暂无进行中的讨论项"}
+                      </div>
+                    ) : null}
+                    {room.latest_activity_preview ? (
+                      <div
+                        className={`mt-1 line-clamp-1 text-[10px] leading-4 ${
+                          active ? "text-primary-foreground/75" : "text-muted-foreground/90"
+                        }`}
+                        title={room.latest_activity_preview}
+                      >
+                        {room.latest_activity_preview}
+                      </div>
+                    ) : null}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </ScrollArea>
+      </aside>
+
+      <div
+        className="hidden cursor-col-resize rounded-full bg-border/60 transition hover:bg-primary/35 xl:block"
+        onMouseDown={() => setDragging("left")}
+      />
+
+      <section className="panel-border h-full min-h-0 overflow-hidden rounded-[26px] bg-white">
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="shrink-0 border-b border-border px-4 py-3">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline">{stageLabel}</Badge>
+                  <Badge variant="outline">{snapshot.workflow.stage}</Badge>
+                  <Badge variant="outline">{snapshot.model}</Badge>
+                  {isRoomSwitching ? <Badge variant="outline">切换中</Badge> : null}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <ListTodo className="size-4 text-primary" />
+                    频道任务
+                  </div>
+                  <h2 className="text-xl font-semibold">{currentRoom?.title}</h2>
+                  <p className="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">
+                    {currentRoom?.description}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid min-w-[248px] gap-2 sm:grid-cols-2">
+                <div className="rounded-[18px] border border-border bg-accent/35 px-3 py-2.5">
+                  <div className="text-xs text-muted-foreground">频道主</div>
+                  <div className="mt-1.5 font-medium">{owner?.label ?? currentRoom?.owner_agent_label}</div>
+                </div>
+                <div className="rounded-[18px] border border-border bg-accent/35 px-3 py-2.5">
+                  <div className="text-xs text-muted-foreground">当前建议</div>
+                  <div className="mt-1.5 text-sm leading-6">{recommendedAction}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-3 flex flex-wrap gap-2">
+              {roomStage === "stage1_world" && snapshot.workflow.can_confirm ? (
+                <Button
+                  variant="outline"
+                  onClick={() => handleSend("我确认这些设定，请继续生成故事大纲。")}
+                >
+                  <WandSparkles className="mr-2 size-4" />
+                  确认设定并继续大纲
+                </Button>
+              ) : null}
+              {roomStage === "stage1_world" && checklistActionKeys.includes("outline") ? (
+                <Button variant="outline" onClick={() => setMessage("请基于当前已确认设定，生成一份正式故事大纲。")}>
+                  插入：生成大纲
+                </Button>
+              ) : null}
+              {roomStage === "stage2_outline" && checklistActionKeys.includes("chapter_plan") ? (
+                <Button variant="outline" onClick={() => handleChecklistAction("chapter_plan")}>
+                  补齐 chapter plan
+                </Button>
+              ) : null}
+              {roomStage === "stage3_director" && checklistActionKeys.includes("director_notes") ? (
+                <Button variant="outline" onClick={() => handleChecklistAction("director_notes")}>
+                  补齐 director notes
+                </Button>
+              ) : null}
+              {canTriggerNextChapter ? (
+                <Button variant="outline" onClick={handleGenerateNextChapter}>
+                  生成下一章
+                </Button>
+              ) : null}
+            </div>
+
+            <div className="mt-4 overflow-hidden rounded-[20px] border border-border bg-accent/20">
+              <button
+                className="flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-white/60"
+                onClick={() => setChecklistExpanded((value) => !value)}
+                type="button"
+              >
+                <ListTodo className="size-4 shrink-0 text-primary" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <span>推进清单</span>
+                    <Badge variant="outline" className="hidden sm:inline-flex">
+                      {stageLabel}
+                    </Badge>
+                  </div>
+                  <div className="mt-1 line-clamp-1 text-xs text-muted-foreground">{checklistSummary}</div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Badge variant="outline" className="hidden sm:inline-flex">
+                    {checklistStatusText}
+                  </Badge>
+                  {snapshot.workflow.chapter_gate.fallback_used ? (
+                    <Badge variant="outline" className="hidden md:inline-flex">
+                      已用首章兼容回退
+                    </Badge>
+                  ) : null}
+                  {checklistExpanded ? (
+                    <ChevronUp className="size-4 text-muted-foreground" />
+                  ) : (
+                    <ChevronDown className="size-4 text-muted-foreground" />
+                  )}
+                </div>
+              </button>
+
+              {checklistExpanded ? (
+                <div className="border-t border-border px-4 pb-4 pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">
+                        当前频道 {roomAcceptanceSummary?.is_completed ? "已完成" : `${roomAcceptanceSummary?.open_items ?? 0} 项未完结`}
+                      </Badge>
+                      <Badge variant="outline">
+                        Stage Gate {snapshot.workflow.stage_gate.allowed ? "通过" : "待补齐"}
+                      </Badge>
+                      <Badge variant="outline">
+                        Chapter Gate {snapshot.workflow.chapter_gate.allowed ? "通过" : "未通过"}
+                      </Badge>
+                      <Badge variant="outline">目标章节 {snapshot.workflow.chapter_gate.target_chapter_number}</Badge>
+                    </div>
+                    <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor()}>
+                      <Plus className="mr-1.5 size-3.5" />
+                      新增讨论项
+                    </Button>
+                  </div>
+
+                  <div className="mt-3 grid gap-2 md:grid-cols-3">
+                    {roomAcceptanceStatuses.map(({ room, summary, currentItem }) => (
+                      <div
+                        key={room.room_id}
+                        className={cn(
+                          "rounded-2xl border px-3 py-3 text-xs",
+                          summary?.is_completed
+                            ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
+                            : "border-amber-200 bg-amber-50/80 text-amber-900"
+                        )}
+                      >
+                        <div className="text-[10px] uppercase tracking-[0.14em] opacity-75">
+                          {resolveRoomStageLabel(room.stage)}
+                        </div>
+                        <div className="mt-1 font-medium">{room.title}</div>
+                        <div className="mt-1 text-muted-foreground">
+                          {summary ? `${summary.completed}/${summary.total} 已完成 · ${summary.open_items} 未完结` : "暂无清单"}
+                        </div>
+                        <div className="mt-1 line-clamp-1 text-[11px] opacity-80">
+                          {currentItem ? `${ACCEPTANCE_STATUS_META[currentItem.status].label}：${currentItem.title}` : summary?.is_completed ? "该频道已收口" : "待补充讨论项"}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <ScrollArea className="mt-3 h-[30rem] max-h-[60vh] pr-1">
+                    <div className="space-y-3 pb-1">
+                      <div className="rounded-2xl border border-border bg-white px-3 py-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="text-xs font-medium text-muted-foreground">当前讨论</div>
+                          {currentAcceptanceItem ? (
+                            <Badge
+                              variant="outline"
+                              className={cn("text-[11px]", ACCEPTANCE_STATUS_META[currentAcceptanceItem.status].badgeClassName)}
+                            >
+                              {ACCEPTANCE_STATUS_META[currentAcceptanceItem.status].label}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        {currentAcceptanceItems.length ? (
+                          <div className="mt-2 space-y-2">
+                            {currentAcceptanceItems.map((item) => (
+                              <div
+                                key={item.item_id}
+                                className={cn(
+                                  "rounded-2xl border px-3 py-3",
+                                  ACCEPTANCE_STATUS_META[item.status].cardClassName
+                                )}
+                              >
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                  <div className="min-w-0 flex-1">
+                                    <button
+                                      className="w-full text-left"
+                                      onClick={() => handleOpenAcceptanceDetail(item)}
+                                      type="button"
+                                    >
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <div className="font-medium">{item.title}</div>
+                                        <Badge variant="outline">{item.source_type === "system" ? "系统项" : "自定义项"}</Badge>
+                                        {item.system_check ? (
+                                          <Badge variant="outline">{item.system_check.category}</Badge>
+                                        ) : null}
+                                      </div>
+                                      {item.supplemental_content.trim() ? (
+                                        <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                                          {truncateInline(item.supplemental_content, 160)}
+                                        </div>
+                                      ) : null}
+                                      {item.latest_result?.summary ? (
+                                        <div className="mt-2 rounded-xl border border-border/70 bg-white/80 px-3 py-2 text-xs leading-5 text-muted-foreground">
+                                          结果摘要：{item.latest_result.summary}
+                                        </div>
+                                      ) : null}
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap gap-2">
+                                    <Button size="sm" variant="outline" onClick={() => handleOpenAcceptanceDetail(item)}>
+                                      查看详情
+                                    </Button>
+                                    {item.can_edit ? (
+                                      <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(item)}>
+                                        <PencilLine className="mr-1.5 size-3.5" />
+                                        编辑
+                                      </Button>
+                                    ) : null}
+                                    {item.can_archive ? (
+                                      <Button size="sm" variant="outline" onClick={() => handleArchiveAcceptance(item)}>
+                                        <Archive className="mr-1.5 size-3.5" />
+                                        归档
+                                      </Button>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            {roomAcceptanceSummary?.is_completed
+                              ? "当前频道的推进清单已经完成。"
+                              : "当前还没有进入讨论中的清单项，系统会按顺序选取首个未完成项。"}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-2xl border border-border bg-white px-3 py-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="text-xs font-medium text-muted-foreground">待讨论</div>
+                          <div className="text-[11px] text-muted-foreground">支持拖动排序，决定 AI 先讨论哪一项</div>
+                        </div>
+                        {pendingAcceptanceItems.length ? (
+                          <div className="mt-2 space-y-2">
+                            {pendingAcceptanceItems.map((item) => (
+                              <div
+                                key={item.item_id}
+                                className={cn(
+                                  "rounded-2xl border transition",
+                                  acceptanceDropTargetId === item.item_id && draggingAcceptanceItemId !== item.item_id
+                                    ? "border-primary/70 ring-2 ring-primary/20"
+                                    : "border-transparent"
+                                )}
+                                draggable
+                                onDragEnd={() => {
+                                  setDraggingAcceptanceItemId(null);
+                                  setAcceptanceDropTargetId(null);
+                                }}
+                                onDragOver={(event: DragEvent<HTMLDivElement>) => {
+                                  event.preventDefault();
+                                  if (draggingAcceptanceItemId && draggingAcceptanceItemId !== item.item_id) {
+                                    setAcceptanceDropTargetId(item.item_id);
+                                  }
+                                }}
+                                onDragStart={(event: DragEvent<HTMLDivElement>) => {
+                                  event.dataTransfer.effectAllowed = "move";
+                                  setDraggingAcceptanceItemId(item.item_id);
+                                }}
+                                onDrop={(event: DragEvent<HTMLDivElement>) => {
+                                  event.preventDefault();
+                                  void handlePendingItemDrop(item.item_id);
+                                }}
+                              >
+                                <div className={cn("flex items-start gap-3 rounded-2xl border px-3 py-3", ACCEPTANCE_STATUS_META.pending.cardClassName)}>
+                                  <span className="mt-0.5 inline-flex rounded-full border border-border px-1.5 py-1 text-muted-foreground" title="拖动调整讨论顺序">
+                                    <GripVertical className="size-3.5" />
+                                  </span>
+                                  <button className="min-w-0 flex-1 text-left" onClick={() => handleOpenAcceptanceDetail(item)} type="button" title={buildAcceptanceHoverSummary(item)}>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <div className="font-medium">{item.title}</div>
+                                      <Badge variant="outline">{item.source_type === "system" ? "系统项" : "自定义项"}</Badge>
+                                    </div>
+                                    {item.expected_result.trim() ? (
+                                      <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                                        期望结果：{truncateInline(item.expected_result, 160)}
+                                      </div>
+                                    ) : item.supplemental_content.trim() ? (
+                                      <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                                        {truncateInline(item.supplemental_content, 160)}
+                                      </div>
+                                    ) : null}
+                                  </button>
+                                  <div className="flex flex-wrap gap-2">
+                                    <Button size="sm" variant="outline" onClick={() => handleOpenAcceptanceDetail(item)}>
+                                      详情
+                                    </Button>
+                                    {item.can_edit ? (
+                                      <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(item)}>
+                                        编辑
+                                      </Button>
+                                    ) : null}
+                                    {item.can_archive ? (
+                                      <Button size="sm" variant="outline" onClick={() => handleArchiveAcceptance(item)}>
+                                        归档
+                                      </Button>
+                                    ) : null}
+                                    {item.can_delete ? (
+                                      <Button size="sm" variant="outline" onClick={() => handleDeleteAcceptance(item)}>
+                                        <Trash2 className="mr-1.5 size-3.5" />
+                                        删除
+                                      </Button>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            当前频道没有待讨论项。
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-2xl border border-border bg-white px-3 py-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="text-xs font-medium text-muted-foreground">已完成</div>
+                          <div className="text-[11px] text-muted-foreground">可点击查看结果、评审与来源详情</div>
+                        </div>
+                        {completedAcceptanceItems.length ? (
+                          <div className="mt-2 grid gap-2 md:grid-cols-2">
+                            {completedAcceptanceItems.map((item) => (
+                              <button
+                                key={item.item_id}
+                                className={cn(
+                                  "rounded-2xl border px-3 py-3 text-left transition",
+                                  ACCEPTANCE_STATUS_META.completed.cardClassName
+                                )}
+                                onClick={() => handleOpenAcceptanceDetail(item)}
+                                title={buildAcceptanceHoverSummary(item)}
+                                type="button"
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <div className="font-medium">{item.title}</div>
+                                      <Badge variant="outline">{item.source_type === "system" ? "系统项" : "自定义项"}</Badge>
+                                    </div>
+                                    <div className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">
+                                      {buildAcceptanceHoverSummary(item)}
+                                    </div>
+                                  </div>
+                                  <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-700" />
+                                </div>
+                                <div className="mt-2 flex flex-wrap gap-2">
+                                  {item.latest_result?.review_score !== null && item.latest_result?.review_score !== undefined ? (
+                                    <Badge variant="outline">评审 {item.latest_result.review_score}</Badge>
+                                  ) : null}
+                                  {item.can_edit ? (
+                                    <Badge variant="outline">可重开</Badge>
+                                  ) : null}
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            当前还没有已完成的清单项。
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-2xl border border-border bg-white px-3 py-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="text-xs font-medium text-muted-foreground">已归档</div>
+                          <div className="text-[11px] text-muted-foreground">已隐藏、不再参与自动推进</div>
+                        </div>
+                        {archivedAcceptanceItems.length ? (
+                          <div className="mt-2 space-y-2">
+                            {archivedAcceptanceItems.map((item) => (
+                              <div
+                                key={item.item_id}
+                                className={cn(
+                                  "flex flex-wrap items-start justify-between gap-3 rounded-2xl border px-3 py-3",
+                                  ACCEPTANCE_STATUS_META.archived.cardClassName
+                                )}
+                              >
+                                <button className="min-w-0 flex-1 text-left" onClick={() => handleOpenAcceptanceDetail(item)} type="button">
+                                  <div className="font-medium">{item.title}</div>
+                                  <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                                    {buildAcceptanceHoverSummary(item)}
+                                  </div>
+                                </button>
+                                <div className="flex flex-wrap gap-2">
+                                  <Button size="sm" variant="outline" onClick={() => handleRestoreAcceptance(item)}>
+                                    <RotateCcw className="mr-1.5 size-3.5" />
+                                    恢复
+                                  </Button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            当前没有归档项。
+                          </div>
+                        )}
+                      </div>
+
+                      {snapshot.workflow.chapter_gate.missing.length ? (
+                        <div className="rounded-2xl border border-dashed border-border bg-white px-3 py-3">
+                          <div className="text-xs font-medium text-muted-foreground">章节生成仍缺少</div>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {snapshot.workflow.chapter_gate.missing.map((item) => (
+                              <Badge key={item} variant="outline">
+                                {gateItemLabel(item)}
+                              </Badge>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div className="rounded-2xl border border-dashed border-border bg-white px-3 py-3">
+                        <div className="text-xs font-medium text-muted-foreground">当前频道 Gate 检查</div>
+                        {snapshot.workflow.stage_gate.checks.length ? (
+                          <div className="mt-2 space-y-2">
+                            {snapshot.workflow.stage_gate.checks.map((check) => (
+                              <div
+                                key={check.key}
+                                className={`rounded-2xl border px-3 py-2 text-sm ${
+                                  check.passed ? "border-emerald-200 bg-emerald-50/70" : "border-amber-200 bg-amber-50/80"
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 font-medium">
+                                      {check.passed ? (
+                                        <CheckCircle2 className="size-4 text-emerald-700" />
+                                      ) : (
+                                        <CircleAlert className="size-4 text-amber-700" />
+                                      )}
+                                      <span>{check.label}</span>
+                                    </div>
+                                    <div className="mt-1 text-xs leading-5 text-muted-foreground">{check.reason}</div>
+                                  </div>
+                                  <Badge variant="outline">{check.category}</Badge>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">当前频道暂无系统 Gate 细项。</div>
+                        )}
+                      </div>
+                    </div>
+                  </ScrollArea>
+
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {checklistActionKeys.map((actionKey) => (
+                      <Button key={actionKey} size="sm" variant="outline" onClick={() => handleChecklistAction(actionKey)}>
+                        {GATE_ACTION_LABELS[actionKey]}
+                      </Button>
+                    ))}
+                    {canTriggerNextChapter ? (
+                      <Button size="sm" variant="outline" onClick={() => handleChecklistAction("generate_next_chapter")}>
+                        生成下一章
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+            <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] overflow-hidden">
+              <ScrollArea className="h-full min-h-0 px-4 py-4">
+              {feed.length || autoRunTraceVisible ? (
+                <div className="space-y-5 pb-4">
+                  {autoRunTraceVisible ? (
+                    <div className="rounded-[18px] border border-primary/20 bg-primary/5 px-4 py-3">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <Badge variant="outline">自动推进记录</Badge>
+                        <span className="text-muted-foreground">
+                          {autoRunJob?.status === "running" ? "进行中" : "最近流程"}
+                        </span>
+                      </div>
+                        <div className="mt-2 space-y-2">
+                        {roomAutoRunSteps.map((step) => {
+                          const stepAcceptanceItem = step.acceptance_item_id
+                            ? acceptanceItemMap[step.acceptance_item_id]
+                            : null;
+                          return (
+                            <div key={step.step_id} className="rounded-xl border border-border bg-white px-3 py-2">
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                                <span>
+                                  {step.room_stage} → {step.workflow_stage}
+                                </span>
+                                {stepAcceptanceItem ? (
+                                  <Badge variant="outline">{stepAcceptanceItem.title}</Badge>
+                                ) : null}
+                              </div>
+                              <div className="mt-1 text-xs leading-5 text-foreground">
+                                指令：{truncateInline(step.instruction, 90)}
+                              </div>
+                              <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                                回复：{truncateInline(step.reply, 140)}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                  {feed.map((item) => {
+                    if (item.type === "message") {
+                      const isUser = item.role === "user";
+                      const structuredSummary = !isUser ? buildStructuredMessageSummary(item.content) : null;
+                      const messageAcceptanceItem = item.acceptanceItemId ? acceptanceItemMap[item.acceptanceItemId] : null;
+                      return (
+                        <div key={item.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+                          <div className={`flex max-w-[88%] flex-col gap-2 ${isUser ? "items-end" : "items-start"}`}>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                              <span>{item.label}</span>
+                              <span>{formatDate(item.timestamp)}</span>
+                              {messageAcceptanceItem ? (
+                                <Badge variant="outline" className="bg-white/80">
+                                  {messageAcceptanceItem.title}
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <div
+                              className={`rounded-[24px] px-5 py-4 text-sm leading-7 ${
+                                isUser
+                                  ? "bg-primary text-primary-foreground"
+                                  : "border border-border bg-message text-foreground"
+                              }`}
+                            >
+                              {structuredSummary ? (
+                                <div className="space-y-3">
+                                  <div className="rounded-2xl border border-border/70 bg-white/70 px-3 py-2.5">
+                                    <div className="text-[11px] font-medium text-foreground">{structuredSummary.title}</div>
+                                    <div className="mt-2 flex flex-wrap gap-1.5">
+                                      {structuredSummary.highlights.map((entry) => (
+                                        <Badge key={entry} variant="outline" className="bg-white/80 text-[11px]">
+                                          {entry}
+                                        </Badge>
+                                      ))}
+                                    </div>
+                                  </div>
+                                  <details className="rounded-2xl border border-dashed border-border bg-accent/25 px-3 py-2">
+                                    <summary className="cursor-pointer list-none text-xs text-muted-foreground">
+                                      查看详细原始内容
+                                    </summary>
+                                    <pre className="mt-2 whitespace-pre-wrap break-words text-[11px] leading-5 text-muted-foreground">
+                                      {structuredSummary.details}
+                                    </pre>
+                                  </details>
+                                </div>
+                              ) : isUser ? (
+                                <div className="whitespace-pre-wrap break-words">{item.content}</div>
+                              ) : (
+                                <ExpandableText
+                                  content={item.content}
+                                  collapsedHeightClassName="max-h-[9rem]"
+                                  contentClassName="whitespace-pre-wrap break-words"
+                                  defaultExpanded
+                                />
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (item.type === "event") {
+                      const headline = compactEventHeadline(item.label, item.kind, item.content);
+                      const canExpand =
+                        item.content.trim().length > 0 &&
+                        item.content.trim() !== headline &&
+                        !ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
+                      const expanded = ALWAYS_EXPAND_EVENT_KINDS.has(item.kind) || Boolean(expandedEventIds[item.id]);
+                      const eventAcceptanceItem = item.acceptanceItemId ? acceptanceItemMap[item.acceptanceItemId] : null;
+
+                      return (
+                        <div key={item.id} className="flex justify-center">
+                          <div className="flex w-full max-w-[92%] items-start gap-3 rounded-[20px] border border-dashed border-border bg-accent/35 px-4 py-3">
+                            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-2xl bg-white text-primary">
+                              <Wrench className="size-4" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                                  <span className="font-medium text-foreground">{headline}</span>
+                                  <Badge variant="outline">{item.kind}</Badge>
+                                  <span>{formatDate(item.timestamp)}</span>
+                                  {eventAcceptanceItem ? (
+                                    <Badge variant="outline">{eventAcceptanceItem.title}</Badge>
+                                  ) : null}
+                                </div>
+                                {canExpand ? (
+                                  <button
+                                    className="inline-flex items-center gap-1 rounded-full border border-border/80 bg-white/80 px-2 py-1 text-[11px] text-muted-foreground transition hover:border-primary/35 hover:text-foreground"
+                                    onClick={() =>
+                                      setExpandedEventIds((current) => ({
+                                        ...current,
+                                        [item.id]: !current[item.id],
+                                      }))
+                                    }
+                                    type="button"
+                                  >
+                                    {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                                    {expanded ? "收起" : "展开"}
+                                  </button>
+                                ) : null}
+                              </div>
+                              {expanded ? (
+                                <div className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
+                                  {item.content}
+                                </div>
+                              ) : LOW_SIGNAL_EVENT_KINDS.has(item.kind) ? null : item.content.trim() ? (
+                                <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                                  {truncateInline(item.content, 140)}
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div key={item.id} className="flex justify-start">
+                        <div className="max-w-[88%] rounded-[24px] border border-dashed border-primary/30 bg-primary/5 px-5 py-4 text-sm leading-7 text-foreground">
+                          <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
+                            <LoaderCircle className="size-3.5 animate-spin text-primary" />
+                            {item.label} 正在整理回复
+                          </div>
+                          {item.content.trim() ? (
+                            <div className="whitespace-pre-wrap break-words">{item.content}</div>
+                          ) : (
+                            <div className="text-xs text-muted-foreground">正在生成内容...</div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex h-full min-h-[340px] flex-col items-center justify-center gap-4 text-center">
+                  <MessageSquare className="size-10 text-muted-foreground/40" />
+                  <div>
+                    <div className="text-lg font-medium">从这个频道开始讨论</div>
+                    <p className="mt-2 max-w-2xl text-sm leading-7 text-muted-foreground">
+                      这里会像真实协作房间一样展示用户发言、频道主回复、协作者加入、工具调用和阶段推进动作。
+                    </p>
+                  </div>
+                </div>
+              )}
+            </ScrollArea>
+
+            <div className="shrink-0 border-t border-border px-4 py-3">
+              <div className="mb-3 flex flex-wrap gap-2">
+                {promptSuggestions.map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    className="rounded-full border border-border bg-accent/50 px-3 py-1.5 text-xs text-muted-foreground transition hover:border-primary/35 hover:text-foreground"
+                    onClick={() => setMessage(suggestion)}
+                    type="button"
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+              <div className="rounded-[24px] border border-border bg-input px-4 py-4">
+                {currentAcceptanceItem ? (
+                  <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <Badge
+                      variant="outline"
+                      className={cn("bg-white/80", ACCEPTANCE_STATUS_META[currentAcceptanceItem.status].badgeClassName)}
+                    >
+                      {ACCEPTANCE_STATUS_META[currentAcceptanceItem.status].label}
+                    </Badge>
+                    <span>当前会绑定到讨论项「{currentAcceptanceItem.title}」</span>
+                  </div>
+                ) : null}
+                <Textarea
+                  rows={3}
+                  value={message}
+                  onChange={(event) => setMessage(event.target.value)}
+                  onKeyDown={handleComposerKeyDown}
+                  placeholder={`直接对 ${currentRoom?.owner_agent_label ?? "频道主"} 说你的创作需求，频道里的 agent 与工具动作也会同步显示在上方。`}
+                  className="border-0 bg-transparent p-0 shadow-none focus-visible:ring-0"
+                />
+                <div className="mt-4 flex items-center justify-between gap-3">
+                  <div className="text-xs text-muted-foreground">
+                    回车发送，Shift + 回车换行。消息会默认写入当前频道的当前讨论项，并保留独立上下文与链路来源。
+                  </div>
+                  <Button disabled={isSending || !message.trim()} onClick={() => handleSend()}>
+                    {isSending ? (
+                      <>
+                        <LoaderCircle className="mr-2 size-4 animate-spin" />
+                        发送中
+                      </>
+                    ) : (
+                      <>
+                        <Send className="mr-2 size-4" />
+                        发送
+                      </>
+                    )}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div
+        className="hidden cursor-col-resize rounded-full bg-border/60 transition hover:bg-primary/35 xl:block"
+        onMouseDown={() => setDragging("right")}
+      />
+
+      <aside className="panel-border flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] bg-white">
+        <Tabs
+          value={sidebarTab}
+          onValueChange={(value) => setSidebarTab(value as SidebarTab)}
+          className="flex h-full min-h-0 flex-col overflow-hidden"
+        >
+          <div className="border-b border-border px-3 py-2.5">
+            <div className="mb-2">
+              <div className="text-xs font-semibold tracking-[0.14em] text-muted-foreground">频道信息</div>
+              <div className="mt-0.5 text-[11px] text-muted-foreground">按需切换查看成员、设定和活动</div>
+            </div>
+            <TabsList className="grid h-8 w-full grid-cols-4 min-w-0 bg-accent/60">
+              <TabsTrigger className="text-[11px]" value="details">频道</TabsTrigger>
+              <TabsTrigger className="text-[11px]" value="members">Agent</TabsTrigger>
+              <TabsTrigger className="text-[11px]" value="canon">设定</TabsTrigger>
+              <TabsTrigger className="text-[11px]" value="activity">活动</TabsTrigger>
+            </TabsList>
+          </div>
+          <TabsContent value="details" className="min-h-0 flex-1 overflow-hidden">
+            <ScrollArea className="h-full px-3 py-3">
+              <div className="space-y-3">
+                <div className="rounded-[16px] border border-border bg-accent/40 p-3">
+                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">频道主</div>
+                  <div className="mt-2 flex items-start gap-2.5">
+                    <AgentAvatar
+                      label={owner?.label ?? currentRoom?.owner_agent_label ?? "频道主"}
+                      onClick={() => owner && handleOpenAgentProfile(owner)}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium">{owner?.label ?? currentRoom?.owner_agent_label}</div>
+                      <ExpandableText
+                        content={owner?.description ?? "负责当前频道的对话推进、任务调度与协作协调。"}
+                        collapsedHeightClassName="max-h-[3.5rem]"
+                        contentClassName="mt-1 text-[11px] leading-5 text-muted-foreground"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-[16px] border border-border bg-white p-3">
+                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">工作流状态</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <Badge variant="outline">{snapshot.workflow.stage}</Badge>
+                    <Badge variant="outline">已确认 {snapshot.workflow.approved_canon}</Badge>
+                    <Badge variant="outline">待确认 {snapshot.workflow.proposed_canon}</Badge>
+                  </div>
+                  <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                    {snapshot.workflow.recommended_action}
+                  </div>
+                </div>
+
+                <div className="rounded-[16px] border border-border bg-white p-3">
+                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">可快速执行</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {snapshot.workflow.can_confirm ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleSend("我确认这些设定，请继续生成故事大纲。")}
+                      >
+                        确认设定
+                      </Button>
+                    ) : null}
+                    {snapshot.workflow.can_generate_chapter ? (
+                      <Button size="sm" variant="outline" onClick={handleGenerateNextChapter}>
+                        下一章
+                      </Button>
+                    ) : null}
+                    <Button size="sm" variant="outline" onClick={() => setAgentDialogOpen(true)}>
+                      <Sparkles className="mr-2 size-4" />
+                      创建协作者
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </ScrollArea>
+          </TabsContent>
+
+          <TabsContent value="members" className="min-h-0 flex-1 overflow-hidden">
+            <ScrollArea className="h-full px-3 py-3">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">当前成员</div>
+                  <Button size="sm" variant="outline" onClick={() => setAgentDialogOpen(true)}>
+                    <Sparkles className="mr-1.5 size-3.5" />
+                    新建
+                  </Button>
+                </div>
+
+                <div className="rounded-[14px] border border-border bg-accent/35 px-3 py-2.5">
+                  <div className="flex items-start gap-2">
+                    <AgentAvatar
+                      label={owner?.label ?? currentRoom?.owner_agent_label ?? "频道主"}
+                      onClick={() => owner && handleOpenAgentProfile(owner)}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[10px] text-muted-foreground">频道主</div>
+                      <div className="mt-1 text-sm font-medium">{owner?.label ?? currentRoom?.owner_agent_label}</div>
+                      <div className="mt-1 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
+                        {owner?.description ?? "负责当前频道讨论、节奏推进、协作者协调与写作执行。"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {collaborators.length ? (
+                  collaborators.map((agent) => (
+                    <div key={agent.agent_id} className="rounded-[14px] border border-border bg-white px-3 py-2.5">
+                      <div className="flex items-start gap-2">
+                        <AgentAvatar label={agent.label} onClick={() => handleOpenAgentProfile(agent)} />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium">{agent.label}</div>
+                          <div className="mt-1 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
+                            {agent.description}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="rounded-[14px] border border-dashed border-border p-3 text-xs text-muted-foreground">
+                    当前频道还没有额外协作者，频道主会在需要时创建或邀请。
+                  </div>
+                )}
+
+                <div className="pt-1 text-xs font-semibold tracking-[0.12em] text-muted-foreground">可邀请协作者</div>
+                {snapshot.invitable_agents.length ? (
+                  snapshot.invitable_agents.map((agent) => (
+                    <div key={agent.agent_id} className="rounded-[14px] border border-border bg-accent/35 px-3 py-2.5">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start gap-2">
+                            <AgentAvatar label={agent.label} onClick={() => handleOpenAgentProfile(agent)} />
+                            <div className="min-w-0">
+                              <div className="text-sm font-medium">{agent.label}</div>
+                              <div className="mt-1 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
+                                {agent.description}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                        <Button size="sm" variant="outline" onClick={() => handleInviteAgent(agent.agent_id)}>
+                          <UserPlus className="mr-1.5 size-3.5" />
+                          邀请
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="rounded-[14px] border border-dashed border-border p-3 text-xs text-muted-foreground">
+                    暂无额外可邀请协作者。
+                  </div>
+                )}
+              </div>
+            </ScrollArea>
+          </TabsContent>
+          <TabsContent value="canon" className="min-h-0 flex-1 overflow-hidden">
+            <ScrollArea className="h-full px-4 py-4">
+              <div className="space-y-3">
+                <div className="rounded-[20px] border border-border bg-white p-4">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">公共资料区</div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">
+                    <div className="rounded-[16px] border border-border bg-accent/30 p-3">
+                      <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">本频道产物</div>
+                      <div className="mt-2 space-y-2">
+                        {roomSharedArtifacts.length ? (
+                          roomSharedArtifacts.map((artifact) => (
+                            <button
+                              key={artifact.artifact_id}
+                              className="w-full rounded-2xl border border-border bg-white px-3 py-2 text-left transition hover:border-primary/35 hover:shadow-sm"
+                              onClick={() => handleOpenArtifactDetail(artifact)}
+                              type="button"
+                              title={artifact.content}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 text-sm font-medium">{artifact.title}</div>
+                                <Badge variant="outline">{artifactDisplayName(artifact.kind)}</Badge>
+                              </div>
+                              <div className="mt-1 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
+                                {truncateInline(artifact.content, 120)}
+                              </div>
+                            </button>
+                          ))
+                        ) : (
+                          <div className="rounded-2xl border border-dashed border-border px-3 py-4 text-xs text-muted-foreground">
+                            当前频道还没有可共享的产物。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="rounded-[16px] border border-border bg-accent/30 p-3">
+                      <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">当前设定池</div>
+                      <div className="mt-2 space-y-2">
+                        {latestCanonForRoom.length ? (
+                          latestCanonForRoom.map((entry) => (
+                            <button
+                              key={entry.canon_id}
+                              className="w-full rounded-2xl border border-border bg-white px-3 py-2 text-left transition hover:border-primary/35 hover:shadow-sm"
+                              onClick={() => handleOpenCanonDetail(entry)}
+                              type="button"
+                              title={entry.content}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 text-sm font-medium">{entry.title}</div>
+                                <Badge variant="outline">{entry.status === "approved" ? "已确认" : "待确认"}</Badge>
+                              </div>
+                              <div className="mt-1 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
+                                {truncateInline(entry.content, 120)}
+                              </div>
+                            </button>
+                          ))
+                        ) : (
+                          <div className="rounded-2xl border border-dashed border-border px-3 py-4 text-xs text-muted-foreground">
+                            当前频道还没有设定入库。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="text-sm font-medium">当前已确认设定</div>
+                {approvedCanon.length ? (
+                  approvedCanon.map((entry) => (
+                    <div key={entry.canon_id} className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <button
+                          className="min-w-0 flex-1 text-left"
+                          onClick={() => handleOpenCanonDetail(entry, true)}
+                          type="button"
+                          title={entry.content}
+                        >
+                          <div className="flex flex-wrap gap-2">
+                            <Badge variant="outline">{entry.category}</Badge>
+                            <Badge variant="outline">v{entry.version}</Badge>
+                          </div>
+                          <div className="mt-3 line-clamp-1 font-medium">{entry.title}</div>
+                          <div className="mt-2 line-clamp-3 text-xs leading-6 text-muted-foreground">
+                            {truncateInline(entry.content, 220)}
+                          </div>
+                        </button>
+                        <Button size="sm" variant="outline" onClick={() => handleCancelCanon(entry.canon_id)}>
+                          取消确认
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="rounded-[22px] border border-dashed border-border p-4 text-sm text-muted-foreground">
+                    还没有已确认设定。
+                  </div>
+                )}
+              </div>
+            </ScrollArea>
+          </TabsContent>
+
+          <TabsContent value="activity" className="min-h-0 flex-1 overflow-hidden">
+            <ScrollArea className="h-full px-4 py-4">
+              <div className="space-y-3">
+                <div className="text-sm font-medium">最近活动</div>
+                {activeActivity.length ? (
+                  activeActivity
+                    .slice(-12)
+                    .reverse()
+                    .map((item) => (
+                      <div key={item.id} className="rounded-[22px] border border-border bg-white p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-medium">{compactEventHeadline(item.label, item.kind, item.content)}</div>
+                          <div className="text-[11px] text-muted-foreground">{formatDate(item.timestamp)}</div>
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Badge variant="outline">{item.kind}</Badge>
+                        </div>
+                        {ALWAYS_EXPAND_EVENT_KINDS.has(item.kind) && item.content.trim() ? (
+                          <div className="mt-2 whitespace-pre-wrap break-words text-xs leading-6 text-muted-foreground">
+                            {item.content}
+                          </div>
+                        ) : LOW_SIGNAL_EVENT_KINDS.has(item.kind) ? null : item.content.trim() ? (
+                          <div className="mt-2 text-xs leading-6 text-muted-foreground">
+                            {truncateInline(item.content, 90)}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))
+                ) : (
+                  <div className="rounded-[22px] border border-dashed border-border p-4 text-sm text-muted-foreground">
+                    这个频道还没有新的活动记录。
+                  </div>
+                )}
+              </div>
+            </ScrollArea>
+          </TabsContent>
+        </Tabs>
+      </aside>
+
+      <Dialog open={roomDialogOpen} onOpenChange={setRoomDialogOpen}>
+        <DialogContent className="max-w-lg bg-white">
+          <DialogHeader>
+            <DialogTitle>新建频道</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <label className="text-sm font-medium">频道名称</label>
+              <Input
+                value={newRoomTitle}
+                onChange={(event) => setNewRoomTitle(event.target.value)}
+                placeholder="例如：雁门关重构"
+              />
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium">频道说明</label>
+              <Textarea
+                rows={4}
+                value={newRoomDescription}
+                onChange={(event) => setNewRoomDescription(event.target.value)}
+                placeholder="这个频道要讨论什么，负责哪一段任务推进？"
+              />
+            </div>
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={() => setRoomDialogOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={handleCreateRoom} disabled={isMutatingRoom || !newRoomTitle.trim()}>
+                {isMutatingRoom ? "创建中..." : "创建频道"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={agentDialogOpen} onOpenChange={setAgentDialogOpen}>
+        <DialogContent className="max-h-[92vh] w-[96vw] overflow-hidden bg-white sm:max-w-[1320px]">
+          <DialogHeader>
+            <DialogTitle>创建一个新的协作者</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <label className="text-sm font-medium">显示名称</label>
+              <Input
+                value={newAgentLabel}
+                onChange={(event) => setNewAgentLabel(event.target.value)}
+                placeholder="例如：楚汉历史顾问"
+              />
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium">职责说明</label>
+              <Textarea
+                rows={4}
+                value={newAgentDescription}
+                onChange={(event) => setNewAgentDescription(event.target.value)}
+                placeholder="说明这个协作者擅长处理什么问题。"
+              />
+            </div>
+            <label className="flex items-center gap-3 rounded-2xl border border-border px-4 py-3 text-sm">
+              <input
+                checked={autoInviteAgent}
+                onChange={(event) => setAutoInviteAgent(event.target.checked)}
+                type="checkbox"
+              />
+              创建后自动邀请到当前频道
+            </label>
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={() => setAgentDialogOpen(false)}>
+                取消
+              </Button>
+              <Button
+                onClick={handleCreateAgent}
+                disabled={isMutatingAgent || !newAgentLabel.trim() || !newAgentDescription.trim()}
+              >
+                {isMutatingAgent ? "创建中..." : "创建协作者"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={agentProfileOpen}
+        onOpenChange={(open) => {
+          setAgentProfileOpen(open);
+          if (!open) {
+            setSelectedAgent(null);
+            setSelectedAgentResource(null);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[92vh] w-[96vw] overflow-hidden bg-white sm:max-w-[1320px]">
+          <DialogHeader>
+            <DialogTitle>Agent 详情</DialogTitle>
+          </DialogHeader>
+          {selectedAgent ? (
+            <div className="max-h-[82vh] space-y-4 overflow-auto pr-1">
+              <div className="flex items-start gap-4 rounded-[24px] border border-border bg-gradient-to-br from-white via-white to-accent/30 p-5">
+                <Avatar className="size-16 border border-border/70 bg-white shadow-sm">
+                  <AvatarFallback className="bg-transparent text-base font-semibold text-primary">
+                    {initials(selectedAgent.label)}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="min-w-0 flex-1">
+                  <div className="text-2xl font-semibold tracking-tight">{selectedAgent.label}</div>
+                  <div className="mt-1 max-w-4xl text-sm leading-6 text-muted-foreground">{selectedAgent.description}</div>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <Badge variant="outline">{selectedAgent.kind}</Badge>
+                    <Badge variant="outline">{selectedAgent.source}</Badge>
+                    <Badge variant="outline">{selectedAgent.name}</Badge>
+                    <Badge variant="outline">{selectedAgent.status}</Badge>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid gap-4 xl:grid-cols-[1.25fr_0.95fr]">
+                <div className="space-y-4">
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">系统提示词</div>
+                      <Badge variant="outline">完整可复制</Badge>
+                    </div>
+                    <div className="mt-3 max-h-[38vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                      {selectedAgent.effective_system_prompt?.trim() || selectedAgent.system_prompt?.trim() || "暂无提示词。"}
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">可访问资料</div>
+                      <div className="mt-3 space-y-2 text-sm leading-6 text-muted-foreground">
+                        {selectedAgentPermissions.readable_resources.map((item) =>
+                          renderPermissionResourceCard(item, "read")
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">写入范围</div>
+                      <div className="mt-3 space-y-2 text-sm leading-6 text-muted-foreground">
+                        {selectedAgentPermissions.writable_resources.map((item) =>
+                          renderPermissionResourceCard(item, "write")
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">资料详情</div>
+                        <div className="mt-1 text-sm text-muted-foreground">
+                          点击上面的资源卡，可以查看当前项目里这类资料的最新内容和可跳转入口。
+                        </div>
+                      </div>
+                      {selectedAgentPermissions.permission_note ? (
+                        <Badge variant="outline" className="max-w-[360px] whitespace-normal text-left leading-5">
+                          {selectedAgentPermissions.permission_note}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <div className="mt-4">{renderAgentResourceDetail()}</div>
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  <div className="rounded-[22px] border border-border bg-white p-4">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">可调用工具</div>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {selectedAgentPermissions.tool_permissions.length ? (
+                        selectedAgentPermissions.tool_permissions.map((tool) => (
+                          <HoverHintBadge
+                            key={tool}
+                            label={tool}
+                            description={describeToolPermission(tool)}
+                            className="bg-accent/20 px-3 py-1 text-xs"
+                          />
+                        ))
+                      ) : (
+                        <span className="text-xs text-muted-foreground">暂无显式工具权限</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-[22px] border border-border bg-white p-4">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">可协作对象</div>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {selectedAgentPermissions.delegation_permissions.length ? (
+                        selectedAgentPermissions.delegation_permissions.map((item) => (
+                          <HoverHintBadge
+                            key={item}
+                            label={item}
+                            description={describeDelegationPermission(item)}
+                            className="bg-accent/20 px-3 py-1 text-xs"
+                          />
+                        ))
+                      ) : (
+                        <span className="text-xs text-muted-foreground">暂无明确委托权限</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-[22px] border border-border bg-white p-4">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">文件访问说明</div>
+                    <div className="mt-3 space-y-2 text-sm leading-6 text-muted-foreground">
+                      {selectedAgentPermissions.file_access_scope.map((item) => (
+                        <div key={item} className="rounded-2xl border border-border bg-accent/20 px-3 py-2">
+                          {item}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={acceptanceEditorOpen}
+        onOpenChange={(open) => {
+          setAcceptanceEditorOpen(open);
+          if (!open) {
+            setAcceptanceEditor(null);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[92vh] w-[94vw] overflow-hidden bg-white sm:max-w-[880px]">
+          <DialogHeader>
+            <DialogTitle>{acceptanceEditor?.mode === "edit" ? "编辑讨论项" : "新增讨论项"}</DialogTitle>
+          </DialogHeader>
+          {acceptanceEditor ? (
+            <div className="max-h-[78vh] space-y-4 overflow-auto pr-1">
+              <div className="rounded-[20px] border border-border bg-accent/25 px-4 py-3 text-sm text-muted-foreground">
+                当前频道：{snapshot.rooms.find((room) => room.stage === acceptanceEditor.roomStage)?.title ?? resolveRoomStageLabel(acceptanceEditor.roomStage)}
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">讨论项标题</label>
+                <Input
+                  value={acceptanceEditor.title}
+                  onChange={(event) => updateAcceptanceEditorField("title", event.target.value)}
+                  placeholder="例如：第一卷的冲突主线需要稳定落地"
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">补充内容</label>
+                <Textarea
+                  rows={4}
+                  value={acceptanceEditor.supplementalContent}
+                  onChange={(event) => updateAcceptanceEditorField("supplementalContent", event.target.value)}
+                  placeholder="补充背景、上下文或限制条件。"
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">期望结果</label>
+                <Textarea
+                  rows={4}
+                  value={acceptanceEditor.expectedResult}
+                  onChange={(event) => updateAcceptanceEditorField("expectedResult", event.target.value)}
+                  placeholder="希望最终写出什么结果，验收后应该留下什么产物。"
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">讨论方向</label>
+                <Textarea
+                  rows={4}
+                  value={acceptanceEditor.discussionDirection}
+                  onChange={(event) => updateAcceptanceEditorField("discussionDirection", event.target.value)}
+                  placeholder="告诉 AI 讨论时应该优先关注什么、从什么角度推进。"
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">验收标准</label>
+                <Textarea
+                  rows={6}
+                  value={acceptanceEditor.criteriaText}
+                  onChange={(event) => updateAcceptanceEditorField("criteriaText", event.target.value)}
+                  placeholder={"每行一条验收标准\n例如：必须明确主角的阶段目标\n例如：至少给出两个可执行冲突节点"}
+                />
+              </div>
+              <div className="flex justify-end gap-3">
+                <Button variant="outline" onClick={closeAcceptanceEditor}>
+                  取消
+                </Button>
+                <Button onClick={handleSubmitAcceptanceEditor} disabled={isMutatingAcceptance || !acceptanceEditor.title.trim()}>
+                  {isMutatingAcceptance ? "保存中..." : acceptanceEditor.mode === "edit" ? "保存修改" : "创建讨论项"}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={detailDialogOpen}
+        onOpenChange={(open) => {
+          setDetailDialogOpen(open);
+          if (!open) {
+            setSelectedDetail(null);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[90vh] w-[94vw] overflow-hidden bg-white sm:max-w-[1120px]">
+          <DialogHeader>
+            <DialogTitle>
+              {selectedDetail?.kind === "artifact"
+                ? "产物详情"
+                : selectedDetail?.kind === "canon"
+                  ? "设定详情"
+                  : "推进清单详情"}
+            </DialogTitle>
+          </DialogHeader>
+          {selectedDetail ? (
+            selectedDetail.kind === "acceptance" ? (
+              <div className="max-h-[80vh] space-y-4 overflow-auto pr-1">
+                <div className="rounded-[24px] border border-border bg-accent/25 p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">
+                        {selectedDetail.roomTitle}
+                      </div>
+                      <div className="mt-2 text-2xl font-semibold tracking-tight">{selectedDetail.item.title}</div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          "text-[11px]",
+                          ACCEPTANCE_STATUS_META[selectedDetail.item.status].badgeClassName
+                        )}
+                      >
+                        {ACCEPTANCE_STATUS_META[selectedDetail.item.status].label}
+                      </Badge>
+                      <Badge variant="outline">
+                        {selectedDetail.item.source_type === "system" ? "系统项" : "自定义项"}
+                      </Badge>
+                    </div>
+                  </div>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" onClick={() => handleJumpToAcceptanceDiscussion(selectedDetail.item)}>
+                      <ArrowUpRight className="mr-1.5 size-3.5" />
+                      跳回讨论区
+                    </Button>
+                    {selectedDetail.item.can_edit && selectedDetail.item.status !== "archived" ? (
+                      <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(selectedDetail.item)}>
+                        <PencilLine className="mr-1.5 size-3.5" />
+                        编辑
+                      </Button>
+                    ) : null}
+                    {selectedDetail.item.can_edit && selectedDetail.item.status === "completed" ? (
+                      <Button size="sm" variant="outline" onClick={() => handleReopenAcceptance(selectedDetail.item)}>
+                        <RotateCcw className="mr-1.5 size-3.5" />
+                        重开讨论项
+                      </Button>
+                    ) : null}
+                    {selectedDetail.item.can_archive && selectedDetail.item.status !== "archived" ? (
+                      <Button size="sm" variant="outline" onClick={() => handleArchiveAcceptance(selectedDetail.item)}>
+                        <Archive className="mr-1.5 size-3.5" />
+                        归档
+                      </Button>
+                    ) : null}
+                    {selectedDetail.item.status === "archived" ? (
+                      <Button size="sm" variant="outline" onClick={() => handleRestoreAcceptance(selectedDetail.item)}>
+                        <RotateCcw className="mr-1.5 size-3.5" />
+                        恢复
+                      </Button>
+                    ) : null}
+                    {selectedDetail.item.can_delete ? (
+                      <Button size="sm" variant="outline" onClick={() => handleDeleteAcceptance(selectedDetail.item)}>
+                        <Trash2 className="mr-1.5 size-3.5" />
+                        删除
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="grid gap-4 xl:grid-cols-[1.08fr_0.92fr]">
+                  <div className="space-y-4">
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">原始要求</div>
+                      <div className="mt-3 whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        {selectedDetail.item.title}
+                      </div>
+                    </div>
+
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div className="rounded-[22px] border border-border bg-white p-4">
+                        <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">补充内容</div>
+                        <div className="mt-3 whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                          {selectedDetail.item.supplemental_content.trim() || "暂无"}
+                        </div>
+                      </div>
+
+                      <div className="rounded-[22px] border border-border bg-white p-4">
+                        <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">期望结果</div>
+                        <div className="mt-3 whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                          {selectedDetail.item.expected_result.trim() || "暂无"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">讨论方向</div>
+                      <div className="mt-3 whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        {selectedDetail.item.discussion_direction.trim() || "暂无"}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">验收标准</div>
+                      <div className="mt-3 space-y-2">
+                        {formatAcceptanceCriteria(selectedDetail.item.acceptance_criteria).length ? (
+                          formatAcceptanceCriteria(selectedDetail.item.acceptance_criteria).map((entry) => (
+                            <div key={entry} className="rounded-2xl border border-border bg-accent/15 px-3 py-2 text-sm leading-6 text-foreground">
+                              {entry}
+                            </div>
+                          ))
+                        ) : (
+                          <div className="rounded-2xl border border-border bg-accent/15 px-3 py-2 text-sm leading-6 text-muted-foreground">
+                            暂无明确验收标准。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {selectedDetail.item.system_check ? (
+                      <div className="rounded-[22px] border border-border bg-white p-4">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">系统 Gate 映射</div>
+                          <Badge variant="outline">{selectedDetail.item.system_check.category}</Badge>
+                        </div>
+                        <div className="mt-3 grid gap-3 md:grid-cols-3">
+                          <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                            <div className="text-[11px] text-muted-foreground">reason</div>
+                            <div className="mt-1 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+                              {stringifyDetailValue(selectedDetail.item.system_check.reason)}
+                            </div>
+                          </div>
+                          <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                            <div className="text-[11px] text-muted-foreground">expected</div>
+                            <div className="mt-1 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+                              {stringifyDetailValue(selectedDetail.item.system_check.expected)}
+                            </div>
+                          </div>
+                          <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                            <div className="text-[11px] text-muted-foreground">actual</div>
+                            <div className="mt-1 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+                              {stringifyDetailValue(selectedDetail.item.system_check.actual)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="space-y-4">
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">最终结果摘要</div>
+                      <div className="mt-3 whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        {selectedDetail.item.latest_result?.summary?.trim() || "当前还没有最终结果摘要。"}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">完整结果</div>
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        {selectedDetail.item.latest_result?.content?.trim() ? (
+                          <ExpandableText
+                            content={selectedDetail.item.latest_result.content}
+                            collapsedHeightClassName="max-h-[20rem]"
+                            contentClassName="whitespace-pre-wrap break-words"
+                          />
+                        ) : (
+                          "当前还没有结构化结果。"
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">评审结果</div>
+                      <div className="mt-3 space-y-3">
+                        <div className="flex flex-wrap gap-2">
+                          {selectedDetail.item.latest_result?.review_score !== null &&
+                          selectedDetail.item.latest_result?.review_score !== undefined ? (
+                            <Badge variant="outline">评分 {selectedDetail.item.latest_result.review_score}</Badge>
+                          ) : (
+                            <Badge variant="outline">暂无评分</Badge>
+                          )}
+                          {selectedDetail.item.latest_result?.review_passed === true ? (
+                            <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700">
+                              已通过
+                            </Badge>
+                          ) : selectedDetail.item.latest_result?.review_passed === false ? (
+                            <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-700">
+                              未通过
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline">待复核</Badge>
+                          )}
+                        </div>
+                        <div className="rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                          {selectedDetail.item.latest_result?.review_reason?.trim() || "暂无 reviewer 说明。"}
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted-foreground">评审缺口</div>
+                          <div className="mt-2 space-y-2">
+                            {(selectedDetail.item.latest_result?.review_gaps ?? []).length ? (
+                              (selectedDetail.item.latest_result?.review_gaps ?? []).map((gap, index) => (
+                                <div
+                                  key={`${selectedDetail.item.item_id}-gap-${index}`}
+                                  className="rounded-2xl border border-border bg-accent/15 px-3 py-2 text-sm leading-6 text-foreground"
+                                >
+                                  {stringifyDetailValue(gap)}
+                                </div>
+                              ))
+                            ) : (
+                              <div className="rounded-2xl border border-border bg-accent/15 px-3 py-2 text-sm leading-6 text-muted-foreground">
+                                当前没有记录评审缺口。
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">关联跳转</div>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {selectedAcceptanceArtifact ? (
+                          <Button size="sm" variant="outline" onClick={() => handleOpenArtifactDetail(selectedAcceptanceArtifact)}>
+                            打开关联产物
+                          </Button>
+                        ) : null}
+                        {selectedAcceptanceCanon ? (
+                          <Button size="sm" variant="outline" onClick={() => handleOpenCanonDetail(selectedAcceptanceCanon)}>
+                            打开关联设定
+                          </Button>
+                        ) : null}
+                        {selectedAcceptanceChapter ? (
+                          <Badge variant="outline">
+                            关联章节 第 {selectedAcceptanceChapter.chapter_number} 章 · {selectedAcceptanceChapter.title}
+                          </Badge>
+                        ) : null}
+                        {!selectedAcceptanceArtifact && !selectedAcceptanceCanon && !selectedAcceptanceChapter ? (
+                          <div className="text-sm text-muted-foreground">当前结果还没有关联到设定、产物或章节。</div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="max-h-[80vh] space-y-4 overflow-auto pr-1">
+                <div className="rounded-[24px] border border-border bg-accent/25 p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">
+                        {selectedDetail.subtitle}
+                      </div>
+                      <div className="mt-2 text-2xl font-semibold tracking-tight">{selectedDetail.title}</div>
+                    </div>
+                    <Badge variant="outline">{selectedDetail.status}</Badge>
+                  </div>
+                  {selectedDetail.kind === "canon" ? (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <Badge variant="outline">{selectedDetail.category}</Badge>
+                      <Badge variant="outline">v{selectedDetail.version}</Badge>
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="rounded-[22px] border border-border bg-white p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">完整内容</div>
+                    {selectedDetail.kind === "canon" && selectedDetail.canCancel ? (
+                      <Button size="sm" variant="outline" onClick={() => handleCancelCanon(selectedDetail.canonId)}>
+                        取消确认
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div className="mt-3 whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                    {selectedDetail.content}
+                  </div>
+                </div>
+              </div>
+            )
+          ) : null}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+};
+
+export default ChannelDiscussion;
+

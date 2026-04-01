@@ -1,0 +1,382 @@
+import type {
+  AutoRunResponse,
+  AutoRunJobResponse,
+  ChatInput,
+  ChatJobResponse,
+  CreateAcceptanceItemInput,
+  CreateAgentInput,
+  CreateProjectInput,
+  CreateRoomInput,
+  HealthStatus,
+  NovelProject,
+  ProjectSnapshot,
+  StoryReviewResponse,
+  UpdateAcceptanceItemInput,
+} from "./types";
+
+type StreamHandlers = {
+  onJob?: (payload: ChatJobResponse) => void;
+  onUpdate?: (payload: ChatJobResponse) => void;
+  onComplete?: (payload: ChatJobResponse) => void;
+  onError?: (payload: ChatJobResponse) => void;
+};
+
+async function parseError(response: Response): Promise<string> {
+  try {
+    const payload = await response.json();
+    if (typeof payload?.detail === "string") {
+      return payload.detail;
+    }
+    if (typeof payload?.error === "string") {
+      return payload.error;
+    }
+  } catch {
+    // Ignore JSON parsing failures and fall back to status text.
+  }
+  return `${response.status} ${response.statusText}`.trim();
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(await parseError(response));
+  }
+
+  return response.json() as Promise<T>;
+}
+
+export function listProjects(): Promise<{ projects: NovelProject[] }> {
+  return request<{ projects: NovelProject[] }>("/api/projects");
+}
+
+export function fetchHealth(): Promise<HealthStatus> {
+  return request<HealthStatus>("/api/health");
+}
+
+export async function createProject(input: CreateProjectInput): Promise<ProjectSnapshot> {
+  const response = await request<{ snapshot: ProjectSnapshot }>("/api/projects", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return response.snapshot;
+}
+
+export async function deleteProject(projectId: string): Promise<{ project_id: string; title: string; deleted: boolean }> {
+  return request<{ project_id: string; title: string; deleted: boolean }>(`/api/projects/${projectId}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchProjectSnapshot(projectId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ snapshot: ProjectSnapshot }>(`/api/projects/${projectId}`);
+  return response.snapshot;
+}
+
+export async function reloadRuntime(): Promise<HealthStatus> {
+  return request<HealthStatus>("/api/runtime/reload", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function activateRoom(projectId: string, stage: string): Promise<ProjectSnapshot> {
+  const response = await request<{ stage: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/activate-room`,
+    {
+      method: "POST",
+      body: JSON.stringify({ stage }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function createRoom(projectId: string, input: CreateRoomInput): Promise<ProjectSnapshot> {
+  const response = await request<{ room: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/rooms`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function reorderRooms(projectId: string, roomIds: string[]): Promise<ProjectSnapshot> {
+  const response = await request<{ rooms: unknown[]; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/rooms/reorder`,
+    {
+      method: "POST",
+      body: JSON.stringify({ room_ids: roomIds }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function createAgent(projectId: string, input: CreateAgentInput): Promise<ProjectSnapshot> {
+  const response = await request<{ agent: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/agents`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function createAcceptanceItem(projectId: string, input: CreateAcceptanceItemInput): Promise<ProjectSnapshot> {
+  const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function updateAcceptanceItem(
+  projectId: string,
+  itemId: string,
+  input: UpdateAcceptanceItemInput
+): Promise<ProjectSnapshot> {
+  const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/${itemId}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function reorderAcceptanceItems(
+  projectId: string,
+  roomStage: string,
+  itemIds: string[]
+): Promise<ProjectSnapshot> {
+  const response = await request<{ items: unknown[]; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/reorder`,
+    {
+      method: "POST",
+      body: JSON.stringify({ room_stage: roomStage, item_ids: itemIds }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function reopenAcceptanceItem(projectId: string, itemId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/${itemId}/reopen`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function archiveAcceptanceItem(projectId: string, itemId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/${itemId}/archive`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function restoreAcceptanceItem(projectId: string, itemId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/${itemId}/restore`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function deleteAcceptanceItem(projectId: string, itemId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ deleted: boolean; item_id: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/${itemId}`,
+    {
+      method: "DELETE",
+    }
+  );
+  return response.snapshot;
+}
+
+export async function inviteAgentToRoom(projectId: string, stage: string, agentId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ agent: unknown; stage: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/rooms/${stage}/invite`,
+    {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agentId }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function cancelCanonEntry(projectId: string, canonId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ canon_entry: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/canon/${canonId}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function reviewStory(projectId: string): Promise<StoryReviewResponse> {
+  return request<StoryReviewResponse>(`/api/projects/${projectId}/story-review`);
+}
+
+export async function generateNextChapter(projectId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ snapshot: ProjectSnapshot } | { project_id: string; chain_id: string; reply: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/next-chapter`,
+    {
+      method: "POST",
+    }
+  );
+  return response.snapshot;
+}
+
+export async function autoRunProject(
+  projectId: string,
+  input?: { max_steps?: number; stop_stage?: string; timeout?: number }
+): Promise<AutoRunResponse> {
+  return request<AutoRunResponse>(`/api/projects/${projectId}/auto-run`, {
+    method: "POST",
+    body: JSON.stringify(input ?? {}),
+  });
+}
+
+export async function createAutoRunJob(
+  projectId: string,
+  input?: { max_steps?: number; stop_stage?: string; timeout?: number }
+): Promise<AutoRunJobResponse> {
+  return request<AutoRunJobResponse>(`/api/projects/${projectId}/auto-run-jobs`, {
+    method: "POST",
+    body: JSON.stringify(input ?? {}),
+  });
+}
+
+export async function getAutoRunJob(jobId: string): Promise<AutoRunJobResponse> {
+  return request<AutoRunJobResponse>(`/api/auto-run-jobs/${jobId}`);
+}
+
+export async function pauseAutoRunJob(jobId: string): Promise<AutoRunJobResponse> {
+  return request<AutoRunJobResponse>(`/api/auto-run-jobs/${jobId}/pause`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+function dispatchStreamEvent(eventName: string, payload: ChatJobResponse, handlers: StreamHandlers) {
+  if (eventName === "job") {
+    handlers.onJob?.(payload);
+    return;
+  }
+  if (eventName === "update") {
+    handlers.onUpdate?.(payload);
+    return;
+  }
+  if (eventName === "complete") {
+    handlers.onComplete?.(payload);
+    return;
+  }
+  if (eventName === "error") {
+    handlers.onError?.(payload);
+  }
+}
+
+function parseEventBlock(block: string): { event: string; data: string } | null {
+  const lines = block
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
+
+  if (!lines.length) {
+    return null;
+  }
+
+  let event = "message";
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith("event:")) {
+      event = line.slice("event:".length).trim();
+      continue;
+    }
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice("data:".length).trim());
+    }
+  }
+
+  if (!dataLines.length) {
+    return null;
+  }
+
+  return {
+    event,
+    data: dataLines.join("\n"),
+  };
+}
+
+export async function streamChat(projectId: string, input: ChatInput, handlers: StreamHandlers): Promise<void> {
+  const response = await fetch(`/api/projects/${projectId}/chat-stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(input),
+  });
+
+  if (!response.ok) {
+    throw new Error(await parseError(response));
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error("Streaming is not available in this browser.");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() ?? "";
+
+    for (const block of blocks) {
+      const parsed = parseEventBlock(block);
+      if (!parsed) {
+        continue;
+      }
+      const payload = JSON.parse(parsed.data) as ChatJobResponse;
+      dispatchStreamEvent(parsed.event, payload, handlers);
+    }
+
+    if (done) {
+      break;
+    }
+  }
+
+  const tail = parseEventBlock(buffer);
+  if (tail) {
+    const payload = JSON.parse(tail.data) as ChatJobResponse;
+    dispatchStreamEvent(tail.event, payload, handlers);
+  }
+}

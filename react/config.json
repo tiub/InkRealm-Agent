@@ -1,0 +1,16 @@
+{
+  "routes": [
+    {
+      "path": "/",
+      "src": "src/pages/Index.tsx"
+    }
+  ],
+  "components": [
+    { "name": "WorksLibrary", "src": "src/pages/WorksLibrary.tsx" },
+    { "name": "WorkDetail", "src": "src/pages/WorkDetail.tsx" },
+    { "name": "ChannelDiscussion", "src": "src/components/ChannelDiscussion.tsx" },
+    { "name": "ProjectOverview", "src": "src/components/ProjectOverview.tsx" },
+    { "name": "ChapterDetail", "src": "src/components/ChapterDetail.tsx" },
+    { "name": "CharacterDetailPanel", "src": "src/components/CharacterDetailPanel.tsx" }
+  ]
+}

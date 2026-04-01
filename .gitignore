@@ -1,0 +1,49 @@
+# Environment and local secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data and local workdirs
+.agentworld-data/
+.autopilot-smoke/
+.pytest-local-tmp/
+sandbox_tmp_test/
+sandbox_tmp_test2/
+agentworld_app/browser-shots/
+
+# Python cache and test artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / frontend local artifacts
+react/node_modules/
+react/dist/
+react/dist-ssr/
+react/auto-imports.d.ts
+
+# Logs and temporary outputs
+logs/
+*.log
+tmp-live-*.err.log
+tmp-live-*.out.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Editor / OS files
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

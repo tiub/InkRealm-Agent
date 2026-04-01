@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class CreateProjectRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    genre: str = Field(min_length=1, max_length=80)
+    premise: str = Field(min_length=1, max_length=2000)
+
+
+class CreateRoomRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
+    owner_agent_id: str | None = Field(default=None, max_length=120)
+    stage: str | None = Field(default=None, max_length=120)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    chain_id: str | None = None
+    room_stage: str | None = Field(default=None, max_length=120)
+    acceptance_item_id: str | None = Field(default=None, max_length=120)
+    timeout: float | None = Field(default=None, ge=1.0, le=300.0)
+
+class InviteAgentRequest(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=120)
+
+
+class CreateAgentRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    label: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=1000)
+    kind: str = Field(default="specialist", pattern="^(owner|specialist)$")
+    system_prompt: str | None = Field(default=None, max_length=8000)
+
+
+class ActivateRoomRequest(BaseModel):
+    stage: str = Field(min_length=1, max_length=120)
+
+
+class OptimizeAgentRequest(BaseModel):
+    extra_guidance: str = Field(default="", max_length=4000)
+
+
+class AutoRunRequest(BaseModel):
+    max_steps: int = Field(default=4, ge=1, le=12)
+    stop_stage: str = Field(default="draft_available", max_length=120)
+    timeout: float | None = Field(default=None, ge=5.0, le=300.0)
+
+
+class CreateAcceptanceItemRequest(BaseModel):
+    room_stage: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=200)
+    supplemental_content: str = Field(default="", max_length=4000)
+    expected_result: str = Field(default="", max_length=4000)
+    discussion_direction: str = Field(default="", max_length=4000)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+
+
+class UpdateAcceptanceItemRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    supplemental_content: str | None = Field(default=None, max_length=4000)
+    expected_result: str | None = Field(default=None, max_length=4000)
+    discussion_direction: str | None = Field(default=None, max_length=4000)
+    acceptance_criteria: list[str] | None = Field(default=None)
+
+
+class ReorderAcceptanceItemsRequest(BaseModel):
+    room_stage: str = Field(min_length=1, max_length=120)
+    item_ids: list[str] = Field(default_factory=list)
+
+
+class ReorderRoomsRequest(BaseModel):
+    room_ids: list[str] = Field(default_factory=list)

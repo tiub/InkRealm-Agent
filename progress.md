@@ -1,0 +1,83 @@
+# 协作治理与阶段回退 - 进度日志
+
+## 会话
+- 日期：2026-04-01
+- 模式：Implementation
+- 当前目标：完成 owner 协作治理第一批能力，并为阶段打回设计准备下一轮实现
+
+## 本轮完成
+
+### 阶段 1：规划基线重建
+- **状态：** complete
+- 执行的操作：
+- 读取 `planning-with-files-zh` 技能说明
+- 读取现有 `task_plan.md / findings.md / progress.md`
+- 运行 `session-catchup.py d:\V2`，确认没有额外待恢复上下文
+- 判断现有规划文件仍停留在上一轮“多频道阶段验收清单”主任务，已不够覆盖本轮新目标
+- 以“owner 权限分层 / 协作拉人 / 阶段打回 / 资源详情”重建规划基线
+- 创建/修改的文件：
+- `d:\V2\task_plan.md`
+- `d:\V2\findings.md`
+- `d:\V2\progress.md`
+
+### 阶段 2：现状勘察
+- **状态：** complete
+- 执行的操作：
+- 复查 owner prompt 与 `OWNER_TOOL_PERMISSIONS`
+- 复查 `workspace_factory.py` 中 owner 真实可调用工具注册
+- 复查 `EnsureSpecialistAgentProcessor / ReviewProjectAgentProcessor / OptimizeProjectAgentProcessor`
+- 复查前端 Agent 详情页中“资料权限”当前仍为纯文本展示
+- 复查 `active_room_stage` 当前维护逻辑，确认阶段回退尚未结构化实现
+- 关键结论：
+- owner 已有协作能力，但缺少强触发条件
+- owner 的真实运行时工具集目前过宽
+- 资料详情点击适合作为本轮可见优化先实现
+- 阶段打回适合作为下一阶段主开发项
+
+### 阶段 3：第一批实现
+- **状态：** complete
+- 实际落地内容：
+- owner 工具权限分层
+- owner prompt 协作触发强化
+- Agent 资料权限结构化与可点击详情
+- 执行的操作：
+- 在 `agentworld_app/src/agentworld_app/runtime/agents.py` 中按 owner 角色拆分工具权限集合，并补充强制协作判断的 staffing prompt 规则
+- 在 `agentworld_app/src/agentworld_app/runtime/workspace_factory.py` 中按 owner 权限集收窄真实运行时工具注册，避免“UI 收窄但 runtime 仍全开”
+- 在 `react/src/lib/types.ts` 中把 `readable_resources / writable_resources` 升级为结构化资源对象
+- 在 `react/src/components/ChannelDiscussion.tsx` 中把 Agent 资源权限改造成可点击资源卡，并接入 canon / artifacts / characters / foreshadows / history / workflow 详情面板
+- 在 `agentworld_app/tests/test_api.py` 中新增权限结构与频道主工具差异测试
+
+### 阶段 4：验证与收口
+- **状态：** complete
+- 执行的操作：
+- 运行后端回归测试，确认 snapshot、stream 与权限改动未破坏主 API
+- 运行前端生产构建，确认 Agent 详情页改动可以正常打包产出静态资源
+
+## 测试结果
+| 测试 | 输入 | 预期结果 | 实际结果 | 状态 |
+|------|------|---------|---------|------|
+| 规划文件读取 | `task_plan.md / findings.md / progress.md` | 能找到并读取当前规划文件 | 已读取 | 通过 |
+| 会话恢复检查 | `session-catchup.py d:\V2` | 无额外待恢复上下文 | 无输出，视为正常 | 通过 |
+| API 回归测试 | `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` | 第一批实现相关接口与快照通过回归验证 | `19 passed` | 通过 |
+| 前端构建验证 | `npm run build` | Agent 详情资源卡与新类型可正常构建 | 构建成功，生成 `index-CZBYpJuw.js` | 通过 |
+
+## 错误日志
+| 时间 | 错误 | 尝试次数 | 解决方案 |
+|------|------|---------|---------|
+| 2026-04-01 | 旧规划文件覆盖的是上一轮主任务，已不适合当前讨论 | 1 | 直接重建本轮规划基线 |
+| 2026-04-01 | 终端查看旧中文规划文件时出现乱码观感 | 1 | 用本轮新文档统一重写 |
+
+## 下一步要做
+1. 进入阶段 4，设计并实现“下游发现问题后结构化打回上游频道”的返工状态流。
+2. 为阶段打回定义阻塞级别、来源链路、目标验收项与恢复推进规则。
+3. 继续补自动化测试，覆盖前端资源点击交互与阶段打回状态流。
+4. 视效果决定是否进入下一轮 prompt 优化闭环，把 owner 的协作行为信号沉淀到 agent review / optimize 流程里。
+
+## 五问重启检查
+| 问题 | 答案 |
+|------|------|
+| 我在哪里？ | 阶段 3 已完成，准备进入阶段 4：阶段打回与返工闭环 |
+| 我要去哪里？ | 让后续频道能结构化打回上游频道，并把返工与推进阻塞规则正式落地 |
+| 目标是什么？ | 在已完成 owner 协作治理第一批能力的基础上，补齐跨阶段返工与恢复推进机制 |
+| 我学到了什么？ | 先收窄边界和增强可见性后，owner 才更容易真的做协作治理；阶段打回会是下一轮的核心状态机工作 |
+| 我做了什么？ | 已完成 owner 权限分层、协作触发 prompt 强化、资源详情点击，以及对应测试与构建验证 |
