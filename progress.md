@@ -249,3 +249,43 @@
 ### Notes
 - This follow-up closes the metadata gap discovered while testing rollback runtime tools.
 - The fix lives in the shared `agentflow` layer, so it should benefit other context-sensitive tools beyond rollback handling.
+## 2026-04-01 Stage 4 Follow-up: Frontend Rollback Visibility
+
+### Completed
+- Extended `react/src/lib/types.ts` with `RollbackRequest` / `RollbackSummary`, added rollback fields to `ProjectSnapshot`, and updated `AcceptanceItem.source_type` to include `rollback`.
+- Updated `react/src/components/ChannelDiscussion.tsx` so the UI now shows:
+- rollback summary cards in the main channel header
+- rollback status badges in the room list
+- rollback status in the right-side channel details panel
+- quick actions to open linked source/target acceptance items and jump to the repair discussion
+- Added rollback-related activity keywords so rollback tool responses are surfaced in the visible activity/feed stream.
+- Updated acceptance source labels so rollback-generated checklist items are rendered as `回退项` rather than generic custom items.
+
+### Verification
+- `npm run build` in `d:\V2\react` -> success
+- Generated frontend assets:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-CWmeJyFJ.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-CzpaB-M9.css`
+
+### Notes
+- This slice keeps the prompt side untouched, so phase 5 prompt optimization still remains the right place for owner-guidance improvements.
+- The current UI focuses on open rollback requests and immediate recovery actions; it does not yet provide a dedicated resolved-history view.
+## 2026-04-01 Stage 4 Follow-up: Rollback Detail Dialog And Resolved History
+
+### Completed
+- Finished the pending `DetailItem.kind === "rollback"` UI branch in `react/src/components/ChannelDiscussion.tsx`, so rollback requests now open in their own detail dialog instead of falling through the artifact/canon renderer.
+- Added rollback detail panels for source room, target repair room, reason, expected fix, resolution note, timestamps, and linked source/target acceptance items.
+- Added direct actions from the rollback detail dialog to jump to the repair room, return to the source room, open the linked acceptance item, or jump straight back into the linked discussion.
+- Surfaced recent resolved rollback requests alongside the existing open rollback cards, so completed repair loops remain visible and inspectable.
+- Rebuilt the frontend bundle and refreshed the static web assets consumed by the backend app.
+
+### Verification
+- `npm run build` in `d:\V2\react` -> success
+- Generated frontend assets:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BUO4yt7-.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
+
+### Notes
+- This closes the main UI gap from the previous rollback visibility slice: rollback requests are now first-class detail records, not just summary cards.
+- Stage 4 still remains `in_progress` overall because the broader plan still tracks remaining workflow/testing follow-up beyond this UI pass.
+- Phase 5 prompt optimization remains intentionally untouched in this batch, matching the current plan ordering.

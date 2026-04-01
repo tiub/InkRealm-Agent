@@ -241,3 +241,34 @@
 ### 3. The rollback create flow was a good canary for broader tool-context issues
 - The failing rollback regression exposed a more general problem with tool-call context propagation.
 - Adding one low-level `agentflow` regression plus one high-level product regression gives better protection against future regressions.
+## 2026-04-01 Frontend Rollback Visibility Findings
+
+### 1. The backend already had enough rollback data; the real gap was frontend affordance
+- `rollback_requests` and `rollback_summary` were already present in snapshot payloads.
+- The frontend simply was not treating them as first-class UI state.
+
+### 2. Room-list visibility matters as much as detail-panel visibility
+- Showing rollback state only inside a deep detail panel is too late.
+- Adding per-room badges makes it obvious which room is waiting on upstream work and which room is the active repair target.
+
+### 3. Linking rollback cards to acceptance items is more useful than showing raw ids
+- Users care about “which discussion item triggered this” and “which repair item should I finish now”.
+- Quick actions to open or jump to linked acceptance items create a much clearer repair path than exposing ids or metadata alone.
+
+## 2026-04-01 Rollback Detail Dialog Findings
+
+### 1. Rollback records cannot safely reuse the generic detail renderer
+- Once `DetailItem` gained a `rollback` variant, the old two-branch dialog logic became structurally incomplete.
+- A dedicated rollback branch is the cleanest way to avoid type errors and to present rollback-specific fields without forcing fake `title/subtitle/status/content` data onto the model.
+
+### 2. Resolved history belongs next to the live rollback panel
+- Users need to see what was just repaired without leaving the current workflow context.
+- Surfacing a short recent-resolved list in the same rollback area gives enough continuity for now, without paying the complexity cost of a separate history page.
+
+### 3. The most valuable rollback actions are navigational, not descriptive
+- The real user task after opening a rollback is usually “take me to the right room” or “show me the linked discussion item”.
+- Jump actions for source room, target room, and linked acceptance items create a more useful recovery loop than exposing raw ids alone.
+
+### 4. `source_type="rollback"` needs explicit UI treatment
+- If rollback-generated acceptance items are rendered as generic custom items, users lose an important workflow cue.
+- A dedicated `回退项` label makes the checklist easier to scan and explains why that item exists.

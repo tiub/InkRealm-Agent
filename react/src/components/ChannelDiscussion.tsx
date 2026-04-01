@@ -65,6 +65,8 @@ import type {
   CreateAcceptanceItemInput,
   ProjectAcceptanceSummary,
   ProjectSnapshot,
+  RollbackRequest,
+  RollbackSummary,
   Room,
   UpdateAcceptanceItemInput,
   WorkflowState,
@@ -167,6 +169,9 @@ const FEED_EVENT_KEYWORDS = [
   "已邀请协作者",
   "已创建协作者",
   "鍗忎綔璇勪及",
+  "Hard rollback",
+  "Soft rollback",
+  "Rollback resolved",
 ];
 
 const GATE_ACTION_LABELS: Record<string, string> = {
@@ -547,6 +552,10 @@ type DetailItem =
       item: AcceptanceItem;
       roomTitle: string;
       roomStage: string;
+    }
+  | {
+      kind: "rollback";
+      request: RollbackRequest;
     };
 
 type AcceptanceEditorState = {
@@ -593,6 +602,15 @@ const ACCEPTANCE_STATUS_META: Record<
     badgeClassName: "border-zinc-300 bg-zinc-50 text-zinc-600",
     cardClassName: "border-zinc-200 bg-zinc-50/80 hover:border-zinc-300",
   },
+};
+
+const EMPTY_ROLLBACK_SUMMARY: RollbackSummary = {
+  total: 0,
+  open_total: 0,
+  open_hard: 0,
+  open_soft: 0,
+  blocking_room_stages: [],
+  blocking_target_room_stage: null,
 };
 
 function AgentAvatar({
@@ -769,6 +787,106 @@ const stageNames: Record<string, string> = {
 
 function resolveRoomStageLabel(stage: string): string {
   return stageNames[stage] ?? stage;
+}
+
+function resolveAcceptanceSourceLabel(sourceType: AcceptanceItem["source_type"]): string {
+  if (sourceType === "system") {
+    return "系统项";
+  }
+  if (sourceType === "rollback") {
+    return "回退项";
+  }
+  return "自定义项";
+}
+
+function compareRollbackRequests(left: RollbackRequest, right: RollbackRequest): number {
+  const leftSeverity = left.severity === "hard" ? 0 : 1;
+  const rightSeverity = right.severity === "hard" ? 0 : 1;
+  if (leftSeverity !== rightSeverity) {
+    return leftSeverity - rightSeverity;
+  }
+  return right.created_at.localeCompare(left.created_at);
+}
+
+function resolveRollbackRouteLabel(
+  request: RollbackRequest,
+  roomTitleByStage: Record<string, string>
+): string {
+  const sourceLabel = roomTitleByStage[request.source_room_stage] ?? resolveRoomStageLabel(request.source_room_stage);
+  const targetLabel = roomTitleByStage[request.target_room_stage] ?? resolveRoomStageLabel(request.target_room_stage);
+  return `${sourceLabel} -> ${targetLabel}`;
+}
+
+function resolveRollbackRelationLabel(request: RollbackRequest, currentRoomStage: string): string {
+  if (request.target_room_stage === currentRoomStage) {
+    return request.severity === "hard" ? "当前频道待修补" : "当前频道补充中";
+  }
+  if (request.source_room_stage === currentRoomStage) {
+    return request.severity === "hard" ? "当前频道等待上游修复" : "当前频道已发起补充请求";
+  }
+  return "跨频道回退";
+}
+
+function resolveRollbackSeverityLabel(severity: RollbackRequest["severity"]): string {
+  return severity === "hard" ? "硬回退" : "软回退";
+}
+
+function resolveRollbackStatusLabel(status: RollbackRequest["status"]): string {
+  if (status === "open") {
+    return "处理中";
+  }
+  if (status === "resolved") {
+    return "已解决";
+  }
+  return "已归档";
+}
+
+function buildRoomRollbackBadge(
+  roomStage: string,
+  requests: RollbackRequest[]
+): { label: string; className: string } | null {
+  const openRequests = requests.filter((request) => request.status === "open");
+  const incomingHard = openRequests.filter(
+    (request) => request.target_room_stage === roomStage && request.severity === "hard"
+  ).length;
+  if (incomingHard) {
+    return {
+      label: `待修补 ${incomingHard}`,
+      className: "border-amber-300 bg-amber-50 text-amber-700",
+    };
+  }
+
+  const outgoingHard = openRequests.filter(
+    (request) => request.source_room_stage === roomStage && request.severity === "hard"
+  ).length;
+  if (outgoingHard) {
+    return {
+      label: `回退中 ${outgoingHard}`,
+      className: "border-rose-300 bg-rose-50 text-rose-700",
+    };
+  }
+
+  const incomingSoft = openRequests.filter(
+    (request) => request.target_room_stage === roomStage && request.severity === "soft"
+  ).length;
+  if (incomingSoft) {
+    return {
+      label: `补充请求 ${incomingSoft}`,
+      className: "border-sky-300 bg-sky-50 text-sky-700",
+    };
+  }
+
+  const outgoingSoft = openRequests.filter(
+    (request) => request.source_room_stage === roomStage && request.severity === "soft"
+  ).length;
+  if (outgoingSoft) {
+    return {
+      label: `待跟进 ${outgoingSoft}`,
+      className: "border-indigo-300 bg-indigo-50 text-indigo-700",
+    };
+  }
+
+  return null;
 }
 
 function moveItem<T>(items: T[], fromId: string, toId: string, getId: (item: T) => string): T[] {
@@ -1266,8 +1384,18 @@ const ChannelDiscussion = ({
   const acceptanceItemsByRoom = snapshot.acceptance_items_by_room ?? {};
   const acceptanceSummaryByRoom = snapshot.acceptance_summary_by_room ?? {};
   const projectAcceptanceSummary = snapshot.project_acceptance_summary;
+  const rollbackRequests = snapshot.rollback_requests ?? [];
+  const rollbackSummary = snapshot.rollback_summary ?? snapshot.workflow.rollback_summary ?? EMPTY_ROLLBACK_SUMMARY;
   const roomAcceptanceItems = acceptanceItemsByRoom[roomStage] ?? [];
   const roomAcceptanceSummary = acceptanceSummaryByRoom[roomStage];
+  const roomTitleByStage = useMemo(
+    () =>
+      snapshot.rooms.reduce<Record<string, string>>((accumulator, room) => {
+        accumulator[room.stage] = room.title;
+        return accumulator;
+      }, {}),
+    [snapshot.rooms]
+  );
   const acceptanceItemMap = useMemo(
     () =>
       Object.values(acceptanceItemsByRoom)
@@ -1278,6 +1406,61 @@ const ChannelDiscussion = ({
         }, {}),
     [acceptanceItemsByRoom]
   );
+  const openRollbackRequests = useMemo(
+    () => rollbackRequests.filter((request) => request.status === "open").sort(compareRollbackRequests),
+    [rollbackRequests]
+  );
+  const roomIncomingRollbackRequests = useMemo(
+    () => openRollbackRequests.filter((request) => request.target_room_stage === roomStage),
+    [openRollbackRequests, roomStage]
+  );
+  const roomOutgoingRollbackRequests = useMemo(
+    () => openRollbackRequests.filter((request) => request.source_room_stage === roomStage),
+    [openRollbackRequests, roomStage]
+  );
+  const resolvedRollbackRequests = useMemo(
+    () =>
+      rollbackRequests
+        .filter((request) => request.status === "resolved")
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at)),
+    [rollbackRequests]
+  );
+  const roomRelevantRollbackRequests = useMemo(() => {
+    const relevant = openRollbackRequests.filter(
+      (request) => request.target_room_stage === roomStage || request.source_room_stage === roomStage
+    );
+    return relevant.length ? relevant : openRollbackRequests.slice(0, 2);
+  }, [openRollbackRequests, roomStage]);
+  const recentResolvedRollbackRequests = useMemo(() => {
+    const relevant = resolvedRollbackRequests.filter(
+      (request) => request.target_room_stage === roomStage || request.source_room_stage === roomStage
+    );
+    return (relevant.length ? relevant : resolvedRollbackRequests).slice(0, 3);
+  }, [resolvedRollbackRequests, roomStage]);
+  const rollbackHeadline = useMemo(() => {
+    if (!rollbackSummary.open_total) {
+      return "当前没有打开的回退请求。";
+    }
+    if (roomIncomingRollbackRequests.length) {
+      return `当前频道有 ${roomIncomingRollbackRequests.length} 个回退请求待修补。`;
+    }
+    if (roomOutgoingRollbackRequests.length) {
+      return `当前频道有 ${roomOutgoingRollbackRequests.length} 个回退请求正在等待上游修复。`;
+    }
+    return `项目当前有 ${rollbackSummary.open_total} 个打开的回退请求。`;
+  }, [rollbackSummary.open_total, roomIncomingRollbackRequests.length, roomOutgoingRollbackRequests.length]);
+  const rollbackSupportText = useMemo(() => {
+    if (!rollbackSummary.open_total) {
+      return "当前项目没有额外的跨频道回退阻塞。";
+    }
+    if (rollbackSummary.blocking_target_room_stage) {
+      return `当前焦点会优先回到 ${
+        roomTitleByStage[rollbackSummary.blocking_target_room_stage] ??
+        resolveRoomStageLabel(rollbackSummary.blocking_target_room_stage)
+      }，直到硬回退收口。`;
+    }
+    return "当前存在软回退或非阻塞回退请求，可继续查看关联频道和讨论项。";
+  }, [rollbackSummary.blocking_target_room_stage, rollbackSummary.open_total, roomTitleByStage]);
   const currentAcceptanceItem =
     roomAcceptanceItems.find((item) => item.item_id === roomAcceptanceSummary?.current_item_id) ??
     roomAcceptanceItems.find((item) => item.is_current) ??
@@ -1382,6 +1565,7 @@ const ChannelDiscussion = ({
   );
   const canTriggerNextChapter = snapshot.workflow.can_generate_chapter;
   const selectedAcceptanceDetail = selectedDetail?.kind === "acceptance" ? selectedDetail : null;
+  const selectedRollbackDetail = selectedDetail?.kind === "rollback" ? selectedDetail.request : null;
   const selectedAcceptanceArtifact = useMemo(() => {
     const artifactId = selectedAcceptanceDetail?.item.latest_result?.linked_artifact_id;
     if (!artifactId) {
@@ -1403,6 +1587,20 @@ const ChannelDiscussion = ({
     }
     return snapshot.chapters.find((chapter) => chapter.chapter_id === chapterId) ?? null;
   }, [selectedAcceptanceDetail, snapshot.chapters]);
+  const selectedRollbackSourceAcceptance = useMemo(() => {
+    const itemId = selectedRollbackDetail?.source_acceptance_item_id;
+    if (!itemId) {
+      return null;
+    }
+    return acceptanceItemMap[itemId] ?? null;
+  }, [acceptanceItemMap, selectedRollbackDetail]);
+  const selectedRollbackTargetAcceptance = useMemo(() => {
+    const itemId = selectedRollbackDetail?.target_acceptance_item_id;
+    if (!itemId) {
+      return null;
+    }
+    return acceptanceItemMap[itemId] ?? null;
+  }, [acceptanceItemMap, selectedRollbackDetail]);
   const resolveConversationViewport = useCallback(() => {
     const currentViewport = conversationScrollViewportRef.current;
     if (currentViewport && conversationScrollAreaRef.current?.contains(currentViewport)) {
@@ -2024,7 +2222,7 @@ const ChannelDiscussion = ({
       return (
         <div className="space-y-4">
           {panelHeader}
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <div className="rounded-[20px] border border-border bg-white p-4">
               <div className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">当前阶段</div>
               <div className="mt-2 text-lg font-semibold text-foreground">{snapshot.workflow.stage}</div>
@@ -2050,6 +2248,19 @@ const ChannelDiscussion = ({
                   : "当前频道还没有正在进行的阶段验收项。"}
               </div>
             </div>
+            <div className="rounded-[20px] border border-border bg-white p-4">
+              <div className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">回退状态</div>
+              <div className="mt-2 text-lg font-semibold text-foreground">
+                {rollbackSummary.open_total ? `${rollbackSummary.open_total} 个打开中` : "当前无回退"}
+              </div>
+              <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                {rollbackSummary.open_hard
+                  ? `其中 ${rollbackSummary.open_hard} 个硬回退会阻塞推进，${rollbackSummary.open_soft} 个为软回退。`
+                  : rollbackSummary.open_soft
+                    ? `当前有 ${rollbackSummary.open_soft} 个软回退请求，不会直接阻塞推进。`
+                    : "当前项目没有打开的回退请求。"}
+              </div>
+            </div>
           </div>
           <div className="rounded-[20px] border border-border bg-white p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2070,6 +2281,28 @@ const ChannelDiscussion = ({
               )}
             </div>
           </div>
+          {rollbackSummary.open_total ? (
+            <div className="rounded-[20px] border border-border bg-white p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-sm font-medium text-foreground">打开中的回退请求</div>
+                <Badge variant="outline">open {rollbackSummary.open_total}</Badge>
+              </div>
+              <div className="mt-3 space-y-2">
+                {roomRelevantRollbackRequests.map((request) => (
+                  <div key={request.rollback_id} className="rounded-2xl border border-border bg-accent/15 px-3 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">{request.severity === "hard" ? "硬回退" : "软回退"}</Badge>
+                      <Badge variant="outline">{resolveRollbackRelationLabel(request, roomStage)}</Badge>
+                    </div>
+                    <div className="mt-2 text-sm font-medium text-foreground">
+                      {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                    </div>
+                    <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.reason}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       );
     }
@@ -2119,6 +2352,46 @@ const ChannelDiscussion = ({
       roomStage: item.room_stage,
     });
     setDetailDialogOpen(true);
+  }
+
+  function handleOpenRollbackDetail(request: RollbackRequest) {
+    setSelectedDetail({
+      kind: "rollback",
+      request,
+    });
+    setDetailDialogOpen(true);
+  }
+
+  function handleOpenAcceptanceDetailById(itemId: string | null | undefined) {
+    if (!itemId) {
+      return;
+    }
+    const item = acceptanceItemMap[itemId];
+    if (!item) {
+      toast.error("未找到关联讨论项。");
+      return;
+    }
+    handleOpenAcceptanceDetail(item);
+  }
+
+  async function handleJumpToAcceptanceById(itemId: string | null | undefined) {
+    if (!itemId) {
+      return;
+    }
+    const item = acceptanceItemMap[itemId];
+    if (!item) {
+      toast.error("未找到关联讨论项。");
+      return;
+    }
+    await handleJumpToAcceptanceDiscussion(item);
+  }
+
+  async function handleJumpToRoomStage(stage: string) {
+    setDetailDialogOpen(false);
+    setSelectedDetail(null);
+    if (currentRoom?.stage !== stage) {
+      await onActivateRoom(stage);
+    }
   }
 
   function openAcceptanceEditor(item?: AcceptanceItem) {
@@ -2413,6 +2686,7 @@ const ChannelDiscussion = ({
               const seenAt = roomSeenMap[room.stage];
               const hasUnread = !active && !!room.latest_activity_at && room.latest_activity_at !== seenAt;
               const summary = acceptanceSummaryByRoom[room.stage];
+              const roomRollbackBadge = buildRoomRollbackBadge(room.stage, openRollbackRequests);
               const currentItem =
                 (acceptanceItemsByRoom[room.stage] ?? []).find((item) => item.item_id === summary?.current_item_id) ??
                 (acceptanceItemsByRoom[room.stage] ?? []).find((item) => item.is_current) ??
@@ -2487,6 +2761,17 @@ const ChannelDiscussion = ({
                           </span>
                           <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-primary" />
                         </span>
+                      ) : null}
+                      {roomRollbackBadge ? (
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[10px]",
+                            active ? "border-primary-foreground/30 text-primary-foreground" : roomRollbackBadge.className
+                          )}
+                        >
+                          {roomRollbackBadge.label}
+                        </Badge>
                       ) : null}
                       {summary ? (
                         <Badge
@@ -2610,6 +2895,166 @@ const ChannelDiscussion = ({
               ) : null}
             </div>
 
+            {rollbackSummary.open_total ? (
+              <div
+                className={cn(
+                  "mt-4 overflow-hidden rounded-[20px] border px-4 py-3",
+                  rollbackSummary.open_hard ? "border-amber-200 bg-amber-50/70" : "border-sky-200 bg-sky-50/70"
+                )}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <CircleAlert className={cn("size-4", rollbackSummary.open_hard ? "text-amber-700" : "text-sky-700")} />
+                      <span>{rollbackHeadline}</span>
+                    </div>
+                    <div className="mt-1 text-xs leading-5 text-muted-foreground">{rollbackSupportText}</div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Badge variant="outline">打开 {rollbackSummary.open_total}</Badge>
+                    <Badge variant="outline">硬回退 {rollbackSummary.open_hard}</Badge>
+                    <Badge variant="outline">软回退 {rollbackSummary.open_soft}</Badge>
+                    {rollbackSummary.blocking_target_room_stage ? (
+                      <Badge variant="outline">
+                        当前焦点{" "}
+                        {roomTitleByStage[rollbackSummary.blocking_target_room_stage] ??
+                          resolveRoomStageLabel(rollbackSummary.blocking_target_room_stage)}
+                      </Badge>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="mt-3 grid gap-2 lg:grid-cols-2">
+                  {roomRelevantRollbackRequests.map((request) => (
+                    <div key={request.rollback_id} className="rounded-2xl border border-white/80 bg-white/80 px-3 py-3 shadow-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="outline">{resolveRollbackSeverityLabel(request.severity)}</Badge>
+                        <Badge variant="outline">{resolveRollbackRelationLabel(request, roomStage)}</Badge>
+                        <Badge variant="outline">{resolveRollbackStatusLabel(request.status)}</Badge>
+                      </div>
+                      <div className="mt-2 text-sm font-medium text-foreground">
+                        {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                      </div>
+                      <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.reason}</div>
+                      {request.expected_fix.trim() ? (
+                        <div className="mt-2 rounded-xl border border-border/70 bg-accent/20 px-3 py-2 text-xs leading-5 text-muted-foreground">
+                          期望补齐：{request.expected_fix}
+                        </div>
+                      ) : null}
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {request.source_acceptance_item_id ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleOpenAcceptanceDetailById(request.source_acceptance_item_id)}
+                          >
+                            来源讨论项
+                          </Button>
+                        ) : null}
+                        {request.target_acceptance_item_id ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleOpenAcceptanceDetailById(request.target_acceptance_item_id)}
+                          >
+                            修复讨论项
+                          </Button>
+                        ) : null}
+                        <Button size="sm" variant="outline" onClick={() => handleOpenRollbackDetail(request)}>
+                          查看回退详情
+                        </Button>
+                        {request.target_acceptance_item_id ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void handleJumpToAcceptanceById(request.target_acceptance_item_id)}
+                          >
+                            <ArrowUpRight className="mr-1.5 size-3.5" />
+                            去修复现场
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void handleJumpToRoomStage(request.target_room_stage)}
+                          >
+                            <ArrowUpRight className="mr-1.5 size-3.5" />
+                            跳到修补频道
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {recentResolvedRollbackRequests.length ? (
+                  <div className="mt-4 rounded-2xl border border-white/80 bg-white/70 px-3 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs font-medium text-muted-foreground">最近已解决的回退</div>
+                      <Badge variant="outline">resolved {recentResolvedRollbackRequests.length}</Badge>
+                    </div>
+                    <div className="mt-3 grid gap-2 lg:grid-cols-2">
+                      {recentResolvedRollbackRequests.map((request) => (
+                        <button
+                          key={`resolved-${request.rollback_id}`}
+                          className="rounded-2xl border border-border bg-white px-3 py-3 text-left transition hover:border-primary/35 hover:shadow-sm"
+                          onClick={() => handleOpenRollbackDetail(request)}
+                          type="button"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="outline">{resolveRollbackSeverityLabel(request.severity)}</Badge>
+                            <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700">
+                              {resolveRollbackStatusLabel(request.status)}
+                            </Badge>
+                          </div>
+                          <div className="mt-2 text-sm font-medium text-foreground">
+                            {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                          </div>
+                          <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.resolution_note?.trim() || request.reason}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : recentResolvedRollbackRequests.length ? (
+              <div className="mt-4 rounded-[20px] border border-emerald-200 bg-emerald-50/70 px-4 py-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <CheckCircle2 className="size-4 text-emerald-700" />
+                      <span>当前没有打开的回退请求，最近有已解决记录。</span>
+                    </div>
+                    <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                      可以点开查看最近修复链路和对应的讨论项。
+                    </div>
+                  </div>
+                  <Badge variant="outline">resolved {recentResolvedRollbackRequests.length}</Badge>
+                </div>
+                <div className="mt-3 grid gap-2 lg:grid-cols-2">
+                  {recentResolvedRollbackRequests.map((request) => (
+                    <button
+                      key={`resolved-only-${request.rollback_id}`}
+                      className="rounded-2xl border border-white/80 bg-white/85 px-3 py-3 text-left transition hover:border-primary/35 hover:shadow-sm"
+                      onClick={() => handleOpenRollbackDetail(request)}
+                      type="button"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="outline">{resolveRollbackSeverityLabel(request.severity)}</Badge>
+                        <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700">
+                          {resolveRollbackStatusLabel(request.status)}
+                        </Badge>
+                      </div>
+                      <div className="mt-2 text-sm font-medium text-foreground">
+                        {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                      </div>
+                      <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.resolution_note?.trim() || request.reason}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             <div className="mt-4 overflow-hidden rounded-[20px] border border-border bg-accent/20">
               <button
                 className="flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-white/60"
@@ -2722,7 +3167,7 @@ const ChannelDiscussion = ({
                                     >
                                       <div className="flex flex-wrap items-center gap-2">
                                         <div className="font-medium">{item.title}</div>
-                                        <Badge variant="outline">{item.source_type === "system" ? "系统项" : "自定义项"}</Badge>
+                                        <Badge variant="outline">{resolveAcceptanceSourceLabel(item.source_type)}</Badge>
                                         {item.system_check ? (
                                           <Badge variant="outline">{item.system_check.category}</Badge>
                                         ) : null}
@@ -2812,7 +3257,7 @@ const ChannelDiscussion = ({
                                   <button className="min-w-0 flex-1 text-left" onClick={() => handleOpenAcceptanceDetail(item)} type="button" title={buildAcceptanceHoverSummary(item)}>
                                     <div className="flex flex-wrap items-center gap-2">
                                       <div className="font-medium">{item.title}</div>
-                                      <Badge variant="outline">{item.source_type === "system" ? "系统项" : "自定义项"}</Badge>
+                                      <Badge variant="outline">{resolveAcceptanceSourceLabel(item.source_type)}</Badge>
                                     </div>
                                     {item.expected_result.trim() ? (
                                       <div className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -2878,7 +3323,7 @@ const ChannelDiscussion = ({
                                   <div className="min-w-0">
                                     <div className="flex flex-wrap items-center gap-2">
                                       <div className="font-medium">{item.title}</div>
-                                      <Badge variant="outline">{item.source_type === "system" ? "系统项" : "自定义项"}</Badge>
+                                      <Badge variant="outline">{resolveAcceptanceSourceLabel(item.source_type)}</Badge>
                                     </div>
                                     <div className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">
                                       {buildAcceptanceHoverSummary(item)}
@@ -3350,6 +3795,23 @@ const ChannelDiscussion = ({
                   <div className="mt-2 text-xs leading-5 text-muted-foreground">
                     {snapshot.workflow.recommended_action}
                   </div>
+                </div>
+
+                <div className="rounded-[16px] border border-border bg-white p-3">
+                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">回退状态</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <Badge variant="outline">打开 {rollbackSummary.open_total}</Badge>
+                    <Badge variant="outline">硬回退 {rollbackSummary.open_hard}</Badge>
+                    <Badge variant="outline">软回退 {rollbackSummary.open_soft}</Badge>
+                  </div>
+                  <div className="mt-2 text-xs leading-5 text-muted-foreground">{rollbackHeadline}</div>
+                  {rollbackSummary.blocking_target_room_stage ? (
+                    <div className="mt-2 rounded-xl border border-border/70 bg-accent/20 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
+                      当前焦点频道：
+                      {roomTitleByStage[rollbackSummary.blocking_target_room_stage] ??
+                        resolveRoomStageLabel(rollbackSummary.blocking_target_room_stage)}
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="rounded-[16px] border border-border bg-white p-3">
@@ -3906,7 +4368,9 @@ const ChannelDiscussion = ({
                 ? "产物详情"
                 : selectedDetail?.kind === "canon"
                   ? "设定详情"
-                  : "推进清单详情"}
+                  : selectedDetail?.kind === "rollback"
+                    ? "回退详情"
+                    : "推进清单详情"}
             </DialogTitle>
           </DialogHeader>
           {selectedDetail ? (
@@ -3931,7 +4395,7 @@ const ChannelDiscussion = ({
                         {ACCEPTANCE_STATUS_META[selectedDetail.item.status].label}
                       </Badge>
                       <Badge variant="outline">
-                        {selectedDetail.item.source_type === "system" ? "系统项" : "自定义项"}
+                        {resolveAcceptanceSourceLabel(selectedDetail.item.source_type)}
                       </Badge>
                     </div>
                   </div>
@@ -4143,6 +4607,254 @@ const ChannelDiscussion = ({
                         {!selectedAcceptanceArtifact && !selectedAcceptanceCanon && !selectedAcceptanceChapter ? (
                           <div className="text-sm text-muted-foreground">当前结果还没有关联到设定、产物或章节。</div>
                         ) : null}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : selectedDetail.kind === "rollback" ? (
+              <div className="max-h-[80vh] space-y-4 overflow-auto pr-1">
+                <div className="rounded-[24px] border border-border bg-accent/25 p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">
+                        {resolveRollbackRouteLabel(selectedDetail.request, roomTitleByStage)}
+                      </div>
+                      <div className="mt-2 text-2xl font-semibold tracking-tight">
+                        {resolveRollbackRelationLabel(selectedDetail.request, roomStage)}
+                      </div>
+                      <div className="mt-3 text-sm leading-7 text-muted-foreground">{selectedDetail.request.reason}</div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">{resolveRollbackSeverityLabel(selectedDetail.request.severity)}</Badge>
+                      <Badge variant="outline">{resolveRollbackStatusLabel(selectedDetail.request.status)}</Badge>
+                    </div>
+                  </div>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" onClick={() => void handleJumpToRoomStage(selectedDetail.request.target_room_stage)}>
+                      <ArrowUpRight className="mr-1.5 size-3.5" />
+                      跳到修补频道
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => void handleJumpToRoomStage(selectedDetail.request.source_room_stage)}>
+                      <ArrowUpRight className="mr-1.5 size-3.5" />
+                      回到发起频道
+                    </Button>
+                    {selectedDetail.request.source_acceptance_item_id ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleOpenAcceptanceDetailById(selectedDetail.request.source_acceptance_item_id)}
+                      >
+                        查看来源讨论项
+                      </Button>
+                    ) : null}
+                    {selectedDetail.request.target_acceptance_item_id ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleOpenAcceptanceDetailById(selectedDetail.request.target_acceptance_item_id)}
+                      >
+                        查看修补讨论项
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="grid gap-4 xl:grid-cols-[1.02fr_0.98fr]">
+                  <div className="space-y-4">
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div className="rounded-[22px] border border-border bg-white p-4">
+                        <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">发起频道</div>
+                        <div className="mt-3 rounded-2xl border border-border bg-accent/15 p-4">
+                          <div className="text-sm font-medium text-foreground">
+                            {roomTitleByStage[selectedDetail.request.source_room_stage] ??
+                              resolveRoomStageLabel(selectedDetail.request.source_room_stage)}
+                          </div>
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            这个频道发现了问题，并把修补请求打回上游。
+                          </div>
+                          <div className="mt-3">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void handleJumpToRoomStage(selectedDetail.request.source_room_stage)}
+                            >
+                              前往发起频道
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-[22px] border border-border bg-white p-4">
+                        <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">修补频道</div>
+                        <div className="mt-3 rounded-2xl border border-border bg-accent/15 p-4">
+                          <div className="text-sm font-medium text-foreground">
+                            {roomTitleByStage[selectedDetail.request.target_room_stage] ??
+                              resolveRoomStageLabel(selectedDetail.request.target_room_stage)}
+                          </div>
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            这个频道需要补齐内容，处理完成后下游才能继续顺畅推进。
+                          </div>
+                          <div className="mt-3">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void handleJumpToRoomStage(selectedDetail.request.target_room_stage)}
+                            >
+                              前往修补频道
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">问题说明</div>
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        <ExpandableText
+                          content={selectedDetail.request.reason}
+                          collapsedHeightClassName="max-h-[16rem]"
+                          contentClassName="whitespace-pre-wrap break-words"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">期望修补结果</div>
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        <ExpandableText
+                          content={selectedDetail.request.expected_fix.trim() || "暂无明确修补要求。"}
+                          collapsedHeightClassName="max-h-[16rem]"
+                          contentClassName="whitespace-pre-wrap break-words"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">处理结果说明</div>
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                        <ExpandableText
+                          content={selectedDetail.request.resolution_note?.trim() || "当前还没有填写处理结果说明。"}
+                          collapsedHeightClassName="max-h-[14rem]"
+                          contentClassName="whitespace-pre-wrap break-words"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">时间线</div>
+                      <div className="mt-3 grid gap-3 md:grid-cols-3">
+                        <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] text-muted-foreground">创建时间</div>
+                          <div className="mt-1 text-sm leading-6 text-foreground">
+                            {formatDate(selectedDetail.request.created_at)}
+                          </div>
+                        </div>
+                        <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] text-muted-foreground">最近更新</div>
+                          <div className="mt-1 text-sm leading-6 text-foreground">
+                            {formatDate(selectedDetail.request.updated_at)}
+                          </div>
+                        </div>
+                        <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] text-muted-foreground">解决时间</div>
+                          <div className="mt-1 text-sm leading-6 text-foreground">
+                            {selectedDetail.request.resolved_at ? formatDate(selectedDetail.request.resolved_at) : "尚未解决"}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">关联讨论项</div>
+                      <div className="mt-3 space-y-3">
+                        <div className="rounded-2xl border border-border bg-accent/15 p-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="text-[11px] text-muted-foreground">来源讨论项</div>
+                              <div className="mt-1 text-sm leading-6 text-foreground">
+                                {selectedRollbackSourceAcceptance?.title ??
+                                  (selectedDetail.request.source_acceptance_item_id
+                                    ? `讨论项 ${selectedDetail.request.source_acceptance_item_id}`
+                                    : "暂无关联来源讨论项")}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {selectedDetail.request.source_acceptance_item_id ? (
+                                <>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => handleOpenAcceptanceDetailById(selectedDetail.request.source_acceptance_item_id)}
+                                  >
+                                    查看详情
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => void handleJumpToAcceptanceById(selectedDetail.request.source_acceptance_item_id)}
+                                  >
+                                    跳到讨论
+                                  </Button>
+                                </>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="rounded-2xl border border-border bg-accent/15 p-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="text-[11px] text-muted-foreground">修补讨论项</div>
+                              <div className="mt-1 text-sm leading-6 text-foreground">
+                                {selectedRollbackTargetAcceptance?.title ??
+                                  (selectedDetail.request.target_acceptance_item_id
+                                    ? `讨论项 ${selectedDetail.request.target_acceptance_item_id}`
+                                    : "暂无关联修补讨论项")}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {selectedDetail.request.target_acceptance_item_id ? (
+                                <>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => handleOpenAcceptanceDetailById(selectedDetail.request.target_acceptance_item_id)}
+                                  >
+                                    查看详情
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => void handleJumpToAcceptanceById(selectedDetail.request.target_acceptance_item_id)}
+                                  >
+                                    跳到讨论
+                                  </Button>
+                                </>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-border bg-white p-4">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">链路信息</div>
+                      <div className="mt-3 grid gap-3 md:grid-cols-2">
+                        <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] text-muted-foreground">source_chain_id</div>
+                          <div className="mt-1 break-all text-sm leading-6 text-foreground">
+                            {selectedDetail.request.source_chain_id ?? "暂无"}
+                          </div>
+                        </div>
+                        <div className="rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] text-muted-foreground">source_packet_id</div>
+                          <div className="mt-1 break-all text-sm leading-6 text-foreground">
+                            {selectedDetail.request.source_packet_id ?? "暂无"}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>

@@ -57,6 +57,8 @@ export interface WorkflowState {
   chapter_gate: ChapterGate;
   room_gate_summary?: RoomGateSummary;
   blocking_room_stages?: string[];
+  rollback_summary?: RollbackSummary;
+  rollback_blocking_room_stages?: string[];
   acceptance_summary?: ProjectAcceptanceSummary;
   can_confirm: boolean;
   can_generate_outline: boolean;
@@ -252,7 +254,7 @@ export interface AcceptanceItem {
   item_id: string;
   project_id: string;
   room_stage: string;
-  source_type: "system" | "custom";
+  source_type: "system" | "custom" | "rollback";
   source_key: string;
   title: string;
   supplemental_content: string;
@@ -297,6 +299,34 @@ export interface ProjectAcceptanceSummary {
   current_room_stage?: string | null;
   current_item_id?: string | null;
   room_order: string[];
+}
+
+export interface RollbackRequest {
+  rollback_id: string;
+  project_id: string;
+  source_room_stage: string;
+  target_room_stage: string;
+  severity: "hard" | "soft";
+  reason: string;
+  expected_fix: string;
+  status: "open" | "resolved" | "archived";
+  source_acceptance_item_id?: string | null;
+  target_acceptance_item_id?: string | null;
+  source_chain_id?: string | null;
+  source_packet_id?: string | null;
+  resolution_note?: string | null;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string | null;
+}
+
+export interface RollbackSummary {
+  total: number;
+  open_total: number;
+  open_hard: number;
+  open_soft: number;
+  blocking_room_stages: string[];
+  blocking_target_room_stage?: string | null;
 }
 
 export interface AvailableAgent {
@@ -360,6 +390,8 @@ export interface ProjectSnapshot {
   acceptance_items_by_room: Record<string, AcceptanceItem[]>;
   acceptance_summary_by_room: Record<string, AcceptanceRoomSummary>;
   project_acceptance_summary: ProjectAcceptanceSummary;
+  rollback_requests: RollbackRequest[];
+  rollback_summary: RollbackSummary;
   activity: ActivityItem[];
   stream_preview: StreamPreviewItem[];
   current_room: Room | null;
@@ -483,6 +515,8 @@ export interface ChatJobPreview {
   acceptance_items_by_room: Record<string, AcceptanceItem[]>;
   acceptance_summary_by_room: Record<string, AcceptanceRoomSummary>;
   project_acceptance_summary?: ProjectAcceptanceSummary;
+  rollback_requests?: RollbackRequest[];
+  rollback_summary?: RollbackSummary;
   activity: ActivityItem[];
 }
 

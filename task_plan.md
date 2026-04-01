@@ -172,3 +172,26 @@
 - Remaining likely next steps after this fix:
 - Decide whether to add prompt guidance that explicitly reminds owners they can rely on the current acceptance context.
 - Decide whether to surface rollback activity and linked acceptance context more clearly in the frontend.
+## 2026-04-01 Addendum: Frontend Rollback Visibility
+- Stage 4 remains `in_progress`, but rollback state is no longer only visible through raw snapshot data.
+- Completed in this slice:
+- Added frontend typing for `rollback_requests` and `rollback_summary`.
+- Added explicit rollback summary cards in the main room header and the right-side channel details panel.
+- Added per-room rollback status badges in the room list so blocked or waiting rooms are visible at a glance.
+- Added quick entry points from rollback cards to linked acceptance items and repair discussions.
+- Added frontend support for `source_type="rollback"` acceptance items so they are labeled as rollback items instead of generic custom items.
+- Remaining likely next steps:
+- Decide whether rollback cards need a dedicated detail dialog or timeline view.
+- Decide whether resolved rollback history should also be visible in the UI, instead of only open requests.
+## 2026-04-01 Addendum: Frontend Rollback Detail And History
+- Stage 4 remains `in_progress`, but the rollback UI now covers both active repair flow and recent resolved history.
+- Completed in this slice:
+- Added a dedicated rollback detail dialog in `react/src/components/ChannelDiscussion.tsx`.
+- The dialog now shows route, severity, status, reason, expected fix, resolution note, timestamps, linked acceptance items, and room-jump actions.
+- Added recent resolved rollback cards so users can still inspect finished repair loops even when no open rollback remains in the current room.
+- Rebuilt the frontend bundle and refreshed static assets:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BUO4yt7-.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
+- Remaining likely next steps:
+- Decide whether Stage 6 should add automated frontend regression coverage for the rollback summary cards and detail dialog.
+- Decide whether resolved rollback history needs filtering or pagination if the project accumulates many rollback records.
