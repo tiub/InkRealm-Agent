@@ -231,3 +231,22 @@
 - Remaining likely next steps:
 - Decide whether to clean the remaining 6 `react-refresh/only-export-components` warnings in shared UI primitive files.
 - Decide whether to stop here or continue with broader frontend bundle-size cleanup, since Vite still warns about the large main chunk.
+## 2026-04-01 Addendum: UI Primitive Cleanup And Prompt Inventory Sync
+- The previously pending shared UI primitive warning cleanup is no longer pending.
+- Completed in commit `87c807d fix: finish ui refresh cleanup`:
+- extracted `buttonVariants` / `toggleVariants` into standalone files
+- fixed the remaining `pagination.tsx` / `toggle-group.tsx` imports
+- removed the last `react-refresh/only-export-components` warning exports from shared UI primitive files
+- `npm run lint` in `d:\V2\react` now passes with 0 warnings
+- Runtime prompt files are present in `agentworld_app/src/agentworld_app/runtime/prompts/`; they were not missing from the repo, only easy to overlook.
+- Completed in this slice:
+- moved managed preset specialist prompts out of `agentworld_app/src/agentworld_app/domain/presets.py`
+- added `agentworld_app/src/agentworld_app/runtime/prompts/specialists/*.md`
+- documented the prompt directory layout in `agentworld_app/src/agentworld_app/runtime/prompts/README.md`
+- made `AGENTWORLD_PROMPT_DIR` support partial overrides by falling back to builtin prompt files when an override file is missing
+- added focused regression coverage for prompt-dir fallback and managed specialist prompt creation
+- Stage 5 remains `pending`, but the remaining work is now prompt optimization/governance rather than prompt-file extraction.
+- Stage 6 remains `in_progress`; the still-open checklist items are:
+- `owner 工具收窄测试`
+- `owner prompt / permissions 快照测试`
+- `资料权限详情可见性与点击测试`

@@ -345,3 +345,42 @@
 ### Notes
 - The 9 `ChannelDiscussion.tsx` hook-dependency warnings are now gone.
 - The remaining 6 warnings are all `react-refresh/only-export-components` warnings in shared UI primitive files, so the next cleanup slice can be much narrower and more mechanical.
+## 2026-04-01 Maintenance Follow-up: UI Primitive Warning Cleanup
+
+### Completed
+- Finished the previously pending `react-refresh/only-export-components` cleanup slice in shared UI primitive files.
+- Extracted `buttonVariants` and `toggleVariants` into standalone files under `react/src/components/ui/`.
+- Fixed the remaining broken imports in `react/src/components/ui/pagination.tsx` and `react/src/components/ui/toggle-group.tsx`.
+- Removed the remaining non-component exports that were only there to support the warning cleanup pass.
+- Ignored and removed local `tmp-test-data/` and `tmp-test-data2/` directories after confirming they were temporary local test data.
+
+### Verification
+- `npm run lint` in `d:\V2\react` -> success, 0 warnings
+- `node ./node_modules/typescript/lib/tsc.js -p tsconfig.app.json --noEmit` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success
+- Commit checkpoint: `87c807d fix: finish ui refresh cleanup`
+
+### Notes
+- This closes the warning-cleanup follow-up that earlier progress entries still described as pending.
+- The remaining frontend note after this slice is the existing Vite large-chunk warning, not lint debt.
+## 2026-04-01 Prompt Externalization Follow-up: Managed Specialist Presets
+
+### Completed
+- Moved the managed preset specialist prompts out of `agentworld_app/src/agentworld_app/domain/presets.py`.
+- Added prompt files under `agentworld_app/src/agentworld_app/runtime/prompts/specialists/` for:
+- `historical_consultant`
+- `faction_designer`
+- `location_designer`
+- `character_strategist`
+- Updated `agentworld_app/src/agentworld_app/domain/agent_services.py` so managed specialist creation now loads prompt text from prompt files instead of Python string literals.
+- Updated `agentworld_app/src/agentworld_app/runtime/prompt_loader.py` so `AGENTWORLD_PROMPT_DIR` can partially override prompts while missing files still fall back to the builtin prompt directory.
+- Added `agentworld_app/src/agentworld_app/runtime/prompts/README.md` to make the prompt file inventory and override rules discoverable in the repo.
+
+### Verification
+- `python -m pytest agentworld_app/tests/test_prompt_loader.py -q` -> `4 passed`
+- `python -m pytest agentworld_app/tests/test_backend_mvp.py -q` -> `2 passed`
+- `npm run lint` in `d:\V2\react` -> success
+
+### Notes
+- The earlier “prompt externalization” work already covered builtin runtime agents; this slice closes the remaining gap for managed preset specialists.
+- Phase 5 stays pending because the remaining work is prompt optimization policy and signal feedback, not prompt-file storage.

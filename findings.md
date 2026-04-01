@@ -311,3 +311,35 @@
 ### 3. The remaining frontend lint debt is now better isolated
 - After the `ChannelDiscussion.tsx` cleanup, the remaining warnings are all in shared UI primitive files.
 - That means the next warning-cleanup slice can target a small, well-defined set of reusable components instead of the main discussion screen.
+## 2026-04-01 UI Primitive Cleanup Findings
+
+### 1. The half-finished variant extraction was the direct source of the frontend breakage
+- `buttonVariants` and `toggleVariants` had already been moved out of the component files.
+- The app only broke because `pagination.tsx` and `toggle-group.tsx` were still importing those symbols from the old component modules.
+- This was a true “interrupted maintenance slice”, not a broader architectural regression.
+
+### 2. The shared UI primitive warning cleanup is now complete
+- After the final import fixes and export cleanup, `npm run lint` is now clean in `d:\V2\react`.
+- The previously documented “remaining 6 warnings” state is now stale historical context, not the current repo state.
+
+### 3. Temporary local test databases should stay ignored
+- `tmp-test-data/` and `tmp-test-data2/` were not referenced anywhere in the repo.
+- They were pure local runtime/test artifacts and were safe to remove once confirmed unused.
+## 2026-04-01 Prompt Externalization Findings
+
+### 1. The repo already had a real prompt-file system before this slice
+- Builtin owner/shared agent prompts were already externalized under `agentworld_app/src/agentworld_app/runtime/prompts/`.
+- The user-facing confusion came from discoverability, not from those files being absent.
+
+### 2. The real remaining prompt-storage gap was the managed preset specialist library
+- `historical_consultant`, `faction_designer`, `location_designer`, and `character_strategist` still kept their prompt text in `agentworld_app/src/agentworld_app/domain/presets.py`.
+- Those strings were not dead config: `AgentRegistryService.ensure_specialists_for_request()` used them in the real creation flow.
+- That meant prompt optimization/configuration was still partially blocked even though builtin runtime prompts had already been externalized.
+
+### 3. Partial prompt-dir override fallback is the safer operational default
+- Once preset specialists started loading from files too, a custom `AGENTWORLD_PROMPT_DIR` would otherwise need to include every builtin specialist file just to keep the app working.
+- Falling back to the builtin prompt directory when an override file is missing keeps prompt customization incremental instead of all-or-nothing.
+
+### 4. Stage 5 is still not “done” just because prompt files are now externalized
+- Prompt-file externalization solves storage, discoverability, and configuration.
+- The remaining Stage 5 work in `task_plan.md` is still the higher-level loop: recording owner coordination signals, feeding them into `review_project_agent` / `optimize_project_agent`, and defining baseline/patch/guidance policy.

@@ -10,6 +10,7 @@ from .presets import (
     estimate_request_complexity,
     scoped_agent_id,
 )
+from ..runtime.prompt_loader import load_prompt_text
 from ..storage.repositories import AgentEvaluationRepository, AgentProfileRepository
 
 if TYPE_CHECKING:
@@ -122,6 +123,7 @@ class AgentRegistryService:
             spec = SPECIALIST_LIBRARY.get(specialty)
             if spec is None:
                 continue
+            specialist_prompt = load_prompt_text(spec["prompt_file"])
             existing = next(
                 (
                     agent
@@ -137,7 +139,7 @@ class AgentRegistryService:
                     label=spec["label"],
                     description=spec["description"],
                     kind=spec["kind"],
-                    system_prompt=spec["prompt"],
+                    system_prompt=specialist_prompt,
                     metadata={"specialty": specialty, "managed_by": "agent_optimizer_agent"},
                 )
                 created_agents.append(existing)

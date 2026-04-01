@@ -9,9 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT.parent))
 
+from agentworld_app.app import AgentWorldBackend
+from agentworld_app.config import AppConfig
 from agentworld_app.domain.models import AgentProfile
 from agentworld_app.runtime.agents import resolve_agent_prompt, resolve_agent_runtime_config
-from agentworld_app.runtime.prompt_loader import configure_prompt_dir_override, resolve_builtin_prompt
+from agentworld_app.runtime.prompt_loader import configure_prompt_dir_override, load_prompt_text, resolve_builtin_prompt
 
 
 @pytest.fixture(autouse=True)
@@ -134,3 +136,49 @@ def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Pa
     )
     assert owner_prompt == "Owner fallback :: 自定义房间主持 :: COORDINATION"
     assert specialist_prompt == "Specialist fallback :: 自定义专家"
+
+
+def test_load_prompt_text_falls_back_to_builtin_dir_when_override_file_is_missing(tmp_path: Path) -> None:
+    prompt_dir = tmp_path / "prompts"
+    prompt_dir.mkdir()
+
+    builtin_text = load_prompt_text("specialists/historical_consultant.md")
+    override_text = load_prompt_text("specialists/historical_consultant.md", prompt_dir)
+
+    assert override_text == builtin_text
+    assert "历史顾问" in override_text
+
+
+def test_specialist_library_uses_external_prompt_files_and_override_directory(tmp_path: Path) -> None:
+    prompt_dir = tmp_path / "prompts"
+    specialist_dir = prompt_dir / "specialists"
+    specialist_dir.mkdir(parents=True)
+    (specialist_dir / "historical_consultant.md").write_text("CUSTOM HISTORY PROMPT", encoding="utf-8")
+
+    configure_prompt_dir_override(prompt_dir)
+
+    backend = AgentWorldBackend(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
+    try:
+        project = backend.create_project(
+            title="楚汉重构",
+            genre="历史架空",
+            premise="需要历史顾问先给出制度与事件顺序边界。",
+        )
+
+        result = backend.services.agent_registry_service.ensure_specialists_for_request(
+            project=project,
+            project_id=project.project_id,
+            room_stage="stage1_world",
+            request="请补一位历史顾问，先核对历史边界。",
+            room_service=backend.services.room_service,
+            force=True,
+        )
+
+        assert result["specialties"] == ["historical_consultant"]
+        assert len(result["created_agents"]) == 1
+
+        created_agent = backend.services.agent_registry_service.get_agent(result["created_agents"][0]["agent_id"])
+        assert created_agent is not None
+        assert created_agent.system_prompt == "CUSTOM HISTORY PROMPT"
+    finally:
+        backend.close()

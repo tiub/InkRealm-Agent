@@ -52,9 +52,18 @@ def resolve_prompt_dir(prompt_dir: str | Path | None = None) -> Path:
 def load_prompt_text(name: str, prompt_dir: str | Path | None = None) -> str:
     resolved_dir = resolve_prompt_dir(prompt_dir)
     prompt_path = resolved_dir / name
-    if not prompt_path.exists():
-        raise FileNotFoundError(f"Prompt file not found: {prompt_path}")
-    return prompt_path.read_text(encoding="utf-8").strip()
+    if prompt_path.exists():
+        return prompt_path.read_text(encoding="utf-8").strip()
+
+    if resolved_dir != DEFAULT_PROMPT_DIR:
+        builtin_prompt_path = DEFAULT_PROMPT_DIR / name
+        if builtin_prompt_path.exists():
+            return builtin_prompt_path.read_text(encoding="utf-8").strip()
+        raise FileNotFoundError(
+            f"Prompt file not found in override or builtin directories: {prompt_path} | {builtin_prompt_path}"
+        )
+
+    raise FileNotFoundError(f"Prompt file not found: {prompt_path}")
 
 
 def _prompt_context(prompt_dir: str | Path | None = None) -> dict[str, str]:
