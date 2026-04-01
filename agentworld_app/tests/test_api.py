@@ -914,6 +914,103 @@ def test_duplicate_room_invite_is_idempotent(tmp_path: Path):
         assert len(members) == 1
 
 
+def test_chat_can_route_chinese_label_mentions_to_room_member(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "historical_consultant_agent",
+                "label": "\u5386\u53f2\u987e\u95ee",
+                "description": "\u8d1f\u8d23\u5386\u53f2\u8d44\u6599\u6821\u9a8c\u4e0e\u5236\u5ea6\u8003\u636e\u3002",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+        assert invited.json()["invited"] is True
+
+        original_message = "\u5386\u53f2\u987e\u95ee\u6709\u54ea\u4e9b\u5de5\u5177\u53ef\u8c03\u7528\uff1f @\u5386\u53f2\u987e\u95ee"
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": original_message,
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"].startswith("[historical_consultant_agent]")
+        user_messages = [item["content"] for item in payload["snapshot"]["conversation"] if item["role"] == "user"]
+        assert original_message in user_messages
+
+
+def test_owner_chinese_label_mention_is_relayed_to_existing_room_member(tmp_path: Path):
+    app = build_scripted_test_app(
+        tmp_path,
+        {
+            "world_spirit_agent": "@\u5386\u53f2\u987e\u95ee \u8bf7\u5217\u51fa\u4f60\u5f53\u524d\u53ef\u8c03\u7528\u7684\u5de5\u5177\uff0c\u5e76\u8bf4\u660e\u4f60\u4f1a\u5148\u67e5\u4ec0\u4e48\u3002",
+            "historical_consultant_agent": "\u6211\u662f\u5386\u53f2\u987e\u95ee\uff0c\u5f53\u524d\u4f1a\u5148\u67e5\u8be2\u8bbe\u5b9a\u3001\u89d2\u8272\u548c\u5386\u53f2\u8bb0\u5f55\uff0c\u518d\u7ed9\u51fa\u53ef\u6267\u884c\u5efa\u8bae\u3002",
+        },
+    )
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "historical_consultant_agent",
+                "label": "\u5386\u53f2\u987e\u95ee",
+                "description": "\u8d1f\u8d23\u5386\u53f2\u8d44\u6599\u6821\u9a8c\u4e0e\u5236\u5ea6\u8003\u636e\u3002",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+        assert invited.json()["invited"] is True
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "\u8bf7\u8ba9\u5386\u53f2\u987e\u95ee\u8bf4\u660e\u4e00\u4e0b\u4ed6\u73b0\u5728\u80fd\u505a\u4ec0\u4e48\u3002",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        delegated_message = "@\u5386\u53f2\u987e\u95ee \u8bf7\u5217\u51fa\u4f60\u5f53\u524d\u53ef\u8c03\u7528\u7684\u5de5\u5177\uff0c\u5e76\u8bf4\u660e\u4f60\u4f1a\u5148\u67e5\u4ec0\u4e48\u3002"
+        assert (
+            payload["reply"]
+            == "\u6211\u662f\u5386\u53f2\u987e\u95ee\uff0c\u5f53\u524d\u4f1a\u5148\u67e5\u8be2\u8bbe\u5b9a\u3001\u89d2\u8272\u548c\u5386\u53f2\u8bb0\u5f55\uff0c\u518d\u7ed9\u51fa\u53ef\u6267\u884c\u5efa\u8bae\u3002"
+        )
+        assistant_messages = [item["content"] for item in payload["snapshot"]["conversation"] if item["role"] == "assistant"]
+        assert delegated_message in assistant_messages
+
+
 def test_snapshot_hides_user_proxy_planning_reply_but_keeps_actual_user_proxy_message(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 

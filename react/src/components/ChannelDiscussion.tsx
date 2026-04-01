@@ -19,7 +19,17 @@
   WandSparkles,
   Wrench,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ChangeEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type SyntheticEvent,
+} from "react";
 import { toast } from "sonner";
 
 import {
@@ -117,6 +127,21 @@ type FeedItem =
 
 type TimedFeedItem = Extract<FeedItem, { type: "message" | "event" }>;
 
+interface ComposerMentionState {
+  start: number;
+  end: number;
+  query: string;
+}
+
+interface MentionableAgent {
+  agent_id: string;
+  name: string;
+  label: string;
+  description: string;
+  mentionText: string;
+  searchTokens: string[];
+}
+
 const ROOM_SEEN_STORAGE_KEY = "agentworld:room-seen";
 const LOW_SIGNAL_EVENT_KINDS = new Set(["call", "response"]);
 const ALWAYS_EXPAND_EVENT_KINDS = new Set(["error", "interrupt"]);
@@ -139,6 +164,8 @@ const GATE_ACTION_LABELS: Record<string, string> = {
   chapter_plan: "补齐章节计划",
   director_notes: "补齐导演笔记",
 };
+
+const MENTION_BOUNDARY_RE = /[\s([{（【「『"'“‘,，。！？；、:：/\\-]/;
 
 function fallbackPermissionResource(
   key: string,
@@ -908,6 +935,40 @@ function saveRoomSeenMap(projectId: string, payload: Record<string, string>) {
   window.localStorage.setItem(`${ROOM_SEEN_STORAGE_KEY}:${projectId}`, JSON.stringify(payload));
 }
 
+function normalizeMentionToken(value: string): string {
+  return value.replace(/\s+/g, "").trim();
+}
+
+function buildPreferredMention(label: string, fallbackName: string): string {
+  const normalizedLabel = normalizeMentionToken(label);
+  if (normalizedLabel) {
+    return `@${normalizedLabel}`;
+  }
+  return `@${fallbackName.replace(/_agent$/i, "")}`;
+}
+
+function extractComposerMentionState(text: string, cursor: number): ComposerMentionState | null {
+  const safeCursor = Math.max(0, Math.min(cursor, text.length));
+  const prefix = text.slice(0, safeCursor);
+  const atIndex = prefix.lastIndexOf("@");
+  if (atIndex < 0) {
+    return null;
+  }
+  const previousChar = atIndex > 0 ? prefix[atIndex - 1] : "";
+  if (previousChar && !MENTION_BOUNDARY_RE.test(previousChar)) {
+    return null;
+  }
+  const query = prefix.slice(atIndex + 1);
+  if (!query || /[\s@]/.test(query)) {
+    return query === "" ? { start: atIndex, end: safeCursor, query } : null;
+  }
+  return {
+    start: atIndex,
+    end: safeCursor,
+    query,
+  };
+}
+
 const ChannelDiscussion = ({
   projectId,
   snapshot: incomingSnapshot,
@@ -917,7 +978,11 @@ const ChannelDiscussion = ({
   isRoomSwitching,
 }: ChannelDiscussionProps) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [message, setMessage] = useState("");
+  const [composerCursor, setComposerCursor] = useState(0);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [streamPreview, setStreamPreview] = useState<ChatJobPreview | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [roomDialogOpen, setRoomDialogOpen] = useState(false);
@@ -1007,6 +1072,57 @@ const ChannelDiscussion = ({
 
   const owner = incomingSnapshot.room_members.find((agent) => agent.agent_id === currentRoom?.owner_agent_id);
   const collaborators = incomingSnapshot.room_members.filter((agent) => agent.agent_id !== currentRoom?.owner_agent_id);
+  const mentionableAgents = useMemo<MentionableAgent[]>(
+    () =>
+      incomingSnapshot.room_members.map((agent) => {
+        const mentionText = buildPreferredMention(agent.label, agent.name);
+        const searchTokens = Array.from(
+          new Set([
+            normalizeMentionToken(agent.label).toLowerCase(),
+            normalizeMentionToken(agent.name).toLowerCase(),
+            normalizeMentionToken(mentionText.slice(1)).toLowerCase(),
+          ].filter(Boolean))
+        );
+        return {
+          agent_id: agent.agent_id,
+          name: agent.name,
+          label: agent.label,
+          description: agent.description,
+          mentionText,
+          searchTokens,
+        };
+      }),
+    [incomingSnapshot.room_members]
+  );
+  const composerMentionState = useMemo(
+    () => extractComposerMentionState(message, composerCursor),
+    [composerCursor, message]
+  );
+  const composerMentionKey = composerMentionState ? `${composerMentionState.start}:${composerMentionState.query}` : null;
+  const mentionSuggestions = useMemo(() => {
+    if (!composerMentionState) {
+      return [];
+    }
+    const normalizedQuery = normalizeMentionToken(composerMentionState.query).toLowerCase();
+    return mentionableAgents
+      .filter((agent) => {
+        if (!normalizedQuery) {
+          return true;
+        }
+        return agent.searchTokens.some((token) => token.includes(normalizedQuery));
+      })
+      .sort((left, right) => {
+        if (left.agent_id === currentRoom?.owner_agent_id) {
+          return -1;
+        }
+        if (right.agent_id === currentRoom?.owner_agent_id) {
+          return 1;
+        }
+        return left.label.localeCompare(right.label, "zh-CN");
+      });
+  }, [composerMentionState, currentRoom?.owner_agent_id, mentionableAgents]);
+  const mentionSuggestionsOpen =
+    mentionSuggestions.length > 0 && composerMentionState !== null && composerMentionKey !== dismissedMentionKey;
   const roomStage = currentRoom?.stage ?? incomingSnapshot.rooms[0]?.stage ?? "stage1_world";
   const roomWorkflowMap = incomingSnapshot.room_workflows ?? {};
   const currentRoomWorkflow = roomWorkflowMap[roomStage] ?? incomingSnapshot.workflow;
@@ -1238,6 +1354,15 @@ const ChannelDiscussion = ({
   }, [roomStage]);
 
   useEffect(() => {
+    setActiveMentionIndex((current) => {
+      if (!mentionSuggestions.length) {
+        return 0;
+      }
+      return Math.min(current, mentionSuggestions.length - 1);
+    });
+  }, [mentionSuggestions.length]);
+
+  useEffect(() => {
     if (!currentRoom?.stage || !currentRoom.latest_activity_at) {
       return;
     }
@@ -1277,6 +1402,40 @@ const ChannelDiscussion = ({
     };
   }, [dragging]);
 
+  function handleComposerChange(event: ChangeEvent<HTMLTextAreaElement>) {
+    setMessage(event.target.value);
+    setComposerCursor(event.target.selectionStart ?? event.target.value.length);
+    setDismissedMentionKey(null);
+  }
+
+  function handleComposerSelectionChange(event: SyntheticEvent<HTMLTextAreaElement>) {
+    setComposerCursor(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
+    setDismissedMentionKey(null);
+  }
+
+  function applyMentionSuggestion(agent: MentionableAgent) {
+    if (!composerMentionState) {
+      return;
+    }
+    const before = message.slice(0, composerMentionState.start);
+    const after = message.slice(composerMentionState.end);
+    const suffix = after
+      ? /^[\s，。！？；、：:,.!?;]/.test(after)
+        ? ""
+        : " "
+      : " ";
+    const nextMessage = `${before}${agent.mentionText}${suffix}${after}`;
+    const nextCursor = before.length + agent.mentionText.length + suffix.length;
+    setMessage(nextMessage);
+    setComposerCursor(nextCursor);
+    setActiveMentionIndex(0);
+    setDismissedMentionKey(null);
+    window.requestAnimationFrame(() => {
+      composerRef.current?.focus();
+      composerRef.current?.setSelectionRange(nextCursor, nextCursor);
+    });
+  }
+
   async function handleSend(customMessage?: string, acceptanceItemId?: string | null) {
     const nextMessage = (customMessage ?? message).trim();
     if (!nextMessage || !currentRoom) {
@@ -1286,6 +1445,7 @@ const ChannelDiscussion = ({
     const restoreDraftOnError = !customMessage;
     if (restoreDraftOnError) {
       setMessage("");
+      setComposerCursor(0);
     }
 
     setIsSending(true);
@@ -1335,6 +1495,7 @@ const ChannelDiscussion = ({
     } catch (error) {
       if (restoreDraftOnError) {
         setMessage(nextMessage);
+        setComposerCursor(nextMessage.length);
       }
       toast.error(error instanceof Error ? error.message : "发送失败。");
     } finally {
@@ -1993,6 +2154,31 @@ const ChannelDiscussion = ({
     const nativeEvent = event.nativeEvent as unknown as { isComposing?: boolean };
     if (nativeEvent.isComposing || event.keyCode === 229) {
       return;
+    }
+    if (mentionSuggestionsOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setActiveMentionIndex((current) => (current + 1) % mentionSuggestions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setActiveMentionIndex((current) => (current - 1 + mentionSuggestions.length) % mentionSuggestions.length);
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
+        event.preventDefault();
+        const nextAgent = mentionSuggestions[activeMentionIndex] ?? mentionSuggestions[0];
+        if (nextAgent) {
+          applyMentionSuggestion(nextAgent);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDismissedMentionKey(composerMentionKey);
+        return;
+      }
     }
     if (event.key !== "Enter" || event.shiftKey) {
       return;
@@ -2824,7 +3010,7 @@ const ChannelDiscussion = ({
                   </button>
                 ))}
               </div>
-              <div className="rounded-[24px] border border-border bg-input px-4 py-4">
+              <div className="relative rounded-[24px] border border-border bg-input px-4 py-4">
                 {currentAcceptanceItem ? (
                   <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <Badge
@@ -2836,17 +3022,57 @@ const ChannelDiscussion = ({
                     <span>当前会绑定到讨论项「{currentAcceptanceItem.title}」</span>
                   </div>
                 ) : null}
+                {mentionSuggestionsOpen ? (
+                  <div className="absolute inset-x-4 bottom-full z-20 mb-3 rounded-[20px] border border-border bg-white p-2 shadow-lg">
+                    <div className="px-2 pb-2 text-[11px] text-muted-foreground">选择当前频道成员，支持直接使用中文名 `@`</div>
+                    <div className="space-y-1">
+                      {mentionSuggestions.map((agent, index) => {
+                        const isActive = index === activeMentionIndex;
+                        const isOwnerAgent = agent.agent_id === currentRoom?.owner_agent_id;
+                        return (
+                          <button
+                            key={agent.agent_id}
+                            type="button"
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              applyMentionSuggestion(agent);
+                            }}
+                            className={cn(
+                              "flex w-full items-start justify-between gap-3 rounded-2xl px-3 py-2 text-left transition",
+                              isActive ? "bg-primary/10 text-foreground" : "hover:bg-accent/60"
+                            )}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-medium">{agent.label}</span>
+                                {isOwnerAgent ? <Badge variant="outline">频道主</Badge> : null}
+                                <Badge variant="outline">{agent.mentionText}</Badge>
+                              </div>
+                              <div className="mt-1 text-[11px] leading-5 text-muted-foreground">{agent.description}</div>
+                            </div>
+                            <div className="shrink-0 text-[11px] text-muted-foreground">{agent.name}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
                 <Textarea
+                  ref={composerRef}
                   rows={3}
                   value={message}
-                  onChange={(event) => setMessage(event.target.value)}
+                  onChange={handleComposerChange}
+                  onSelect={handleComposerSelectionChange}
+                  onClick={handleComposerSelectionChange}
+                  onKeyUp={handleComposerSelectionChange}
+                  onBlur={() => setDismissedMentionKey(composerMentionKey)}
                   onKeyDown={handleComposerKeyDown}
-                  placeholder={`直接对 ${currentRoom?.owner_agent_label ?? "频道主"} 说你的创作需求，频道里的 agent 与工具动作也会同步显示在上方。`}
+                  placeholder={`直接对 ${currentRoom?.owner_agent_label ?? "频道主"} 说你的创作需求；输入 @ 可选择当前频道成员，支持中文名提及。`}
                   className="border-0 bg-transparent p-0 shadow-none focus-visible:ring-0"
                 />
                 <div className="mt-4 flex items-center justify-between gap-3">
                   <div className="text-xs text-muted-foreground">
-                    回车发送，Shift + 回车换行。消息会默认写入当前频道的当前讨论项，并保留独立上下文与链路来源。
+                    回车发送，Shift + 回车换行。输入 `@` 可点名当前频道成员，消息会默认写入当前频道的当前讨论项，并保留独立上下文与链路来源。
                   </div>
                   <Button disabled={isSending || !message.trim()} onClick={() => handleSend()}>
                     {isSending ? (

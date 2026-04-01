@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from agentflow import PacketType, format_chain_trace, get_chain_packets
 
@@ -14,6 +15,14 @@ from ..runtime.workspace_factory import NovelRuntime
 class SnapshotBuilder:
     def __init__(self, services: ServiceContainer):
         self.services = services
+
+    def _preferred_agent_mention(self, profile: AgentProfile) -> str:
+        label_token = re.sub(r"\s+", "", profile.label.strip())
+        if label_token:
+            return f"@{label_token}"
+        mention = profile.name.replace("_agent", "")
+        mention = mention.replace("world_spirit", "world").replace("chapter_writer", "chapter")
+        return f"@{mention}"
 
     def _append_unique_chain(self, chain_ids: list[str], chain_id: str | None) -> None:
         if not chain_id:
@@ -522,14 +531,12 @@ class SnapshotBuilder:
         for agent in self.services.agent_registry_service.list_project_agents(project_id):
             if agent.kind == "meta":
                 continue
-            mention = agent.name.replace("_agent", "")
-            mention = mention.replace("world_spirit", "world").replace("chapter_writer", "chapter")
             payload.append(
                 {
                     "name": agent.name,
                     "agent_id": agent.agent_id,
                     "label": agent.label,
-                    "mention": f"@{mention}",
+                    "mention": self._preferred_agent_mention(agent),
                     "description": agent.description,
                     "membership": "member" if agent.agent_id in member_ids else "invitable",
                 }

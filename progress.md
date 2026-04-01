@@ -132,3 +132,10 @@
 - Made room invites idempotent and surfaced `invited/already_member` flags to avoid fake duplicate-success behavior.
 - Updated activity summaries so repeated invites are shown as already-in-room instead of successful new invites.
 - Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `29 passed`.
+
+## 2026-04-01 Mention Suggestions And Chinese Mentions
+- Added composer mention suggestions for current room members; typing `@` now opens a selectable list in the channel composer.
+- Mention insertion now prefers Chinese display labels, so users can directly send mentions like `@ÀúÊ·¹ËÎÊ` instead of only English agent ids.
+- Extended backend mention resolution to support Chinese display labels while keeping English agent-name mentions working.
+- Updated snapshot available mention text to prefer display-name mentions.
+- Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `31 passed`; `npm run build` -> success.

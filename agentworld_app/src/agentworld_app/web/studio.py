@@ -27,7 +27,7 @@ AGENT_ALIASES = {
     "director": "director_agent",
 }
 
-MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_]+)")
+MENTION_PATTERN = re.compile(r"@([^\s@，。！？；、：:（）()【】《》“”\"'‘’,.?!;]+)")
 
 
 class AgentWorldStudio:
@@ -163,8 +163,12 @@ class AgentWorldStudio:
             )
         return next_chain_id
 
-    def _mention_candidates_for_agent(self, agent_name: str) -> list[str]:
-        normalized = agent_name.strip().lower()
+    def _normalize_mention_key(self, value: str) -> str:
+        normalized = re.sub(r"\s+", "", value.strip().lower())
+        return normalized
+
+    def _mention_candidates_for_agent(self, agent_name: str, label: str | None = None) -> list[str]:
+        normalized = self._normalize_mention_key(agent_name)
         if not normalized:
             return []
         variants = [normalized]
@@ -173,6 +177,9 @@ class AgentWorldStudio:
         alias_variant = normalized.replace("world_spirit_agent", "world").replace("chapter_writer_agent", "chapter")
         if alias_variant not in variants:
             variants.append(alias_variant)
+        normalized_label = self._normalize_mention_key(label or "")
+        if normalized_label and normalized_label not in variants:
+            variants.append(normalized_label)
         return variants
 
     def _mention_target_map(
@@ -196,7 +203,7 @@ class AgentWorldStudio:
                 continue
             if not allow_project_agents and profile.agent_id not in member_ids and profile.name not in AGENT_ALIASES.values():
                 continue
-            for candidate in self._mention_candidates_for_agent(profile.name):
+            for candidate in self._mention_candidates_for_agent(profile.name, profile.label):
                 target_map.setdefault(candidate, profile.name)
         return target_map
 
@@ -214,7 +221,7 @@ class AgentWorldStudio:
 
         target_map = self._mention_target_map(project_id, stage, allow_project_agents=allow_project_agents)
         for match in MENTION_PATTERN.finditer(stripped):
-            alias = match.group(1).strip().lower()
+            alias = self._normalize_mention_key(match.group(1))
             target = target_map.get(alias)
             if target is None:
                 continue
