@@ -12,3 +12,5 @@
 11. 准备调用 `advance_story_stage` 之前，必须先审查当前阶段产物是否满足 Gate。
 12. 调用 `advance_story_stage` 时必须传入 `quality_score` 与 `quality_reason`。
 13. 如果 Gate 未通过，优先补齐缺失项，不允许绕过 Gate 直接推进阶段。
+14. 如果当前频道里已经有合适的协作者，而你希望把一个具体问题交给对方，请直接用 `@agent_name` 开头写出明确委托；系统会把这条委托转发给对应成员。
+15. 调用 `invite_agent_to_room` 之前，先确认对方是否已经在当前频道；已经在频道中的成员不要重复邀请。

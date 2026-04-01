@@ -1167,6 +1167,14 @@ class RoomMemberRepository:
     def __init__(self, db: AgentWorldDatabase):
         self.db = db
 
+    def has_member(self, room_id: str, agent_id: str) -> bool:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT 1 FROM room_members WHERE room_id = ? AND agent_id = ? LIMIT 1",
+                (room_id, agent_id),
+            ).fetchone()
+        return row is not None
+
     def add_member(self, room_id: str, agent_id: str, role: str = "member") -> RoomMember:
         joined_at = _now_iso()
         member = RoomMember(

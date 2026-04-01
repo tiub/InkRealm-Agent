@@ -125,3 +125,10 @@
 - Wired `.env` support for `AGENTWORLD_PROMPT_DIR` through `resolve_agent_runtime_config()`.
 - Added regression tests in `agentworld_app/tests/test_prompt_loader.py`.
 - Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `26 passed`.
+
+## 2026-04-01 Mention Routing And Invite Idempotency Fix
+- Fixed channel mention routing so user messages can target room members even when `@agent_name` appears mid-sentence, while preserving the original visible message in conversation.
+- Added owner-to-member relay for leading `@agent_name` assistant replies, so owner delegation messages can continue to the mentioned room member automatically.
+- Made room invites idempotent and surfaced `invited/already_member` flags to avoid fake duplicate-success behavior.
+- Updated activity summaries so repeated invites are shown as already-in-room instead of successful new invites.
+- Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `29 passed`.

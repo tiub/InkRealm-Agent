@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional
 
 from agentflow.id_generator import IDGenerator
@@ -118,15 +119,28 @@ class RoomService:
             if agent.agent_id not in member_ids and agent.kind != "meta"
         ]
 
-    def invite_agent(self, project_id: str, stage: str, agent_id: str, role: str = "member") -> AgentProfile:
+    def invite_agent(self, project_id: str, stage: str, agent_id: str, role: str = "member") -> "RoomInviteResult":
         room = self.get_room_by_stage(project_id, stage)
         if room is None:
             raise ValueError(f"Unknown room stage: {stage}")
         agent = self.agents.get_agent(agent_id)
         if agent is None or agent.project_id != project_id:
             raise ValueError(f"Unknown agent_id for project: {agent_id}")
+        already_member = self.room_members.has_member(room.room_id, agent_id)
         self.room_members.add_member(room.room_id, agent_id, role=role)
-        return agent
+        return RoomInviteResult(agent=agent, room=room, role=role, added=not already_member)
+
+
+@dataclass
+class RoomInviteResult:
+    agent: AgentProfile
+    room: Room
+    role: str
+    added: bool
+
+    @property
+    def already_member(self) -> bool:
+        return not self.added
 
 
 class WorkflowStateService:
@@ -190,6 +204,7 @@ class RoomThreadService:
 __all__ = [
     "ROOM_STAGE_ORDER",
     "SYSTEM_ROOM_SORT_ORDER",
+    "RoomInviteResult",
     "RoomService",
     "RoomThreadService",
     "WorkflowStateService",

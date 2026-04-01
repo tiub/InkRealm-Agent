@@ -113,9 +113,11 @@ class AgentRegistryService:
                 "specialties": specialties,
                 "created_agents": [],
                 "invited_agents": [],
+                "already_member_agents": [],
             }
         created_agents: list[AgentProfile] = []
         invited_agents: list[AgentProfile] = []
+        already_member_agents: list[AgentProfile] = []
         for specialty in specialties:
             spec = SPECIALIST_LIBRARY.get(specialty)
             if spec is None:
@@ -140,7 +142,11 @@ class AgentRegistryService:
                 )
                 created_agents.append(existing)
             try:
-                invited_agents.append(room_service.invite_agent(project_id, room_stage, existing.agent_id))
+                invite_result = room_service.invite_agent(project_id, room_stage, existing.agent_id)
+                if invite_result.added:
+                    invited_agents.append(invite_result.agent)
+                else:
+                    already_member_agents.append(invite_result.agent)
             except ValueError:
                 continue
         return {
@@ -149,6 +155,7 @@ class AgentRegistryService:
             "specialties": specialties,
             "created_agents": [agent.to_dict() for agent in created_agents],
             "invited_agents": [agent.to_dict() for agent in invited_agents],
+            "already_member_agents": [agent.to_dict() for agent in already_member_agents],
         }
 
 

@@ -151,6 +151,9 @@ class SnapshotBuilder:
         return ""
 
     def _display_content(self, packet) -> str:
+        display_override = packet.get_metadata("display_content")
+        if isinstance(display_override, str) and display_override.strip():
+            return display_override.strip()
         content = str(packet.content)
         if str(packet.sender_id) in {"user", "user_proxy_agent"}:
             return self._strip_internal_context(content)
@@ -229,15 +232,21 @@ class SnapshotBuilder:
             agent = content.get("agent")
             if isinstance(agent, dict):
                 label = str(agent.get("label") or agent.get("name") or "协作者").strip()
+                if content.get("already_member") or content.get("invited") is False:
+                    return f"协作者已在当前频道：{label}"
                 return f"已邀请协作者：{label}"
             return "已邀请协作者"
 
         if tool_name == "ensure_specialist_agent":
             created = len(content.get("created_agents") or [])
             invited = len(content.get("invited_agents") or [])
-            if created == 0 and invited == 0:
+            already_member = len(content.get("already_member_agents") or [])
+            if created == 0 and invited == 0 and already_member == 0:
                 return "协作评估：当前不需要新增协作者"
-            return f"协作评估：新增 {created} 位，邀请 {invited} 位"
+            if created == 0 and invited == 0 and already_member > 0:
+                return f"协作评估：{already_member} 位已在当前频道，无需重复邀请"
+            suffix = f"，已在频道 {already_member} 位" if already_member else ""
+            return f"协作评估：新增 {created} 位，邀请 {invited} 位{suffix}"
 
         if tool_name == "advance_story_stage":
             from_stage = str(content.get("from_stage") or "").strip()
@@ -302,6 +311,8 @@ class SnapshotBuilder:
     ) -> list[dict]:
         items: list[dict] = []
         for packet in self._iter_snapshot_packets(runtime, chain_ids):
+            if packet.get_metadata("hidden_from_snapshot"):
+                continue
             if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
                 continue
             if packet.get_metadata("rollover_summary") or packet.get_metadata("rollover_handoff"):
@@ -384,6 +395,8 @@ class SnapshotBuilder:
     ) -> list[dict]:
         items: list[dict] = []
         for packet in self._iter_snapshot_packets(runtime, chain_ids):
+            if packet.get_metadata("hidden_from_snapshot"):
+                continue
             if packet.type == PacketType.STREAM:
                 continue
             if isinstance(packet.content, dict) and packet.content.get("mode") == "all":

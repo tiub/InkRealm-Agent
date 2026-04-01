@@ -11,7 +11,7 @@ from typing import Callable, Optional
 
 from agentflow import PacketType, get_chain_packets
 
-from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_reply
+from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_packet, wait_for_next_normal_reply
 from ..config import AppConfig
 from ..domain.workflow import WorkflowState, room_gate_summary, workflow_room_stage, workflow_stage_rank
 from ..runtime.agents import resolve_agent_runtime_config
@@ -26,6 +26,8 @@ AGENT_ALIASES = {
     "chapter": "chapter_writer_agent",
     "director": "director_agent",
 }
+
+MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_]+)")
 
 
 class AgentWorldStudio:
@@ -161,13 +163,66 @@ class AgentWorldStudio:
             )
         return next_chain_id
 
-    def _parse_explicit_target(self, message: str) -> tuple[str | None, str]:
+    def _mention_candidates_for_agent(self, agent_name: str) -> list[str]:
+        normalized = agent_name.strip().lower()
+        if not normalized:
+            return []
+        variants = [normalized]
+        if normalized.endswith("_agent"):
+            variants.append(normalized[: -len("_agent")])
+        alias_variant = normalized.replace("world_spirit_agent", "world").replace("chapter_writer_agent", "chapter")
+        if alias_variant not in variants:
+            variants.append(alias_variant)
+        return variants
+
+    def _mention_target_map(
+        self,
+        project_id: str,
+        stage: str,
+        *,
+        allow_project_agents: bool,
+    ) -> dict[str, str]:
+        target_map = dict(AGENT_ALIASES)
+        room = self.backend.services.room_service.get_room_by_stage(project_id, stage)
+        member_ids: set[str] = set()
+        if room is not None:
+            member_ids = {
+                profile.agent_id
+                for profile in self.backend.services.room_service.list_room_members(room.room_id)
+            }
+
+        for profile in self.backend.services.agent_registry_service.list_project_agents(project_id):
+            if profile.kind == "meta":
+                continue
+            if not allow_project_agents and profile.agent_id not in member_ids and profile.name not in AGENT_ALIASES.values():
+                continue
+            for candidate in self._mention_candidates_for_agent(profile.name):
+                target_map.setdefault(candidate, profile.name)
+        return target_map
+
+    def _resolve_target_mention(
+        self,
+        project_id: str,
+        stage: str,
+        message: str,
+        *,
+        allow_project_agents: bool,
+    ) -> tuple[str | None, str, str]:
         stripped = message.strip()
-        if not stripped.startswith("@"):
-            return None, stripped
-        head, _, tail = stripped.partition(" ")
-        alias = head[1:].strip().lower()
-        return AGENT_ALIASES.get(alias), tail.strip()
+        if not stripped:
+            return None, "", ""
+
+        target_map = self._mention_target_map(project_id, stage, allow_project_agents=allow_project_agents)
+        for match in MENTION_PATTERN.finditer(stripped):
+            alias = match.group(1).strip().lower()
+            target = target_map.get(alias)
+            if target is None:
+                continue
+            dispatch_message = f"{stripped[:match.start()]} {stripped[match.end():]}".strip()
+            dispatch_message = re.sub(r"\s+", " ", dispatch_message)
+            return target, dispatch_message or stripped, stripped
+
+        return None, stripped, stripped
 
     def _owner_for_stage(self, project_id: str, stage: str) -> str:
         room = self.backend.services.room_service.get_room_by_stage(project_id, stage)
@@ -243,6 +298,8 @@ class AgentWorldStudio:
         content: str,
         target_processor: str,
         acceptance_item_id: str | None = None,
+        display_content: str | None = None,
+        hidden_from_snapshot: bool = False,
     ) -> None:
         from agentflow import InfoPacket
 
@@ -258,7 +315,69 @@ class AgentWorldStudio:
         packet.add_metadata("target_processor", target_processor)
         if acceptance_item_id:
             packet.add_metadata("acceptance_item_id", acceptance_item_id)
+        if display_content is not None:
+            packet.add_metadata("display_content", display_content)
+        if hidden_from_snapshot:
+            packet.add_metadata("hidden_from_snapshot", True)
         runtime.workspace.input(packet)
+
+    def _follow_agent_mentions(
+        self,
+        *,
+        session: ProjectSession,
+        project_id: str,
+        stage: str,
+        chain_id: str,
+        initial_packet,
+        initial_target: str,
+        timeout: float,
+        acceptance_item_id: str | None,
+    ):
+        current_packet = initial_packet
+        current_target = initial_target
+        visited_targets = {initial_target}
+
+        for _ in range(3):
+            agent_message = str(current_packet.content).strip()
+            if not agent_message.startswith("@"):
+                break
+            relay_target, relay_message, _ = self._resolve_target_mention(
+                project_id,
+                stage,
+                agent_message,
+                allow_project_agents=False,
+            )
+            if relay_target is None or relay_target == current_target or relay_target in visited_targets:
+                break
+
+            previous_count = count_normal_packets(session.runtime, chain_id, [relay_target])
+            relay_request = self._build_internal_message(
+                project_id,
+                stage,
+                relay_message,
+                acceptance_item_id=acceptance_item_id,
+            )
+            self._dispatch_request(
+                session.runtime,
+                chain_id=chain_id,
+                sender_id=current_target,
+                content=relay_request,
+                target_processor=relay_target,
+                acceptance_item_id=acceptance_item_id,
+                hidden_from_snapshot=True,
+            )
+            current_packet = wait_for_next_normal_packet(
+                session.runtime,
+                chain_id=chain_id,
+                previous_count=previous_count,
+                timeout=timeout,
+                sender_prefixes=[relay_target],
+                max_total_timeout=max(timeout * 2, timeout + 20.0),
+            )
+            current_target = relay_target
+            visited_targets.add(relay_target)
+
+        return current_packet
 
     def _extract_stage_advance(self, runtime: NovelRuntime, chain_id: str, previous_packet_ids: set[str]) -> dict | None:
         for packet in get_chain_packets(runtime.workspace, chain_id):
@@ -319,7 +438,12 @@ class AgentWorldStudio:
         session = self._get_or_create_session(project_id)
         stage = self._resolve_room_stage(project_id, room_stage)
         active_chain_id = self._resolve_chain(project_id, stage, chain_id)
-        explicit_target, cleaned_message = self._parse_explicit_target(message)
+        explicit_target, cleaned_message, display_message = self._resolve_target_mention(
+            project_id,
+            stage,
+            message,
+            allow_project_agents=True,
+        )
         target_processor = explicit_target or self._owner_for_stage(project_id, stage)
         resolved_acceptance_item = self._resolve_acceptance_item(project_id, stage, acceptance_item_id=acceptance_item_id)
         resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
@@ -328,7 +452,7 @@ class AgentWorldStudio:
         request_message = self._build_internal_message(
             project_id,
             stage,
-            cleaned_message or message,
+            cleaned_message or display_message,
             acceptance_item_id=resolved_acceptance_item_id,
         )
         previous_count = count_normal_packets(session.runtime, active_chain_id, [target_processor])
@@ -340,8 +464,9 @@ class AgentWorldStudio:
             content=request_message,
             target_processor=target_processor,
             acceptance_item_id=resolved_acceptance_item_id,
+            display_content=display_message or message.strip(),
         )
-        reply = wait_for_next_normal_reply(
+        reply_packet = wait_for_next_normal_packet(
             session.runtime,
             chain_id=active_chain_id,
             previous_count=previous_count,
@@ -349,6 +474,17 @@ class AgentWorldStudio:
             sender_prefixes=[target_processor],
             max_total_timeout=max(timeout * 2, timeout + 20.0),
         )
+        reply_packet = self._follow_agent_mentions(
+            session=session,
+            project_id=project_id,
+            stage=stage,
+            chain_id=active_chain_id,
+            initial_packet=reply_packet,
+            initial_target=target_processor,
+            timeout=timeout,
+            acceptance_item_id=resolved_acceptance_item_id,
+        )
+        reply = str(reply_packet.content)
         active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id)
         stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
@@ -1250,12 +1386,18 @@ class AgentWorldStudio:
         return {"deleted": True, "item_id": item_id, "snapshot": self.get_snapshot(project_id, room_stage=room_stage)}
 
     def invite_agent_to_room(self, project_id: str, stage: str, agent_id: str) -> dict:
-        agent = self.backend.services.room_service.invite_agent(project_id, stage, agent_id)
+        invite_result = self.backend.services.room_service.invite_agent(project_id, stage, agent_id)
         with self._lock:
             if project_id in self._sessions:
                 session = self._sessions.pop(project_id)
                 session.runtime.workspace.close()
-        return {"agent": agent.to_dict(), "stage": stage, "snapshot": self.get_snapshot(project_id)}
+        return {
+            "agent": invite_result.agent.to_dict(),
+            "stage": stage,
+            "invited": invite_result.added,
+            "already_member": invite_result.already_member,
+            "snapshot": self.get_snapshot(project_id),
+        }
 
     def create_agent(
         self,

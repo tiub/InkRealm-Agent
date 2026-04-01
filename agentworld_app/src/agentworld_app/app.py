@@ -159,14 +159,14 @@ def count_normal_packets(
     )
 
 
-def wait_for_next_normal_reply(
+def wait_for_next_normal_packet(
     runtime: NovelRuntime,
     chain_id: str,
     previous_count: int,
     timeout: float = 20.0,
     sender_prefixes: Optional[Iterable[str]] = None,
     max_total_timeout: Optional[float] = None,
-) -> str:
+):
     idle_timeout = max(timeout, 1.0)
     absolute_timeout = max_total_timeout if max_total_timeout is not None else max(idle_timeout * 3, idle_timeout + 30.0)
     idle_deadline = time.time() + idle_timeout
@@ -186,7 +186,7 @@ def wait_for_next_normal_reply(
             if _is_visible_normal(packet) and _matches_sender(packet, sender_prefixes)
         ]
         if len(normals) > previous_count:
-            return str(normals[-1].content)
+            return normals[-1]
 
         current_last_id = chain_packets[-1].id if chain_packets else None
         if current_last_id != last_packet_id:
@@ -196,3 +196,23 @@ def wait_for_next_normal_reply(
         time.sleep(0.1)
 
     raise TimeoutError("Timed out waiting for a normal reply.")
+
+
+def wait_for_next_normal_reply(
+    runtime: NovelRuntime,
+    chain_id: str,
+    previous_count: int,
+    timeout: float = 20.0,
+    sender_prefixes: Optional[Iterable[str]] = None,
+    max_total_timeout: Optional[float] = None,
+) -> str:
+    return str(
+        wait_for_next_normal_packet(
+            runtime,
+            chain_id,
+            previous_count,
+            timeout=timeout,
+            sender_prefixes=sender_prefixes,
+            max_total_timeout=max_total_timeout,
+        ).content
+    )

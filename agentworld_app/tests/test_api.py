@@ -43,11 +43,50 @@ def fake_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
     return FakeAgentLLM(agent_name)
 
 
+class ScriptedAgentLLM(BaseLLM):
+    def __init__(self, agent_name: str, scripted_responses: dict[str, str]):
+        super().__init__(model=f"scripted-{agent_name}")
+        self.agent_name = agent_name
+        self.scripted_responses = scripted_responses
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        scripted = self.scripted_responses.get(self.agent_name)
+        if scripted is not None:
+            return LLMResponse(content=scripted, finish_reason="stop")
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def build_scripted_llm_factory(scripted_responses: dict[str, str]):
+    def factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+        return ScriptedAgentLLM(agent_name, scripted_responses)
+
+    return factory
+
+
 def build_live_test_app(tmp_path: Path):
     return create_app(
         AppConfig.from_data_dir(
             tmp_path / "agentworld-data",
             llm_factory=fake_llm_factory,
+        )
+    )
+
+
+def build_scripted_test_app(tmp_path: Path, scripted_responses: dict[str, str]):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=build_scripted_llm_factory(scripted_responses),
         )
     )
 
@@ -727,6 +766,152 @@ def test_chat_with_previous_chain_id_keeps_current_room_chain(tmp_path: Path):
         updated_thread = studio.backend.services.room_thread_service.get_by_stage(project_id, "stage1_world")
         assert updated_thread is not None
         assert updated_thread.current_chain_id == current_chain_id
+
+
+def test_chat_can_route_mid_sentence_mentions_to_room_member_and_preserve_user_message(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "historical_consultant_agent",
+                "label": "历史顾问",
+                "description": "负责历史资料校验与制度考据。",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+        assert invited.json()["invited"] is True
+
+        original_message = "历史顾问有哪些工具可调用？ @historical_consultant_agent"
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": original_message,
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"].startswith("[historical_consultant_agent]")
+        user_messages = [
+            item["content"]
+            for item in payload["snapshot"]["conversation"]
+            if item["role"] == "user"
+        ]
+        assert original_message in user_messages
+
+
+def test_owner_leading_mention_is_relayed_to_existing_room_member(tmp_path: Path):
+    app = build_scripted_test_app(
+        tmp_path,
+        {
+            "world_spirit_agent": "@historical_consultant_agent 请列出你当前可调用的工具，并说明你会先查什么。",
+            "historical_consultant_agent": "我是历史顾问，当前会先查询设定、角色和历史记录，再给出可执行建议。",
+        },
+    )
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "historical_consultant_agent",
+                "label": "历史顾问",
+                "description": "负责历史资料校验与制度考据。",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+        assert invited.json()["invited"] is True
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请让历史顾问说明一下他现在能做什么。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"] == "我是历史顾问，当前会先查询设定、角色和历史记录，再给出可执行建议。"
+        assistant_messages = [
+            item["content"]
+            for item in payload["snapshot"]["conversation"]
+            if item["role"] == "assistant"
+        ]
+        assert "@historical_consultant_agent 请列出你当前可调用的工具，并说明你会先查什么。" in assistant_messages
+        assert assistant_messages.count("@historical_consultant_agent 请列出你当前可调用的工具，并说明你会先查什么。") == 1
+
+
+def test_duplicate_room_invite_is_idempotent(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "historical_consultant_agent",
+                "label": "历史顾问",
+                "description": "负责历史资料校验与制度考据。",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        first_invite = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert first_invite.status_code == 200
+        assert first_invite.json()["invited"] is True
+        assert first_invite.json()["already_member"] is False
+
+        second_invite = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert second_invite.status_code == 200
+        second_payload = second_invite.json()
+        assert second_payload["invited"] is False
+        assert second_payload["already_member"] is True
+
+        members = [
+            agent
+            for agent in second_payload["snapshot"]["room_members"]
+            if agent["name"] == "historical_consultant_agent"
+        ]
+        assert len(members) == 1
 
 
 def test_snapshot_hides_user_proxy_planning_reply_but_keeps_actual_user_proxy_message(tmp_path: Path):

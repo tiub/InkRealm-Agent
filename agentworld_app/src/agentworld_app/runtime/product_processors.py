@@ -705,7 +705,13 @@ class CreateProjectAgentProcessor(Processor):
         room_stage = args.get("room_stage")
         invited = None
         if room_stage:
-            invited = self.services.room_service.invite_agent(self.project_id, str(room_stage), agent.agent_id).to_dict()
+            invite_result = self.services.room_service.invite_agent(self.project_id, str(room_stage), agent.agent_id)
+            invited = {
+                "agent": invite_result.agent.to_dict(),
+                "room_stage": str(room_stage),
+                "invited": invite_result.added,
+                "already_member": invite_result.already_member,
+            }
         return packet.create_child(
             sender_id=self.sender_id,
             content={
@@ -747,7 +753,7 @@ class InviteAgentToRoomProcessor(Processor):
         if not agent_id:
             raise ValueError("invite_agent_to_room requires agent_id or agent_name.")
 
-        invited = self.services.room_service.invite_agent(
+        invite_result = self.services.room_service.invite_agent(
             project_id=self.project_id,
             stage=str(args["room_stage"]),
             agent_id=str(agent_id),
@@ -755,7 +761,12 @@ class InviteAgentToRoomProcessor(Processor):
         )
         return packet.create_child(
             sender_id=self.sender_id,
-            content={"agent": invited.to_dict(), "room_stage": str(args["room_stage"])},
+            content={
+                "agent": invite_result.agent.to_dict(),
+                "room_stage": str(args["room_stage"]),
+                "invited": invite_result.added,
+                "already_member": invite_result.already_member,
+            },
             packet_type=PacketType.RESPONSE,
         )
 
