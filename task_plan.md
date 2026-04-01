@@ -153,3 +153,15 @@
 ## 备注
 - 文档写入后立即进入阶段 2 与阶段 3 的第一批实现。
 - 每完成一批代码改动，都要同步更新 `progress.md` 与阶段状态。
+## 2026-04-01 Addendum: Runtime Rollback Tools
+- Stage 4 remains `in_progress`, but the runtime tool surface is now wired end to end.
+- Completed in this slice:
+- Added runtime owner tools for `create_rollback_request` and `resolve_rollback_request`.
+- Registered both processors in the shared runtime workspace and owner tool target sets.
+- Added activity-summary rendering for the new rollback tool responses in snapshot building.
+- Added real chat-flow regression tests proving owners can create and resolve rollback requests through tool calls.
+- Stage 6 regression coverage should still be treated as `in_progress`, but rollback runtime-tool coverage is now included in the passing backend suite.
+- Remaining likely next steps:
+- Decide whether to add prompt guidance for when owners should prefer rollback tools over plain discussion text.
+- Decide whether to fix automatic `acceptance_item_id` metadata propagation into tool packets, instead of relying on the agent to pass the id explicitly from context.
+- Decide whether frontend UI should surface rollback tool activity more explicitly than the current snapshot summary.

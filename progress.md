@@ -210,3 +210,24 @@
 ### Notes
 - This closes the first practical “review passed -> owner completes item -> rollback auto-resolves -> focus returns downstream” loop.
 - The remaining open design choice is whether rollback creation and resolution should also be surfaced as first-class runtime tools, instead of staying primarily on the web/API side.
+## 2026-04-01 Stage 4 Follow-up: Runtime Rollback Tools
+
+### Completed
+- Extended `agentworld_app/src/agentworld_app/runtime/agents.py` so owner runtime permissions now include `create_rollback_request` and `resolve_rollback_request`.
+- Added `CreateRollbackRequestProcessor` and `ResolveRollbackRequestProcessor` in `agentworld_app/src/agentworld_app/runtime/product_processors.py`.
+- Wired the new rollback processors into `agentworld_app/src/agentworld_app/runtime/workspace_factory.py` shared processor registration and owner call-target registration.
+- Added activity summaries for rollback tool responses in `agentworld_app/src/agentworld_app/web/snapshot_builder.py`.
+- Added chat-flow regression coverage in `agentworld_app/tests/test_api.py` for:
+- owner creates a hard rollback request via runtime tool call
+- owner resolves a rollback request via runtime tool call
+- Cleaned the new rollback tool schema text in `agentworld_app/src/agentworld_app/runtime/product_processors.py` to keep it ASCII-safe.
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "rollback" -q` -> `5 passed`
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `33 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `40 passed`
+
+### Notes
+- The new runtime-tool flow is working end to end through real owner chat requests, not just direct API endpoints.
+- The current tool-call path does not appear to auto-propagate `acceptance_item_id` metadata into tool packets reliably, so the regression test uses the id exposed in the owner context and passes it explicitly in the tool call.
+- That metadata propagation gap is now a clear follow-up item rather than an unknown.

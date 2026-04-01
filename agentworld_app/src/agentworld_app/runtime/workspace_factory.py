@@ -21,6 +21,7 @@ from .product_processors import (
     AdvanceStoryStageProcessor,
     ApproveCanonProcessor,
     CompleteAcceptanceItemProcessor,
+    CreateRollbackRequestProcessor,
     CreateProjectAgentProcessor,
     EnsureSpecialistAgentProcessor,
     InviteAgentToRoomProcessor,
@@ -35,6 +36,7 @@ from .product_processors import (
     QueryForeshadowsProcessor,
     ReviewAcceptanceResultProcessor,
     ResolveForeshadowProcessor,
+    ResolveRollbackRequestProcessor,
     ReviewProjectAgentProcessor,
     ReviewStoryStateProcessor,
     SaveAcceptanceResultProcessor,
@@ -84,6 +86,8 @@ def build_runtime(
     save_acceptance_result = SaveAcceptanceResultProcessor(services=services, project_id=project.project_id)
     review_acceptance_result = ReviewAcceptanceResultProcessor(services=services, project_id=project.project_id)
     complete_acceptance_item = CompleteAcceptanceItemProcessor(services=services, project_id=project.project_id)
+    create_rollback_request = CreateRollbackRequestProcessor(services=services, project_id=project.project_id)
+    resolve_rollback_request = ResolveRollbackRequestProcessor(services=services, project_id=project.project_id)
     load_latest_artifact = LoadLatestArtifactProcessor(services=services, project_id=project.project_id)
     summarize_project_state = SummarizeProjectStateProcessor(services=services, project_id=project.project_id)
     upsert_character_profile = UpsertCharacterProfileProcessor(services=services, project_id=project.project_id)
@@ -113,6 +117,8 @@ def build_runtime(
         save_acceptance_result,
         review_acceptance_result,
         complete_acceptance_item,
+        create_rollback_request,
+        resolve_rollback_request,
         load_latest_artifact,
         summarize_project_state,
         upsert_character_profile,
@@ -159,6 +165,8 @@ def build_runtime(
     owner_targets = specialist_targets + [
         review_acceptance_result,
         complete_acceptance_item,
+        create_rollback_request,
+        resolve_rollback_request,
         publish_canon,
         approve_canon,
         publish_foreshadow,

@@ -246,6 +246,118 @@ def build_complete_rollback_item_test_app(tmp_path: Path):
     )
 
 
+class CreateRollbackRequestLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"create-rollback-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "director_agent":
+            if "[Tool Result] create_rollback_request" in last_message:
+                return LLMResponse(content="Rollback request created. Resume upstream fixes first.", finish_reason="stop")
+            acceptance_item_match = re.search(r"acceptance_item_id=([A-Za-z0-9_-]+)", last_message)
+            acceptance_item_id = acceptance_item_match.group(1) if acceptance_item_match else None
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall(
+                        id="create-rollback-1",
+                        name="create_rollback_request",
+                        arguments={
+                            "source_room_stage": "stage3_director",
+                            "target_room_stage": "stage1_world",
+                            "severity": "hard",
+                            "reason": "The upstream world rule is still missing.",
+                            "expected_fix": "Document the missing world rule before downstream work continues.",
+                            "source_acceptance_item_id": acceptance_item_id,
+                        },
+                    )
+                ],
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def create_rollback_request_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return CreateRollbackRequestLLM(agent_name)
+
+
+class ResolveRollbackRequestLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"resolve-rollback-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "world_spirit_agent":
+            if "[Tool Result] resolve_rollback_request" in last_message:
+                return LLMResponse(content="Rollback resolved. Downstream work can continue.", finish_reason="stop")
+            rollback_match = re.search(r"rollback_id=([A-Za-z0-9_-]+)", last_message)
+            rollback_id = rollback_match.group(1) if rollback_match else None
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall(
+                        id="resolve-rollback-1",
+                        name="resolve_rollback_request",
+                        arguments={
+                            "rollback_id": rollback_id,
+                            "resolution_note": "The upstream fix has been accepted.",
+                        }
+                        if rollback_id
+                        else {},
+                    )
+                ],
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def resolve_rollback_request_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return ResolveRollbackRequestLLM(agent_name)
+
+
+def build_create_rollback_request_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=create_rollback_request_llm_factory,
+        )
+    )
+
+
+def build_resolve_rollback_request_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=resolve_rollback_request_llm_factory,
+        )
+    )
+
+
 def create_project(client: TestClient) -> dict:
     response = client.post(
         "/api/projects",
@@ -1762,6 +1874,132 @@ def test_completing_rollback_item_via_tool_call_auto_resolves_and_returns_focus_
             item
             for item in payload["snapshot"]["acceptance_items_by_room"]["stage1_world"]
             if item["item_id"] == rollback_item_id
+        ]
+        assert len(rollback_items) == 1
+        assert rollback_items[0]["status"] == "archived"
+
+
+def test_creating_rollback_request_via_tool_call_links_current_acceptance_item_and_refocuses_upstream(tmp_path: Path):
+    app = build_create_rollback_request_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_item = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage3_director",
+                "title": "Director found an upstream gap",
+                "supplemental_content": "A required world rule is still missing.",
+                "expected_result": "Send the issue back to stage1_world.",
+                "discussion_direction": "Block downstream work until the world rule is explicit.",
+                "acceptance_criteria": ["The world rule is documented upstream."],
+            },
+        )
+        assert created_item.status_code == 200
+        source_item_id = created_item.json()["item"]["item_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Please create a hard rollback request for the missing world rule.",
+                "chain_id": chain_id,
+                "room_stage": "stage3_director",
+                "acceptance_item_id": source_item_id,
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"] == "Rollback request created. Resume upstream fixes first."
+        assert payload["snapshot"]["current_room"]["stage"] == "stage1_world"
+        assert payload["snapshot"]["rollback_summary"]["open_hard"] == 1
+        assert payload["snapshot"]["workflow"]["rollback_summary"]["blocking_target_room_stage"] == "stage1_world"
+
+        rollback_requests = payload["snapshot"]["rollback_requests"]
+        assert len(rollback_requests) == 1
+        rollback_request = rollback_requests[0]
+        assert rollback_request["status"] == "open"
+        assert rollback_request["severity"] == "hard"
+        assert rollback_request["source_room_stage"] == "stage3_director"
+        assert rollback_request["target_room_stage"] == "stage1_world"
+        assert rollback_request["source_acceptance_item_id"] == source_item_id
+        assert rollback_request["target_acceptance_item_id"]
+
+        rollback_items = [
+            item
+            for item in payload["snapshot"]["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == rollback_request["target_acceptance_item_id"]
+        ]
+        assert len(rollback_items) == 1
+        assert rollback_items[0]["source_type"] == "rollback"
+        assert rollback_items[0]["status"] == "pending"
+
+
+def test_resolving_rollback_request_via_tool_call_resumes_source_room(tmp_path: Path):
+    app = build_resolve_rollback_request_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_item = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage3_director",
+                "title": "Director found another upstream gap",
+                "supplemental_content": "The world-stage requirement is incomplete.",
+                "expected_result": "Close the rollback after upstream acceptance.",
+                "discussion_direction": "Return to stage3_director after the rollback is resolved.",
+                "acceptance_criteria": ["The upstream rule is accepted and the rollback is closed."],
+            },
+        )
+        assert created_item.status_code == 200
+        source_item_id = created_item.json()["item"]["item_id"]
+
+        created_rollback = client.post(
+            f"/api/projects/{project_id}/rollback-requests",
+            json={
+                "source_room_stage": "stage3_director",
+                "target_room_stage": "stage1_world",
+                "severity": "hard",
+                "reason": "The upstream world rule is still incomplete.",
+                "expected_fix": "Document the missing world rule.",
+                "source_acceptance_item_id": source_item_id,
+            },
+        )
+        assert created_rollback.status_code == 200
+        rollback_request = created_rollback.json()["rollback_request"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": f"Please resolve rollback_id={rollback_request['rollback_id']} after the accepted upstream fix.",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"] == "Rollback resolved. Downstream work can continue."
+        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+        assert payload["snapshot"]["rollback_summary"]["open_hard"] == 0
+        assert payload["snapshot"]["workflow"]["rollback_summary"]["blocking_target_room_stage"] is None
+
+        rollback_requests = payload["snapshot"]["rollback_requests"]
+        assert len(rollback_requests) == 1
+        assert rollback_requests[0]["rollback_id"] == rollback_request["rollback_id"]
+        assert rollback_requests[0]["status"] == "resolved"
+        assert rollback_requests[0]["resolution_note"] == "The upstream fix has been accepted."
+
+        rollback_items = [
+            item
+            for item in payload["snapshot"]["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == rollback_request["target_acceptance_item_id"]
         ]
         assert len(rollback_items) == 1
         assert rollback_items[0]["status"] == "archived"

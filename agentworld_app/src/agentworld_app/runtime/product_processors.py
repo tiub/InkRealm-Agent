@@ -303,6 +303,98 @@ class CompleteAcceptanceItemProcessor(Processor):
         )
 
 
+class CreateRollbackRequestProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "create_rollback_request"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Create a structured rollback request when a downstream room needs to send work back upstream.",
+            {
+                "source_room_stage": {"type": "string", "description": "The downstream room stage discovering the gap."},
+                "target_room_stage": {"type": "string", "description": "The upstream room stage that must fix it."},
+                "severity": {"type": "string", "description": "soft or hard. Hard blocks downstream progression."},
+                "reason": {"type": "string", "description": "Why the rollback is needed."},
+                "expected_fix": {"type": "string", "description": "What the upstream room should fill in or clarify."},
+                "source_acceptance_item_id": {
+                    "type": "string",
+                    "description": "Optional source acceptance item id. Defaults to the current discussion item when available.",
+                },
+                "target_acceptance_item_id": {
+                    "type": "string",
+                    "description": "Optional existing target acceptance item to reuse instead of creating a new rollback item.",
+                },
+                "source_chain_id": {"type": "string", "description": "Optional source chain id. Defaults to the current chain."},
+                "source_packet_id": {"type": "string", "description": "Optional source packet id. Defaults to the current packet."},
+            },
+            required=["source_room_stage", "target_room_stage", "severity", "reason"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        request = self.services.rollback_request_service.create_request(
+            project_id=self.project_id,
+            source_room_stage=str(args["source_room_stage"]),
+            target_room_stage=str(args["target_room_stage"]),
+            severity=str(args["severity"]),
+            reason=str(args["reason"]),
+            expected_fix=str(args.get("expected_fix") or ""),
+            source_acceptance_item_id=(
+                str(args["source_acceptance_item_id"])
+                if args.get("source_acceptance_item_id")
+                else str(packet.get_metadata("acceptance_item_id"))
+                if packet.get_metadata("acceptance_item_id")
+                else None
+            ),
+            target_acceptance_item_id=str(args["target_acceptance_item_id"]) if args.get("target_acceptance_item_id") else None,
+            source_chain_id=str(args["source_chain_id"]) if args.get("source_chain_id") else packet.chain_id,
+            source_packet_id=str(args["source_packet_id"]) if args.get("source_packet_id") else packet.id,
+        )
+        payload = request.to_dict()
+        if request.severity == "hard":
+            payload["active_room_stage"] = request.target_room_stage
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content=payload,
+            packet_type=PacketType.RESPONSE,
+        )
+
+
+class ResolveRollbackRequestProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "resolve_rollback_request"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Resolve an existing rollback request after the upstream fix is accepted.",
+            {
+                "rollback_id": {"type": "string", "description": "Rollback request id."},
+                "resolution_note": {"type": "string", "description": "Optional resolution summary."},
+            },
+            required=["rollback_id"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        request = self.services.rollback_request_service.resolve_request(
+            str(args["rollback_id"]),
+            resolution_note=str(args.get("resolution_note") or ""),
+        )
+        payload = request.to_dict()
+        payload["active_room_stage"] = self.services.rollback_request_service.focus_room_stage(self.project_id) or request.source_room_stage
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content=payload,
+            packet_type=PacketType.RESPONSE,
+        )
+
+
 class UpsertCharacterProfileProcessor(Processor):
     def __init__(self, services: ServiceContainer, project_id: str, name: str = "upsert_character_profile"):
         super().__init__(name)

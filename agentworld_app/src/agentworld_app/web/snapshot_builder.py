@@ -272,6 +272,23 @@ class SnapshotBuilder:
             suffix = f"，已在频道 {already_member} 位" if already_member else ""
             return f"协作评估：新增 {created} 位，邀请 {invited} 位{suffix}"
 
+        if tool_name == "create_rollback_request":
+            severity = str(content.get("severity") or "soft").strip().lower()
+            source_stage = str(content.get("source_room_stage") or "").strip()
+            target_stage = str(content.get("target_room_stage") or "").strip()
+            reason = self._truncate_text(str(content.get("reason") or "").strip(), 80)
+            prefix = "Hard rollback" if severity == "hard" else "Soft rollback"
+            if source_stage and target_stage:
+                return f"{prefix}: {source_stage} -> {target_stage}{f' ({reason})' if reason else ''}"
+            return f"{prefix} created{f': {reason}' if reason else ''}"
+
+        if tool_name == "resolve_rollback_request":
+            rollback_id = str(content.get("rollback_id") or "rollback").strip()
+            source_stage = str(content.get("source_room_stage") or "").strip()
+            if source_stage:
+                return f"Rollback resolved: resume {source_stage}"
+            return f"Rollback resolved: {rollback_id}"
+
         if tool_name == "advance_story_stage":
             from_stage = str(content.get("from_stage") or "").strip()
             to_stage = str(content.get("to_stage") or from_stage).strip()

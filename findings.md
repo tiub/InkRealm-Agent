@@ -208,3 +208,23 @@
 - acceptance reviewer 仍然只负责写入 review 结果，不直接完结验收项，这个职责边界没有变。
 - 这次把自动 resolve 挂在了 `complete_acceptance_item`，也就是 owner 明确完成 rollback 验收项的那个时刻。
 - 这样既保留了 reviewer / owner 的分工，又把“上游修好后回到下游”从手动操作减少成了自然的最后一步。
+## 2026-04-01 Runtime Rollback Tool Findings
+
+### 1. Runtime registration was the real missing piece after the API and auto-resolve slices
+- Once rollback create/resolve existed in the domain and web layers, the main remaining gap was owner runtime access.
+- Adding the processors to `workspace_factory.py` and owner permission lists is enough to expose the feature in real chat flows.
+
+### 2. Chat-flow regression tests are more valuable here than direct processor unit tests
+- The risk was not just processor correctness.
+- The risk was whether owner agents could actually see the tools, call them, and have the resulting `active_room_stage` override reflected in the same chat response snapshot.
+- End-to-end `TestClient` chat tests cover that full integration path.
+
+### 3. `acceptance_item_id` context is visible to the LLM, but not reliably auto-propagated to tool packets
+- The owner chat context includes `acceptance_item_id=...` in the internal request text.
+- The new rollback create test showed that this id did not arrive automatically in the tool packet metadata for `create_rollback_request`.
+- The current safe path is for the owner agent to read the id from context and pass it explicitly in tool arguments.
+
+### 4. This metadata-propagation behavior likely affects other tools that rely on packet metadata defaults
+- `save_acceptance_result`, `review_acceptance_result`, `complete_acceptance_item`, and now `create_rollback_request` all have metadata-based fallback behavior.
+- Existing successful flows may already be relying on explicit ids in tool arguments rather than the metadata fallback.
+- If we want truly frictionless owner prompts, fixing tool-packet metadata propagation is a worthwhile follow-up slice.
