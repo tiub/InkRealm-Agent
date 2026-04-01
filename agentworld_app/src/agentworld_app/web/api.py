@@ -88,9 +88,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/projects/{project_id}")
-    async def get_project_snapshot(request: Request, project_id: str) -> dict:
+    async def get_project_snapshot(request: Request, project_id: str, room_stage: str | None = None) -> dict:
         try:
-            snapshot = studio(request).get_snapshot(project_id)
+            snapshot = studio(request).get_snapshot(
+                project_id,
+                room_stage=room_stage,
+                persist_active_room=room_stage is None,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"snapshot": snapshot}

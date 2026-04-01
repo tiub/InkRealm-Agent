@@ -1623,13 +1623,15 @@ class AgentWorldStudio:
         project_id: str,
         chain_id: str | None = None,
         room_stage: str | None = None,
+        persist_active_room: bool = True,
     ) -> dict:
         session = self._get_or_create_session(project_id)
         stage = self._resolve_room_stage(project_id, room_stage)
         resolved_chain_id = self._resolve_chain(project_id, stage, chain_id)
         resolved_chain_id = self._sync_rollover(project_id, stage, session.runtime, resolved_chain_id)
         workflow = self._workflow(project_id)
-        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=stage)
+        if persist_active_room:
+            self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=stage)
         return self._snapshot_builder.build_snapshot(
             runtime=session.runtime,
             project_id=project_id,

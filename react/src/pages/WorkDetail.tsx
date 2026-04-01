@@ -33,16 +33,50 @@ interface WorkDetailProps {
   onBack: () => void;
 }
 
+function mergeSnapshotPreservingViewedRoom(
+  currentSnapshot: ProjectSnapshot | undefined,
+  nextSnapshot: ProjectSnapshot,
+  viewedRoomStage: string | null
+): ProjectSnapshot {
+  if (!currentSnapshot || !viewedRoomStage) {
+    return nextSnapshot;
+  }
+
+  const currentRoom = currentSnapshot.current_room;
+  if (!currentRoom || currentRoom.stage !== viewedRoomStage) {
+    return nextSnapshot;
+  }
+
+  if (nextSnapshot.current_room?.stage === viewedRoomStage) {
+    return nextSnapshot;
+  }
+
+  const preservedRoom = nextSnapshot.rooms.find((room) => room.stage === viewedRoomStage) ?? currentRoom;
+  return {
+    ...nextSnapshot,
+    chain_id: preservedRoom.chain_id || currentSnapshot.chain_id,
+    current_room: preservedRoom,
+    conversation: currentSnapshot.conversation,
+    activity: currentSnapshot.activity,
+    stream_preview: currentSnapshot.stream_preview,
+    room_members: currentSnapshot.room_members,
+    invitable_agents: currentSnapshot.invitable_agents,
+    available_agents: currentSnapshot.available_agents,
+    trace: currentSnapshot.trace,
+  };
+}
+
 const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<NavTab>("channels");
   const [focusedChapterId, setFocusedChapterId] = useState<string | null>(null);
   const [autoRunJob, setAutoRunJob] = useState<AutoRunJobResponse | null>(null);
   const [completedAutoRunJobId, setCompletedAutoRunJobId] = useState<string | null>(null);
+  const [viewedRoomStage, setViewedRoomStage] = useState<string | null>(null);
 
   const snapshotQuery = useQuery({
     queryKey: ["snapshot", projectId],
-    queryFn: () => fetchProjectSnapshot(projectId),
+    queryFn: () => fetchProjectSnapshot(projectId, viewedRoomStage),
   });
 
   const healthQuery = useQuery({
@@ -54,9 +88,11 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
   const applySnapshot = useCallback(
     (nextSnapshot: ProjectSnapshot) => {
-      queryClient.setQueryData(["snapshot", projectId], nextSnapshot);
+      queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId], (currentSnapshot) =>
+        mergeSnapshotPreservingViewedRoom(currentSnapshot, nextSnapshot, viewedRoomStage)
+      );
     },
-    [projectId, queryClient]
+    [projectId, queryClient, viewedRoomStage]
   );
 
   const runtimeReloadMutation = useMutation({
@@ -77,6 +113,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     mutationFn: (stage: string) => activateRoom(projectId, stage),
     onSuccess: (snapshot) => {
       queryClient.setQueryData(["snapshot", projectId], snapshot);
+      setViewedRoomStage(null);
       setActiveTab("channels");
     },
     onError: (error: Error) => {
@@ -194,7 +231,16 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
   }, [focusedChapterId, snapshot?.chapters]);
 
   const handleJumpToRoom = async (stage: string) => {
+    if (autoRunJob?.status === "running") {
+      const next = await fetchProjectSnapshot(projectId, stage);
+      setViewedRoomStage(stage);
+      queryClient.setQueryData(["snapshot", projectId], next);
+      setActiveTab("channels");
+      return;
+    }
+
     const next = await activateRoomMutation.mutateAsync(stage);
+    setViewedRoomStage(null);
     applySnapshot(next);
     setActiveTab("channels");
   };

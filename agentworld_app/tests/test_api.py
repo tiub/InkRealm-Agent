@@ -1248,3 +1248,22 @@ def test_snapshot_agent_permissions_are_structured_and_stage_specific(tmp_path: 
         assert "approve_canon" not in stage2_permissions["tool_permissions"]
         assert "publish_canon" in stage2_permissions["tool_permissions"]
         assert stage1_permissions["tool_permissions"] != stage2_permissions["tool_permissions"]
+
+
+def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        assert snapshot["current_room"]["stage"] == "stage1_world"
+
+        preview = client.get(f"/api/projects/{project_id}?room_stage=stage3_director")
+        assert preview.status_code == 200
+        preview_snapshot = preview.json()["snapshot"]
+        assert preview_snapshot["current_room"]["stage"] == "stage3_director"
+
+        refreshed = client.get(f"/api/projects/{project_id}")
+        assert refreshed.status_code == 200
+        refreshed_snapshot = refreshed.json()["snapshot"]
+        assert refreshed_snapshot["current_room"]["stage"] == "stage1_world"

@@ -74,8 +74,9 @@ export async function deleteProject(projectId: string): Promise<{ project_id: st
   });
 }
 
-export async function fetchProjectSnapshot(projectId: string): Promise<ProjectSnapshot> {
-  const response = await request<{ snapshot: ProjectSnapshot }>(`/api/projects/${projectId}`);
+export async function fetchProjectSnapshot(projectId: string, roomStage?: string | null): Promise<ProjectSnapshot> {
+  const query = roomStage ? `?room_stage=${encodeURIComponent(roomStage)}` : "";
+  const response = await request<{ snapshot: ProjectSnapshot }>(`/api/projects/${projectId}${query}`);
   return response.snapshot;
 }
 

@@ -139,3 +139,10 @@
 - Extended backend mention resolution to support Chinese display labels while keeping English agent-name mentions working.
 - Updated snapshot available mention text to prefer display-name mentions.
 - Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `31 passed`; `npm run build` -> success.
+
+## 2026-04-01 Auto-Run Viewed Room Lock Fix
+- Fixed auto-run polling so manually viewing another room is no longer overwritten by the running job snapshot in `react/src/pages/WorkDetail.tsx`.
+- Added optional `room_stage` support to the project snapshot API and frontend snapshot fetch helper for read-only room previews.
+- Made `GET /api/projects/{project_id}?room_stage=...` read-only for `active_room_stage`, so previewing another room does not mutate persisted channel selection.
+- Added regression coverage in `agentworld_app/tests/test_api.py` for the read-only room snapshot behavior.
+- Verification: `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `25 passed`; `python -m pytest d:\V2\agentworld_app\tests -q` -> `32 passed`; `npm run build` -> success.
