@@ -384,3 +384,25 @@
 ### Notes
 - The earlier “prompt externalization” work already covered builtin runtime agents; this slice closes the remaining gap for managed preset specialists.
 - Phase 5 stays pending because the remaining work is prompt optimization policy and signal feedback, not prompt-file storage.
+
+## 2026-04-01 Stage 6 Completion: Owner Coverage And Agent Resource Detail Tests
+
+### Completed
+- Added backend coverage in `agentworld_app/tests/test_api.py` for:
+- runtime owner tool registration narrowing by owner role
+- stage-specific owner prompt snapshot content and fully resolved prompt rendering
+- Extended rendered interaction coverage in `react/src/components/ChannelDiscussion.rollback.test.tsx` so Agent 详情 now verifies:
+- effective system prompt visibility
+- resource-detail panel default selection
+- clicking another resource card switches the detail panel to the matching project data
+
+### Verification
+- `python -m pytest agentworld_app/tests/test_api.py -k "owner_runtime_tool_targets_are_narrowed_by_owner_role or snapshot_owner_prompt_and_permissions_are_stage_specific or snapshot_agent_permissions_are_structured_and_stage_specific" -q` -> `3 passed`
+- `npx vitest run src/components/ChannelDiscussion.rollback.test.tsx` -> `3 passed`
+- `python -m pytest agentworld_app/tests -q` -> `44 passed`
+- `npm run test` in `d:\V2\react` -> `8 passed`
+- `npm run lint` in `d:\V2\react` -> success
+
+### Notes
+- Stage 6 is now complete relative to the current plan.
+- The remaining planned work is now centered on Stage 5 prompt optimization/governance and the still-open reviewer-driven parts of Stage 4.

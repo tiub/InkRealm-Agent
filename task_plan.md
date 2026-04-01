@@ -96,13 +96,13 @@
 - **状态：** pending
 
 ### 阶段 6：测试与回归
-- [ ] owner 工具收窄测试
-- [ ] owner prompt / permissions 快照测试
-- [ ] 资料权限详情可见性与点击测试
+- [x] owner 工具收窄测试
+- [x] owner prompt / permissions 快照测试
+- [x] 资料权限详情可见性与点击测试
 - [x] API 快照兼容测试
 - [x] 阶段打回状态流测试
 - [x] 构建与主 API 回归测试
-- **状态：** in_progress
+- **状态：** complete
 
 ## 本轮实现范围
 - 本轮优先实现：
@@ -246,7 +246,8 @@
 - made `AGENTWORLD_PROMPT_DIR` support partial overrides by falling back to builtin prompt files when an override file is missing
 - added focused regression coverage for prompt-dir fallback and managed specialist prompt creation
 - Stage 5 remains `pending`, but the remaining work is now prompt optimization/governance rather than prompt-file extraction.
-- Stage 6 remains `in_progress`; the still-open checklist items are:
-- `owner 工具收窄测试`
-- `owner prompt / permissions 快照测试`
-- `资料权限详情可见性与点击测试`
+- Stage 6 is now `complete`; the newly added coverage locks the remaining owner tool narrowing, owner prompt/permissions snapshots, and Agent resource-detail interaction paths.
+- Verified in this slice:
+- `python -m pytest agentworld_app/tests -q` -> `44 passed`
+- `npm run test` in `d:\V2\react` -> `8 passed`
+- `npm run lint` in `d:\V2\react` -> success

@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT.parent))
 from agentflow import InfoPacket, LLMConfig, PacketType
 from agentflow.llm.base import BaseLLM, LLMResponse, ToolCall
 from agentworld_app.config import AppConfig
+from agentworld_app.runtime.agents import owner_tool_permissions_for
 from agentworld_app.web import create_app
 
 
@@ -1601,6 +1602,41 @@ def _current_room_owner(snapshot: dict) -> dict:
     return next(agent for agent in snapshot["room_members"] if agent["agent_id"] == owner_id)
 
 
+def _registered_owner_tool_names(runtime, agent_name: str) -> set[str]:
+    agent = runtime.workspace.get_agent(agent_name)
+    assert agent is not None
+
+    owner_tool_names = (
+        set(owner_tool_permissions_for("world_spirit_agent"))
+        | set(owner_tool_permissions_for("outline_agent"))
+        | set(owner_tool_permissions_for("director_agent"))
+    )
+    return {target.name for target in agent._call_targets if target.name in owner_tool_names}
+
+
+def test_owner_runtime_tool_targets_are_narrowed_by_owner_role(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        runtime = app.state.studio._build_runtime(project_id)
+        try:
+            world_tools = _registered_owner_tool_names(runtime, "world_spirit_agent")
+            outline_tools = _registered_owner_tool_names(runtime, "outline_agent")
+            director_tools = _registered_owner_tool_names(runtime, "director_agent")
+
+            assert world_tools == set(owner_tool_permissions_for("world_spirit_agent"))
+            assert outline_tools == set(owner_tool_permissions_for("outline_agent"))
+            assert director_tools == set(owner_tool_permissions_for("director_agent"))
+
+            assert "approve_canon" in world_tools
+            assert "approve_canon" not in outline_tools
+            assert "approve_canon" not in director_tools
+        finally:
+            runtime.workspace.close()
+
+
 def test_snapshot_agent_permissions_are_structured_and_stage_specific(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -1640,6 +1676,57 @@ def test_snapshot_agent_permissions_are_structured_and_stage_specific(tmp_path: 
         assert "approve_canon" not in stage2_permissions["tool_permissions"]
         assert "publish_canon" in stage2_permissions["tool_permissions"]
         assert stage1_permissions["tool_permissions"] != stage2_permissions["tool_permissions"]
+
+
+def test_snapshot_owner_prompt_and_permissions_are_stage_specific(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        stage1_owner = _current_room_owner(snapshot)
+        stage1_prompt = stage1_owner["effective_system_prompt"]
+        assert stage1_prompt
+        assert stage1_prompt == stage1_prompt.strip()
+        assert "approve_canon" in stage1_prompt
+        assert "{owner_coordination_guide}" not in stage1_prompt
+        assert "{owner_staffing_guide}" not in stage1_prompt
+        assert "{{" not in stage1_prompt
+        assert "}}" not in stage1_prompt
+        assert stage1_owner["permissions"]["tool_permissions"] == owner_tool_permissions_for(stage1_owner["name"])
+
+        activated = client.post(
+            f"/api/projects/{project_id}/activate-room",
+            json={"stage": "stage2_outline"},
+        )
+        assert activated.status_code == 200
+        stage2_snapshot = activated.json()["snapshot"]
+        stage2_owner = _current_room_owner(stage2_snapshot)
+        stage2_prompt = stage2_owner["effective_system_prompt"]
+        assert stage2_prompt
+        assert "chapter_plan" in stage2_prompt
+        assert "approve_canon" not in stage2_prompt
+        assert "{owner_coordination_guide}" not in stage2_prompt
+        assert "{owner_staffing_guide}" not in stage2_prompt
+        assert stage2_owner["permissions"]["tool_permissions"] == owner_tool_permissions_for(stage2_owner["name"])
+        assert stage1_prompt != stage2_prompt
+
+        activated = client.post(
+            f"/api/projects/{project_id}/activate-room",
+            json={"stage": "stage3_director"},
+        )
+        assert activated.status_code == 200
+        stage3_snapshot = activated.json()["snapshot"]
+        stage3_owner = _current_room_owner(stage3_snapshot)
+        stage3_prompt = stage3_owner["effective_system_prompt"]
+        assert stage3_prompt
+        assert "review_story_state" in stage3_prompt
+        assert "chapter_writer_agent" in stage3_prompt
+        assert "{owner_coordination_guide}" not in stage3_prompt
+        assert "{owner_staffing_guide}" not in stage3_prompt
+        assert stage3_owner["permissions"]["tool_permissions"] == owner_tool_permissions_for(stage3_owner["name"])
+        assert stage3_prompt != stage2_prompt
 
 
 def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):

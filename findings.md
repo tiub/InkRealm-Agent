@@ -343,3 +343,19 @@
 ### 4. Stage 5 is still not “done” just because prompt files are now externalized
 - Prompt-file externalization solves storage, discoverability, and configuration.
 - The remaining Stage 5 work in `task_plan.md` is still the higher-level loop: recording owner coordination signals, feeding them into `review_project_agent` / `optimize_project_agent`, and defining baseline/patch/guidance policy.
+
+## 2026-04-01 Stage 6 Completion Findings
+
+### 1. Owner tool narrowing is worth testing at the runtime registration layer, not only in snapshot JSON
+- The snapshot already showed different permission lists, but the real regression risk was runtime call-target registration drifting away from the UI-facing permission payload.
+- Comparing each owner agent’s registered tool targets against `owner_tool_permissions_for(...)` closes that gap directly.
+
+### 2. Owner prompt snapshot tests should verify both stage differences and template resolution
+- It is not enough to assert that `effective_system_prompt` exists.
+- The higher-value checks are:
+- stage-specific prompt markers differ as expected between `world_spirit_agent`, `outline_agent`, and `director_agent`
+- placeholder fragments such as `{owner_coordination_guide}` do not leak into snapshot output
+
+### 3. Agent resource-detail interaction is easiest to lock through the existing rollback render harness
+- Reusing the jsdom/Radix harness already built for rollback dialogs kept the new frontend test cheap.
+- The stable user path is: open Agent 详情 from the member list, verify the default resource detail, then switch to another resource card and assert the panel content changes.

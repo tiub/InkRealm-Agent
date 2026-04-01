@@ -95,7 +95,7 @@ const baseWorkflow: WorkflowState = {
   can_generate_chapter: false,
 };
 
-function createRoom(stage: string, title: string, chainId: string): Room {
+function createRoom(stage: string, title: string, chainId: string, ownerLabel = "导演"): Room {
   return {
     room_id: `room-${stage}`,
     project_id: "project-1",
@@ -104,7 +104,7 @@ function createRoom(stage: string, title: string, chainId: string): Room {
     description: `${title}说明`,
     owner_agent_id: "agent-owner",
     owner_agent_name: "director_agent",
-    owner_agent_label: "导演",
+    owner_agent_label: ownerLabel,
     chain_id: chainId,
     chain_aliases: [],
     latest_activity_at: "2026-04-01T10:00:00Z",
@@ -116,7 +116,12 @@ function createRoom(stage: string, title: string, chainId: string): Room {
   };
 }
 
-function createAcceptanceItem(itemId: string, roomStage: string, title: string, sourceType: AcceptanceItem["source_type"] = "custom"): AcceptanceItem {
+function createAcceptanceItem(
+  itemId: string,
+  roomStage: string,
+  title: string,
+  sourceType: AcceptanceItem["source_type"] = "custom"
+): AcceptanceItem {
   return {
     item_id: itemId,
     project_id: "project-1",
@@ -165,17 +170,46 @@ function createRollbackRequest(overrides: Partial<RollbackRequest> = {}): Rollba
   };
 }
 
+function createAgentMember(
+  overrides: Partial<ProjectSnapshot["room_members"][number]> = {}
+): ProjectSnapshot["room_members"][number] {
+  return {
+    agent_id: overrides.agent_id ?? "agent-owner",
+    project_id: "project-1",
+    name: overrides.name ?? "director_agent",
+    label: overrides.label ?? "导演",
+    description: overrides.description ?? "当前频道 owner",
+    kind: overrides.kind ?? "owner",
+    source: overrides.source ?? "system",
+    status: overrides.status ?? "active",
+    system_prompt: overrides.system_prompt ?? null,
+    effective_system_prompt: overrides.effective_system_prompt ?? null,
+    permissions: overrides.permissions ?? null,
+    metadata: overrides.metadata ?? {},
+    created_at: overrides.created_at ?? "2026-04-01T08:00:00Z",
+    updated_at: overrides.updated_at ?? "2026-04-01T08:00:00Z",
+  };
+}
+
 function createSnapshot(options?: {
   currentRoomStage?: string;
   rollbackRequests?: RollbackRequest[];
   rollbackSummary?: RollbackSummary;
+  roomMembers?: ProjectSnapshot["room_members"];
+  canonEntries?: ProjectSnapshot["canon_entries"];
+  artifacts?: ProjectSnapshot["artifacts"];
+  ownerLabel?: string;
 }): ProjectSnapshot {
+  const ownerLabel = options?.ownerLabel ?? "导演";
   const rooms = [
-    createRoom("stage2_outline", "细纲频道", "chain-stage2"),
-    createRoom("stage3_director", "章节频道", "chain-stage3"),
+    createRoom("stage2_outline", "细纲频道", "chain-stage2", ownerLabel),
+    createRoom("stage3_director", "章节频道", "chain-stage3", ownerLabel),
   ];
   const currentRoomStage = options?.currentRoomStage ?? "stage3_director";
   const rollbackRequests = options?.rollbackRequests ?? [createRollbackRequest()];
+  const roomMembers = options?.roomMembers ?? [createAgentMember({ label: ownerLabel })];
+  const canonEntries = options?.canonEntries ?? [];
+  const artifacts = options?.artifacts ?? [];
   const rollbackSummary =
     options?.rollbackSummary ??
     ({
@@ -210,11 +244,11 @@ function createSnapshot(options?: {
     summary: {
       project: null,
       canon: {
-        approved: 0,
-        proposed: 0,
-        total: 0,
+        approved: canonEntries.filter((item) => item.status === "approved").length,
+        proposed: canonEntries.filter((item) => item.status === "proposed").length,
+        total: canonEntries.length,
       },
-      artifacts: [],
+      artifacts,
       chapters: [],
       characters: [],
       foreshadows: [],
@@ -296,28 +330,11 @@ function createSnapshot(options?: {
     stream_preview: [],
     current_room: rooms.find((room) => room.stage === currentRoomStage) ?? rooms[0],
     rooms,
-    room_members: [
-      {
-        agent_id: "agent-owner",
-        project_id: "project-1",
-        name: "director_agent",
-        label: "导演",
-        description: "当前频道 owner",
-        kind: "owner",
-        source: "system",
-        status: "active",
-        system_prompt: null,
-        effective_system_prompt: null,
-        permissions: null,
-        metadata: {},
-        created_at: "2026-04-01T08:00:00Z",
-        updated_at: "2026-04-01T08:00:00Z",
-      },
-    ],
+    room_members: roomMembers,
     invitable_agents: [],
     available_agents: [],
-    canon_entries: [],
-    artifacts: [],
+    canon_entries: canonEntries,
+    artifacts,
     chapters: [],
     characters: [],
     foreshadows: [],
@@ -399,5 +416,127 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(within(dialog).getByText("处理结果说明")).toBeTruthy();
     expect(within(dialog).getByText("上游已经补齐伏笔铺垫，下游可以恢复推进。")).toBeTruthy();
     expect(within(dialog).getByText("已解决")).toBeTruthy();
+  });
+
+  it("shows agent prompt and resource details, and switches resource detail when another card is clicked", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          rollbackRequests: [],
+          rollbackSummary: {
+            total: 0,
+            open_total: 0,
+            open_hard: 0,
+            open_soft: 0,
+            blocking_room_stages: [],
+            blocking_target_room_stage: null,
+          },
+          ownerLabel: "统筹导演",
+          roomMembers: [
+            createAgentMember({
+              label: "统筹导演",
+              description: "负责当前频道的协作调度和执行推进。",
+              effective_system_prompt: "你是统筹导演，先做协作判断，再安排写作执行。",
+              permissions: {
+                tool_permissions: ["review_story_state", "ensure_specialist_agent"],
+                delegation_permissions: ["chapter_writer_agent"],
+                readable_resources: [
+                  {
+                    key: "canon_entries",
+                    label: "设定资料",
+                    description: "查看当前已确认的世界设定。",
+                    scope: "project",
+                    resource_kind: "canon",
+                    supports_detail: true,
+                    detail_key: "canon_entries",
+                  },
+                  {
+                    key: "artifacts",
+                    label: "项目产物",
+                    description: "查看大纲、计划和草稿产物。",
+                    scope: "project",
+                    resource_kind: "artifact",
+                    supports_detail: true,
+                    detail_key: "artifacts",
+                  },
+                ],
+                writable_resources: [],
+                file_access_scope: ["仅可操作项目内结构化资料"],
+                permission_note: "可以点击卡片查看当前项目内的最新资料。",
+              },
+            }),
+          ],
+          canonEntries: [
+            {
+              canon_id: "canon-1",
+              project_id: "project-1",
+              category: "世界观",
+              title: "帝国铁律",
+              content: "帝国只能由皇室开启，任何地方军队不得私自进入。",
+              status: "approved",
+              source_chain_id: null,
+              source_packet_id: null,
+              version: 1,
+              created_at: "2026-04-01T08:00:00Z",
+              updated_at: "2026-04-01T08:30:00Z",
+            },
+          ],
+          artifacts: [
+            {
+              artifact_id: "artifact-1",
+              project_id: "project-1",
+              kind: "outline",
+              title: "第一章大纲",
+              content: "先建立权力格局，再把冲突点落到现场调度里。",
+              version: 1,
+              source_chain_id: null,
+              source_packet_id: null,
+              created_by: "director_agent",
+              chapter_number: null,
+              volume_number: null,
+              room_stage: "stage3_director",
+              metadata: {},
+              created_at: "2026-04-01T09:00:00Z",
+            },
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Agent" }));
+
+    const ownerName = screen
+      .getAllByText("统筹导演")
+      .find((element) => element.closest("div")?.parentElement?.parentElement?.querySelector("button"));
+    expect(ownerName).toBeTruthy();
+
+    const ownerButton = ownerName?.closest("div")?.parentElement?.parentElement?.querySelector("button");
+    expect(ownerButton).toBeTruthy();
+
+    await user.click(ownerButton as HTMLElement);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Agent 详情")).toBeTruthy();
+    expect(within(dialog).getByText("你是统筹导演，先做协作判断，再安排写作执行。")).toBeTruthy();
+    expect(within(dialog).getByText("可访问资料")).toBeTruthy();
+    expect(within(dialog).getByText("资料详情")).toBeTruthy();
+
+    expect(await within(dialog).findByText("帝国铁律")).toBeTruthy();
+    expect(within(dialog).getByText("已确认 1")).toBeTruthy();
+
+    await user.click(within(dialog).getByRole("button", { name: /项目产物/ }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByText("第一章大纲")).toBeTruthy();
+    });
+    expect(within(dialog).getByText("产物总数 1")).toBeTruthy();
+    expect(within(dialog).queryByText("帝国铁律")).toBeNull();
   });
 });
