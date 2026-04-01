@@ -193,7 +193,7 @@ class RollbackRequestService:
             target_item is not None
             and target_item.source_type == "rollback"
             and target_item.source_key == f"rollback:{request.rollback_id}"
-            and target_item.status in ACCEPTANCE_OPEN_STATUSES
+            and target_item.status != "archived"
         ):
             self.acceptance.archive_item(target_item.item_id)
 
@@ -207,6 +207,16 @@ class RollbackRequestService:
         if updated is None:
             raise ValueError(f"Unknown rollback request: {rollback_id}")
         return updated
+
+    def resolve_from_completed_target_item(self, target_acceptance_item_id: str) -> tuple[RollbackRequest | None, str | None]:
+        for request in self.requests.list_open_by_target_acceptance_item(target_acceptance_item_id):
+            resolved = self.resolve_request(
+                request.rollback_id,
+                resolution_note="Resolved automatically after upstream rollback item completion.",
+            )
+            next_focus = self.focus_room_stage(request.project_id) or request.source_room_stage
+            return resolved, next_focus
+        return None, None
 
     def archive_request(self, rollback_id: str, *, resolution_note: str = "") -> RollbackRequest:
         request = self.requests.get(rollback_id)

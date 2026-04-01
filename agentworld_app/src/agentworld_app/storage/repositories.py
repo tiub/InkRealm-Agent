@@ -1791,6 +1791,18 @@ class RollbackRequestRepository:
             self.db.connection.commit()
         return self.get(rollback_id)
 
+    def list_open_by_target_acceptance_item(self, target_acceptance_item_id: str) -> List[RollbackRequest]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                """
+                SELECT * FROM rollback_requests
+                WHERE target_acceptance_item_id = ? AND status = 'open'
+                ORDER BY created_at ASC
+                """,
+                (target_acceptance_item_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]
+
 
 class RoomThreadRepository:
     def __init__(self, db: AgentWorldDatabase):

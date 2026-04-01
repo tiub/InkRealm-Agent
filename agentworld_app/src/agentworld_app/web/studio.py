@@ -418,6 +418,25 @@ class AgentWorldStudio:
                 return packet.content
         return None
 
+    def _extract_active_room_override(self, runtime: NovelRuntime, chain_id: str, previous_packet_ids: set[str]) -> str | None:
+        for packet in get_chain_packets(runtime.workspace, chain_id):
+            if packet.id in previous_packet_ids:
+                continue
+            if packet.type != PacketType.RESPONSE:
+                continue
+            if not isinstance(packet.content, dict):
+                continue
+            candidate = str(packet.content.get("active_room_stage") or "").strip()
+            if not candidate:
+                continue
+            room = self.backend.services.room_service.get_room_by_stage(self._project_id_from_runtime(runtime), candidate)
+            if room is not None:
+                return candidate
+        return None
+
+    def _project_id_from_runtime(self, runtime: NovelRuntime) -> str:
+        return runtime.project.project_id
+
     def _apply_stage_advance(self, project_id: str, payload: dict) -> str:
         current_stage = str(payload.get("from_stage") or "stage1_world")
         next_stage = str(payload.get("to_stage") or current_stage)
@@ -520,7 +539,10 @@ class AgentWorldStudio:
         session = self._get_or_create_session(project_id)
         active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id)
         stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
+        active_room_override = self._extract_active_room_override(session.runtime, active_chain_id, previous_packet_ids)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
+        if active_room_override:
+            next_stage = active_room_override
         workflow = self._workflow(project_id)
         self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=next_stage)
         final_chain_id = self._resolve_chain(project_id, next_stage)

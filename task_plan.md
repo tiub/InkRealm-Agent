@@ -73,10 +73,11 @@
 - [x] 期望补齐结果
 - [x] 关联链路 / packet
 - [ ] 区分硬打回与软回补：
+- [x] 区分硬打回与软回补：
 - [x] 硬打回会阻塞当前频道完结或阶段推进
 - [x] 软回补只生成追踪项，不阻塞当前讨论
 - [x] 打回后自动在上游频道生成待讨论验收项。
-- [ ] 上游修复并通过 reviewer 后，下游频道可恢复推进。
+- [x] 上游修复并通过 reviewer 后，下游频道可恢复推进。
 - [x] `active_room_stage` 的选择逻辑需要支持因返工重新聚焦上游频道，而不是只单向前进。
 - **状态：** in_progress
 
@@ -122,6 +123,7 @@
 - hard rollback 焦点回退与 activate-room 阻塞
 - rollback summary / requests 注入 snapshot 与 API
 - resolve 接口会归档自动生成的 rollback 验收项并恢复频道焦点
+- 上游 rollback 验收项在 review 通过后经 `complete_acceptance_item` 完结时，会自动 resolve 对应 rollback 并把焦点切回下游来源频道
 
 ## 关键实现规则
 1. owner 权限收窄必须同时作用于“真实运行时工具注册”和“前端权限展示”，不能只改文案。

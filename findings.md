@@ -203,3 +203,8 @@
 - 这次把 `rollback_requests` 和 `rollback_summary` 直接注入 snapshot。
 - 说明我们后续可以先让前端按需消费已有字段，而不需要倒逼后端再补一层专门查询接口。
 - 对当前阶段来说，这能让迭代节奏保持在“先打通后端闭环，再逐步补 UI”。
+
+### 6. 真正顺手的恢复闭环不是“review 通过”，而是“review 通过后 owner 完结该项”
+- acceptance reviewer 仍然只负责写入 review 结果，不直接完结验收项，这个职责边界没有变。
+- 这次把自动 resolve 挂在了 `complete_acceptance_item`，也就是 owner 明确完成 rollback 验收项的那个时刻。
+- 这样既保留了 reviewer / owner 的分工，又把“上游修好后回到下游”从手动操作减少成了自然的最后一步。

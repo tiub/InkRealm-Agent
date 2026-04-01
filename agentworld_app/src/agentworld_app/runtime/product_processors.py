@@ -289,9 +289,16 @@ class CompleteAcceptanceItemProcessor(Processor):
         args = _extract_arguments(packet)
         item_id = _resolve_acceptance_item_id(packet, args)
         item = self.services.acceptance_checklist_service.complete_item(item_id)
+        payload = item.to_dict()
+        resolved_rollback, active_room_stage = self.services.rollback_request_service.resolve_from_completed_target_item(item.item_id)
+        if resolved_rollback is not None:
+            payload["resolved_rollback_id"] = resolved_rollback.rollback_id
+            payload["resolved_rollback"] = resolved_rollback.to_dict()
+        if active_room_stage:
+            payload["active_room_stage"] = active_room_stage
         return packet.create_child(
             sender_id=self.sender_id,
-            content=item.to_dict(),
+            content=payload,
             packet_type=PacketType.RESPONSE,
         )
 

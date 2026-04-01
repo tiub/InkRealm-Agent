@@ -193,3 +193,20 @@
 ### Next
 - Connect rollback resolution more tightly to acceptance reviewer results so “upstream fixed and reviewer passed” can close the loop without a separate manual resolve step.
 - Decide whether rollback requests should also be created from runtime tools / agent actions, instead of only through the web API surface.
+
+## 2026-04-01 Stage 4 Follow-up: Auto-Resolve On Rollback Item Completion
+
+### Completed
+- Extended `agentworld_app/src/agentworld_app/domain/rollback_services.py` so an open rollback request can be resolved automatically when its generated upstream rollback acceptance item is completed.
+- Added `list_open_by_target_acceptance_item()` to `agentworld_app/src/agentworld_app/storage/repositories.py` so the auto-resolve hook can map a completed rollback item back to its open rollback request cheaply and explicitly.
+- Updated `agentworld_app/src/agentworld_app/runtime/product_processors.py` so `complete_acceptance_item` now resolves the linked rollback automatically and returns an `active_room_stage` hint when focus should return downstream.
+- Updated `agentworld_app/src/agentworld_app/web/studio.py` to honor processor-level `active_room_stage` overrides, so the snapshot returned by the same chat request already shows the downstream room after the upstream rollback item is completed.
+- Added a regression test in `agentworld_app/tests/test_api.py` that simulates owner tool-calling completion of a rollback-generated acceptance item and verifies rollback auto-resolution plus downstream focus recovery.
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `31 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `38 passed`
+
+### Notes
+- This closes the first practical “review passed -> owner completes item -> rollback auto-resolves -> focus returns downstream” loop.
+- The remaining open design choice is whether rollback creation and resolution should also be surfaced as first-class runtime tools, instead of staying primarily on the web/API side.
