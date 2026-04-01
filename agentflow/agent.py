@@ -220,6 +220,10 @@ class Agent(Processor):
                 parent_id=packet.id,
                 chain_id=packet.chain_id
             )
+            for key, value in packet.metadata.items():
+                if key in {"requester", "tool_name", "tool_call_id", "batch_id", "batch_origin_id"}:
+                    continue
+                call_packet.add_metadata(key, value)
             call_packet.add_metadata("requester", self.sender_id)
             call_packet.add_metadata("tool_name", tool_call.name)
             call_packet.add_metadata("tool_call_id", tool_call.id)

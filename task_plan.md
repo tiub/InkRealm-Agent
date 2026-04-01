@@ -165,3 +165,10 @@
 - Decide whether to add prompt guidance for when owners should prefer rollback tools over plain discussion text.
 - Decide whether to fix automatic `acceptance_item_id` metadata propagation into tool packets, instead of relying on the agent to pass the id explicitly from context.
 - Decide whether frontend UI should surface rollback tool activity more explicitly than the current snapshot summary.
+## 2026-04-01 Addendum: Tool Metadata Propagation
+- A follow-up gap from the rollback runtime-tool slice has now been closed.
+- Tool-call packets now preserve upstream request metadata, which restores the intended default behavior for tools that read context from packet metadata.
+- This especially matters for acceptance-linked tools such as `save_acceptance_result`, `review_acceptance_result`, `complete_acceptance_item`, and `create_rollback_request`.
+- Remaining likely next steps after this fix:
+- Decide whether to add prompt guidance that explicitly reminds owners they can rely on the current acceptance context.
+- Decide whether to surface rollback activity and linked acceptance context more clearly in the frontend.

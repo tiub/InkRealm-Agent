@@ -231,3 +231,21 @@
 - The new runtime-tool flow is working end to end through real owner chat requests, not just direct API endpoints.
 - The current tool-call path does not appear to auto-propagate `acceptance_item_id` metadata into tool packets reliably, so the regression test uses the id exposed in the owner context and passes it explicitly in the tool call.
 - That metadata propagation gap is now a clear follow-up item rather than an unknown.
+## 2026-04-01 Follow-up: Tool Metadata Propagation Fix
+
+### Completed
+- Updated `agentflow/agent.py` so tool-call packets inherit upstream request metadata before tool-specific metadata is added.
+- Restored the intended default-context path for acceptance-linked tools in real agent chat flows.
+- Simplified the rollback creation chat-flow regression in `agentworld_app/tests/test_api.py` so the owner no longer needs to pass `source_acceptance_item_id` explicitly in the scripted tool call.
+- Added a low-level regression test in `tests/test_tool_call_flow.py` to verify tool-call packets preserve request metadata such as `acceptance_item_id` and `room_stage`.
+
+### Verification
+- `python -m pytest tests/test_tool_call_flow.py -q` -> `17 passed`
+- `python -m pytest tests -q` -> `28 passed`
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "rollback" -q` -> `5 passed`
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `33 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `40 passed`
+
+### Notes
+- This follow-up closes the metadata gap discovered while testing rollback runtime tools.
+- The fix lives in the shared `agentflow` layer, so it should benefit other context-sensitive tools beyond rollback handling.

@@ -228,3 +228,16 @@
 - `save_acceptance_result`, `review_acceptance_result`, `complete_acceptance_item`, and now `create_rollback_request` all have metadata-based fallback behavior.
 - Existing successful flows may already be relying on explicit ids in tool arguments rather than the metadata fallback.
 - If we want truly frictionless owner prompts, fixing tool-packet metadata propagation is a worthwhile follow-up slice.
+## 2026-04-01 Tool Metadata Propagation Findings
+
+### 1. The metadata loss happened in the shared agent layer, not the rollback feature code
+- `InfoPacket.create_child()` already supports metadata inheritance.
+- The actual loss point was `agentflow/agent.py` when building tool-call packets from an LLM response.
+
+### 2. Preserving request metadata is the right abstraction level
+- Fixing the shared tool-call packet builder restores metadata defaults for multiple tools at once.
+- That is better than teaching each processor to recover context from message text or chain history.
+
+### 3. The rollback create flow was a good canary for broader tool-context issues
+- The failing rollback regression exposed a more general problem with tool-call context propagation.
+- Adding one low-level `agentflow` regression plus one high-level product regression gives better protection against future regressions.

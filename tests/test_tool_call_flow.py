@@ -241,6 +241,42 @@ def test_callback_plugin_routes_response_to_matching_requester_and_preserves_cal
     assert other_requester not in output_list
 
 
+def test_agent_tool_call_packets_preserve_request_metadata():
+    agent = Agent("assistant", llm=DummyLLM())
+    request_packet = InfoPacket(
+        id="request-1",
+        sender_id="user",
+        parent_id=None,
+        chain_id="chain-request",
+        content="need tool",
+        type=PacketType.NORMAL,
+        timestamp=datetime.now(),
+    )
+    request_packet.add_metadata("acceptance_item_id", "acc-123")
+    request_packet.add_metadata("room_stage", "stage3_director")
+
+    response = LLMResponse(
+        content="",
+        finish_reason="tool_calls",
+        tool_calls=[
+            ToolCall(
+                id="tool-call-request-1",
+                name="calculator",
+                arguments={"a": 5, "b": 7},
+            )
+        ],
+    )
+
+    call_packets = agent._build_call_packets(request_packet, response)
+
+    assert len(call_packets) == 1
+    assert call_packets[0].get_metadata("acceptance_item_id") == "acc-123"
+    assert call_packets[0].get_metadata("room_stage") == "stage3_director"
+    assert call_packets[0].get_metadata("requester") == agent.sender_id
+    assert call_packets[0].get_metadata("tool_name") == "calculator"
+    assert call_packets[0].get_metadata("tool_call_id") == "tool-call-request-1"
+
+
 def test_callback_plugin_supports_multiple_calls_on_the_same_chain():
     requester = PacketCollector("requester")
     tool = PacketCollector("tool")

@@ -259,8 +259,6 @@ class CreateRollbackRequestLLM(BaseLLM):
         if self.agent_name == "director_agent":
             if "[Tool Result] create_rollback_request" in last_message:
                 return LLMResponse(content="Rollback request created. Resume upstream fixes first.", finish_reason="stop")
-            acceptance_item_match = re.search(r"acceptance_item_id=([A-Za-z0-9_-]+)", last_message)
-            acceptance_item_id = acceptance_item_match.group(1) if acceptance_item_match else None
             return LLMResponse(
                 content="",
                 finish_reason="tool_calls",
@@ -274,7 +272,6 @@ class CreateRollbackRequestLLM(BaseLLM):
                             "severity": "hard",
                             "reason": "The upstream world rule is still missing.",
                             "expected_fix": "Document the missing world rule before downstream work continues.",
-                            "source_acceptance_item_id": acceptance_item_id,
                         },
                     )
                 ],
