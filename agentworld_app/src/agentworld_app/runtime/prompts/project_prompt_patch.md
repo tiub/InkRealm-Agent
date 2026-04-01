@@ -1,6 +1,4 @@
 [Project Prompt Patch]
-Apply these project-specific adjustments on top of the baseline prompt. Preserve the baseline role and tool boundaries.
-Preserve strengths: {strengths}
-Address weaknesses: {weaknesses}
-Apply recommendations: {recommendations}
-{governance_section}{extra_guidance_section}
+Apply only the active project-level adjustments below. Preserve the baseline role, stable strengths, and tool boundaries.
+Preserve strengths: {strengths_line}
+{agent_guidance_section}{governance_section}{extra_guidance_section}

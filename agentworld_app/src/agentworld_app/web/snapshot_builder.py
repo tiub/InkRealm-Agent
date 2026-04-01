@@ -9,6 +9,11 @@ from ..domain.models import AgentProfile, Room
 from ..domain.services import ServiceContainer
 from ..domain.workflow import WorkflowState, room_gate_summary
 from ..runtime.agents import describe_agent_permissions, resolve_agent_prompt
+from ..runtime.optimizer_reports import (
+    OPTIMIZER_REPORT_SOURCE_METADATA_KEY,
+    OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY,
+    extract_optimizer_report,
+)
 from ..runtime.prompt_patches import (
     PROMPT_PATCH_SOURCE_METADATA_KEY,
     PROMPT_PATCH_UPDATED_AT_METADATA_KEY,
@@ -106,6 +111,15 @@ class SnapshotBuilder:
         prompt_patch_updated_at = profile.metadata.get(PROMPT_PATCH_UPDATED_AT_METADATA_KEY)
         payload["prompt_patch_updated_at"] = (
             str(prompt_patch_updated_at).strip() if isinstance(prompt_patch_updated_at, str) else None
+        )
+        payload["optimizer_report"] = extract_optimizer_report(profile.metadata)
+        optimizer_report_source = profile.metadata.get(OPTIMIZER_REPORT_SOURCE_METADATA_KEY)
+        payload["optimizer_report_source"] = (
+            str(optimizer_report_source).strip() if isinstance(optimizer_report_source, str) else None
+        )
+        optimizer_report_updated_at = profile.metadata.get(OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY)
+        payload["optimizer_report_updated_at"] = (
+            str(optimizer_report_updated_at).strip() if isinstance(optimizer_report_updated_at, str) else None
         )
         governance_signals = profile.metadata.get("last_governance_signals")
         payload["governance_signals"] = dict(governance_signals) if isinstance(governance_signals, dict) else None

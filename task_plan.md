@@ -278,3 +278,17 @@
 - Remaining likely next steps:
 - decide whether governance signals should also appear in room-level snapshot summaries instead of only Agent detail
 - enrich the signal model to detect silent collaboration skips instead of only explicit calls and negative outcomes
+
+## 2026-04-01 Addendum: Stage 5 Independent Optimizer Layer
+- Stage 5 remains `in_progress`, but the optimization path is no longer only "latest review -> template patch".
+- Completed in this slice:
+- added `agentworld_app/src/agentworld_app/domain/agent_optimizer.py` as an independent optimizer layer
+- the optimizer now reads the current effective prompt plus a recent evaluation window instead of only the latest review text
+- repeated low-score issue families are promoted into stable `agent` prompt rules; one-off low-score comments stay out of the prompt by default
+- the optimizer now routes repeated issues into `agent`, `code`, and `human` recommendation tracks
+- added `optimizer_report` metadata, snapshot exposure, and Agent detail UI visibility for the new independent optimizer output
+- updated `project_prompt_patch.md` so prompt patches render compact active rules instead of dumping raw weaknesses/recommendations verbatim
+- Remaining likely next steps:
+- decide whether the independent optimizer layer should stay rule-based or hand off final synthesis to a real optimizer agent / LLM pass
+- enrich issue-family clustering beyond the current heuristic family buckets
+- add explicit silent-collaboration-skip detection into the governance signal collector and feed it into the optimizer

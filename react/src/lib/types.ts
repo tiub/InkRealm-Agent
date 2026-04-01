@@ -179,6 +179,9 @@ export interface AgentProfile {
   prompt_patch?: string | null;
   prompt_patch_source?: string | null;
   prompt_patch_updated_at?: string | null;
+  optimizer_report?: AgentOptimizerReport | null;
+  optimizer_report_source?: string | null;
+  optimizer_report_updated_at?: string | null;
   governance_signals?: AgentGovernanceSignals | null;
   governance_signals_updated_at?: string | null;
   permissions?: AgentPermissionProfile | null;
@@ -195,6 +198,76 @@ export interface AgentGovernanceSignals {
   relevant_packet_count?: number;
   tool_calls?: Record<string, number>;
   negative_outcomes?: Record<string, number>;
+}
+
+export interface AgentOptimizerRecommendation {
+  target: "agent" | "code" | "human";
+  priority: "high" | "medium" | "low";
+  family?: string;
+  family_label?: string;
+  summary: string;
+  rationale?: string;
+  repeat_count?: number;
+  average_score?: number;
+  candidate_prompt_line?: string | null;
+}
+
+export interface AgentOptimizerEvidence {
+  evaluation_id: string;
+  score: number;
+  created_at: string;
+  weaknesses_excerpt?: string;
+  recommendations_excerpt?: string;
+}
+
+export interface AgentOptimizerIssueFamily {
+  family: string;
+  label: string;
+  repeat_count: number;
+  average_score?: number;
+  severity?: string;
+  evidence?: AgentOptimizerEvidence[];
+  recommendations?: AgentOptimizerRecommendation[];
+}
+
+export interface AgentOptimizerReport {
+  optimizer_type?: string;
+  optimized_at?: string;
+  agent_id?: string;
+  agent_name?: string;
+  prompt_patch_status?: string;
+  hold_reason?: string | null;
+  input_summary?: {
+    current_prompt_chars?: number;
+    current_prompt_hash?: string | null;
+    current_prompt_preview?: string | null;
+    evaluation_window_size?: number;
+    governance_signal_present?: boolean;
+  };
+  low_score_summary?: {
+    window_evaluation_count?: number;
+    low_score_count?: number;
+    repeated_family_count?: number;
+    average_low_score?: number | null;
+    latest_low_score?: number | null;
+    low_score_threshold?: number;
+    repeat_threshold?: number;
+  };
+  latest_evaluation?: {
+    evaluation_id?: string;
+    score?: number;
+    strengths_excerpt?: string;
+    weaknesses_excerpt?: string;
+    recommendations_excerpt?: string;
+  } | null;
+  issue_families?: AgentOptimizerIssueFamily[];
+  recommendations_by_target?: {
+    agent?: AgentOptimizerRecommendation[];
+    code?: AgentOptimizerRecommendation[];
+    human?: AgentOptimizerRecommendation[];
+  };
+  selected_prompt_lines?: string[];
+  extra_guidance?: string | null;
 }
 
 export interface AgentPermissionResource {

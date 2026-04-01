@@ -61,6 +61,9 @@ import {
 import { artifactDisplayName, formatDate } from "@/lib/story";
 import type {
   AgentGovernanceSignals,
+  AgentOptimizerIssueFamily,
+  AgentOptimizerRecommendation,
+  AgentOptimizerReport,
   AgentPermissionProfile,
   AgentPermissionResource,
   AgentProfile,
@@ -559,6 +562,76 @@ function normalizeGovernanceCountMap(value: unknown): Record<string, number> {
   );
 }
 
+function normalizeOptimizerRecommendations(value: unknown): AgentOptimizerRecommendation[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.summary !== "string") {
+      return [];
+    }
+    const target = item.target;
+    if (target !== "agent" && target !== "code" && target !== "human") {
+      return [];
+    }
+    const priority = item.priority;
+    return [
+      {
+        target,
+        priority: priority === "high" || priority === "medium" || priority === "low" ? priority : "medium",
+        family: typeof item.family === "string" ? item.family : undefined,
+        family_label: typeof item.family_label === "string" ? item.family_label : undefined,
+        summary: item.summary,
+        rationale: typeof item.rationale === "string" ? item.rationale : undefined,
+        repeat_count: typeof item.repeat_count === "number" ? item.repeat_count : undefined,
+        average_score: typeof item.average_score === "number" ? item.average_score : undefined,
+        candidate_prompt_line:
+          typeof item.candidate_prompt_line === "string" ? item.candidate_prompt_line : undefined,
+      },
+    ];
+  });
+}
+
+function normalizeOptimizerIssueFamilies(value: unknown): AgentOptimizerIssueFamily[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.family !== "string" || typeof item.label !== "string") {
+      return [];
+    }
+    const evidence = Array.isArray(item.evidence)
+      ? item.evidence.flatMap((entry) => {
+          if (!isRecord(entry) || typeof entry.evaluation_id !== "string" || typeof entry.score !== "number") {
+            return [];
+          }
+          return [
+            {
+              evaluation_id: entry.evaluation_id,
+              score: entry.score,
+              created_at: typeof entry.created_at === "string" ? entry.created_at : "",
+              weaknesses_excerpt:
+                typeof entry.weaknesses_excerpt === "string" ? entry.weaknesses_excerpt : undefined,
+              recommendations_excerpt:
+                typeof entry.recommendations_excerpt === "string" ? entry.recommendations_excerpt : undefined,
+            },
+          ];
+        })
+      : [];
+    return [
+      {
+        family: item.family,
+        label: item.label,
+        repeat_count: typeof item.repeat_count === "number" ? item.repeat_count : 0,
+        average_score: typeof item.average_score === "number" ? item.average_score : undefined,
+        severity: typeof item.severity === "string" ? item.severity : undefined,
+        evidence,
+        recommendations: normalizeOptimizerRecommendations(item.recommendations),
+      },
+    ];
+  });
+}
+
 function resolveAgentPromptPatch(agent: AgentProfile | null): {
   text: string | null;
   source: string | null;
@@ -586,6 +659,127 @@ function resolveAgentPromptPatch(agent: AgentProfile | null): {
         : typeof metadataUpdatedAt === "string"
           ? metadataUpdatedAt
           : null,
+  };
+}
+
+function resolveAgentOptimizerReport(agent: AgentProfile | null): {
+  report: AgentOptimizerReport | null;
+  source: string | null;
+  updatedAt: string | null;
+} {
+  const metadataReport = readAgentMetadataValue(agent, "optimizer_report");
+  const metadataSource = readAgentMetadataValue(agent, "optimizer_report_source");
+  const metadataUpdatedAt = readAgentMetadataValue(agent, "optimizer_report_updated_at");
+  const rawReport =
+    agent?.optimizer_report && typeof agent.optimizer_report === "object"
+      ? agent.optimizer_report
+      : isRecord(metadataReport)
+        ? metadataReport
+        : null;
+  const source =
+    typeof agent?.optimizer_report_source === "string"
+      ? agent.optimizer_report_source
+      : typeof metadataSource === "string"
+        ? metadataSource
+        : null;
+  const updatedAt =
+    typeof agent?.optimizer_report_updated_at === "string"
+      ? agent.optimizer_report_updated_at
+      : typeof metadataUpdatedAt === "string"
+        ? metadataUpdatedAt
+        : null;
+  if (!rawReport) {
+    return { report: null, source, updatedAt };
+  }
+  const inputSummary = isRecord(rawReport.input_summary) ? rawReport.input_summary : null;
+  const lowScoreSummary = isRecord(rawReport.low_score_summary) ? rawReport.low_score_summary : null;
+  const latestEvaluation = isRecord(rawReport.latest_evaluation) ? rawReport.latest_evaluation : null;
+  const recommendationTargets = isRecord(rawReport.recommendations_by_target) ? rawReport.recommendations_by_target : null;
+  return {
+    source,
+    updatedAt,
+    report: {
+      optimizer_type: typeof rawReport.optimizer_type === "string" ? rawReport.optimizer_type : undefined,
+      optimized_at: typeof rawReport.optimized_at === "string" ? rawReport.optimized_at : undefined,
+      agent_id: typeof rawReport.agent_id === "string" ? rawReport.agent_id : undefined,
+      agent_name: typeof rawReport.agent_name === "string" ? rawReport.agent_name : undefined,
+      prompt_patch_status:
+        typeof rawReport.prompt_patch_status === "string" ? rawReport.prompt_patch_status : undefined,
+      hold_reason: typeof rawReport.hold_reason === "string" ? rawReport.hold_reason : undefined,
+      input_summary: inputSummary
+        ? {
+            current_prompt_chars:
+              typeof inputSummary.current_prompt_chars === "number" ? inputSummary.current_prompt_chars : undefined,
+            current_prompt_hash:
+              typeof inputSummary.current_prompt_hash === "string" ? inputSummary.current_prompt_hash : undefined,
+            current_prompt_preview:
+              typeof inputSummary.current_prompt_preview === "string"
+                ? inputSummary.current_prompt_preview
+                : undefined,
+            evaluation_window_size:
+              typeof inputSummary.evaluation_window_size === "number"
+                ? inputSummary.evaluation_window_size
+                : undefined,
+            governance_signal_present:
+              typeof inputSummary.governance_signal_present === "boolean"
+                ? inputSummary.governance_signal_present
+                : undefined,
+          }
+        : undefined,
+      low_score_summary: lowScoreSummary
+        ? {
+            window_evaluation_count:
+              typeof lowScoreSummary.window_evaluation_count === "number"
+                ? lowScoreSummary.window_evaluation_count
+                : undefined,
+            low_score_count:
+              typeof lowScoreSummary.low_score_count === "number" ? lowScoreSummary.low_score_count : undefined,
+            repeated_family_count:
+              typeof lowScoreSummary.repeated_family_count === "number"
+                ? lowScoreSummary.repeated_family_count
+                : undefined,
+            average_low_score:
+              typeof lowScoreSummary.average_low_score === "number" ? lowScoreSummary.average_low_score : undefined,
+            latest_low_score:
+              typeof lowScoreSummary.latest_low_score === "number" ? lowScoreSummary.latest_low_score : undefined,
+            low_score_threshold:
+              typeof lowScoreSummary.low_score_threshold === "number"
+                ? lowScoreSummary.low_score_threshold
+                : undefined,
+            repeat_threshold:
+              typeof lowScoreSummary.repeat_threshold === "number" ? lowScoreSummary.repeat_threshold : undefined,
+          }
+        : undefined,
+      latest_evaluation: latestEvaluation
+        ? {
+            evaluation_id:
+              typeof latestEvaluation.evaluation_id === "string" ? latestEvaluation.evaluation_id : undefined,
+            score: typeof latestEvaluation.score === "number" ? latestEvaluation.score : undefined,
+            strengths_excerpt:
+              typeof latestEvaluation.strengths_excerpt === "string"
+                ? latestEvaluation.strengths_excerpt
+                : undefined,
+            weaknesses_excerpt:
+              typeof latestEvaluation.weaknesses_excerpt === "string"
+                ? latestEvaluation.weaknesses_excerpt
+                : undefined,
+            recommendations_excerpt:
+              typeof latestEvaluation.recommendations_excerpt === "string"
+                ? latestEvaluation.recommendations_excerpt
+                : undefined,
+          }
+        : undefined,
+      issue_families: normalizeOptimizerIssueFamilies(rawReport.issue_families),
+      recommendations_by_target: {
+        agent: normalizeOptimizerRecommendations(recommendationTargets?.agent),
+        code: normalizeOptimizerRecommendations(recommendationTargets?.code),
+        human: normalizeOptimizerRecommendations(recommendationTargets?.human),
+      },
+      selected_prompt_lines: Array.isArray(rawReport.selected_prompt_lines)
+        ? rawReport.selected_prompt_lines.filter((item): item is string => typeof item === "string")
+        : [],
+      extra_guidance: typeof rawReport.extra_guidance === "string" ? rawReport.extra_guidance : undefined,
+    },
   };
 }
 
@@ -620,6 +814,12 @@ const GOVERNANCE_OUTCOME_LABELS: Record<string, string> = {
   stage_advance_blocked: "阶段推进被拦",
   rollback_received_total: "收到 rollback",
   rollback_received_open: "当前未收口 rollback",
+};
+
+const OPTIMIZER_TARGET_LABELS: Record<AgentOptimizerRecommendation["target"], string> = {
+  agent: "建议推 Agent 优化",
+  code: "建议推代码优化",
+  human: "建议推人来优化",
 };
 
 type DetailItem =
@@ -1513,7 +1713,16 @@ const ChannelDiscussion = ({
     [acceptanceItemsByRoom, acceptanceSummaryByRoom, snapshot.rooms]
   );
   const selectedAgentPermissions = selectedAgent ? resolveAgentPermissions(selectedAgent) : FALLBACK_AGENT_PERMISSIONS;
-  const selectedAgentPromptPatch = selectedAgent ? resolveAgentPromptPatch(selectedAgent) : { text: null, source: null, updatedAt: null };
+  const selectedAgentPromptPatch = selectedAgent
+    ? resolveAgentPromptPatch(selectedAgent)
+    : { text: null, source: null, updatedAt: null };
+  const selectedAgentOptimizer = selectedAgent
+    ? resolveAgentOptimizerReport(selectedAgent)
+    : { report: null, source: null, updatedAt: null };
+  const selectedAgentOptimizerAgentItems = selectedAgentOptimizer.report?.recommendations_by_target?.agent ?? [];
+  const selectedAgentOptimizerCodeItems = selectedAgentOptimizer.report?.recommendations_by_target?.code ?? [];
+  const selectedAgentOptimizerHumanItems = selectedAgentOptimizer.report?.recommendations_by_target?.human ?? [];
+  const selectedAgentOptimizerIssueFamilies = selectedAgentOptimizer.report?.issue_families ?? [];
   const selectedAgentGovernanceSignals = selectedAgent ? resolveAgentGovernanceSignals(selectedAgent) : null;
   const selectedAgentGovernanceUpdatedAt =
     typeof selectedAgent?.governance_signals_updated_at === "string"
@@ -4274,6 +4483,126 @@ const ChannelDiscussion = ({
                 </div>
 
                 <div className="space-y-4">
+                  <div className="rounded-[22px] border border-border bg-white p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">独立优化层报告</div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentOptimizer.source ? <Badge variant="outline">{selectedAgentOptimizer.source}</Badge> : null}
+                        {selectedAgentOptimizer.updatedAt ? (
+                          <Badge variant="outline">{formatDate(selectedAgentOptimizer.updatedAt)}</Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                    {selectedAgentOptimizer.report ? (
+                      <div className="mt-3 space-y-3">
+                        <div className="flex flex-wrap gap-2">
+                          {selectedAgentOptimizer.report.optimizer_type ? (
+                            <Badge variant="outline">{selectedAgentOptimizer.report.optimizer_type}</Badge>
+                          ) : null}
+                          {typeof selectedAgentOptimizer.report.low_score_summary?.low_score_count === "number" ? (
+                            <Badge variant="outline">
+                              低分评估 {selectedAgentOptimizer.report.low_score_summary.low_score_count}
+                            </Badge>
+                          ) : null}
+                          {typeof selectedAgentOptimizer.report.low_score_summary?.repeated_family_count === "number" ? (
+                            <Badge variant="outline">
+                              重复问题族 {selectedAgentOptimizer.report.low_score_summary.repeated_family_count}
+                            </Badge>
+                          ) : null}
+                          {selectedAgentOptimizer.report.prompt_patch_status ? (
+                            <Badge variant="outline">Patch {selectedAgentOptimizer.report.prompt_patch_status}</Badge>
+                          ) : null}
+                          {typeof selectedAgentOptimizer.report.input_summary?.current_prompt_chars === "number" ? (
+                            <Badge variant="outline">
+                              Prompt {selectedAgentOptimizer.report.input_summary.current_prompt_chars} chars
+                            </Badge>
+                          ) : null}
+                        </div>
+
+                        {selectedAgentOptimizer.report.hold_reason ? (
+                          <div className="rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                            {selectedAgentOptimizer.report.hold_reason}
+                          </div>
+                        ) : null}
+
+                        {([
+                          ["agent", selectedAgentOptimizerAgentItems],
+                          ["code", selectedAgentOptimizerCodeItems],
+                          ["human", selectedAgentOptimizerHumanItems],
+                        ] as const).map(([target, items]) => (
+                          <div key={target} className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                            <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                              {OPTIMIZER_TARGET_LABELS[target]}
+                            </div>
+                            {items.length ? (
+                              <div className="space-y-2">
+                                {items.map((item, index) => (
+                                  <div key={`${target}-${index}`} className="rounded-2xl border border-border bg-white px-3 py-3">
+                                    <div className="flex flex-wrap gap-2">
+                                      <Badge variant="outline">{item.priority}</Badge>
+                                      {item.family_label ? <Badge variant="outline">{item.family_label}</Badge> : null}
+                                      {typeof item.repeat_count === "number" ? (
+                                        <Badge variant="outline">重复 {item.repeat_count}</Badge>
+                                      ) : null}
+                                    </div>
+                                    <div className="mt-2 text-sm leading-6 text-foreground">{item.summary}</div>
+                                    {item.rationale ? (
+                                      <div className="mt-2 text-xs leading-5 text-muted-foreground">{item.rationale}</div>
+                                    ) : null}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">当前还没有该路由的优化建议。</span>
+                            )}
+                          </div>
+                        ))}
+
+                        <div className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                            重复低分问题族
+                          </div>
+                          {selectedAgentOptimizerIssueFamilies.length ? (
+                            <div className="space-y-2">
+                              {selectedAgentOptimizerIssueFamilies.map((family) => (
+                                <div key={family.family} className="rounded-2xl border border-border bg-white px-3 py-3">
+                                  <div className="flex flex-wrap gap-2">
+                                    <Badge variant="outline">{family.label}</Badge>
+                                    <Badge variant="outline">重复 {family.repeat_count}</Badge>
+                                    {typeof family.average_score === "number" ? (
+                                      <Badge variant="outline">均分 {family.average_score}</Badge>
+                                    ) : null}
+                                    {family.severity ? <Badge variant="outline">{family.severity}</Badge> : null}
+                                  </div>
+                                  {family.evidence?.length ? (
+                                    <div className="mt-2 space-y-2">
+                                      {family.evidence.map((entry) => (
+                                        <div
+                                          key={entry.evaluation_id}
+                                          className="rounded-2xl border border-border bg-accent/20 px-3 py-2 text-xs leading-5 text-muted-foreground"
+                                        >
+                                          <div>score {entry.score}</div>
+                                          {entry.weaknesses_excerpt ? <div>{entry.weaknesses_excerpt}</div> : null}
+                                          {entry.recommendations_excerpt ? <div>{entry.recommendations_excerpt}</div> : null}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">当前还没有达到晋升阈值的重复低分问题。</span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                        当前还没有记录这位 Agent 的独立优化层报告。
+                      </div>
+                    )}
+                  </div>
+
                   <div className="rounded-[22px] border border-border bg-white p-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">协作治理信号</div>

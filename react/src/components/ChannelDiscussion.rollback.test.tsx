@@ -187,6 +187,9 @@ function createAgentMember(
     prompt_patch: overrides.prompt_patch ?? null,
     prompt_patch_source: overrides.prompt_patch_source ?? null,
     prompt_patch_updated_at: overrides.prompt_patch_updated_at ?? null,
+    optimizer_report: overrides.optimizer_report ?? null,
+    optimizer_report_source: overrides.optimizer_report_source ?? null,
+    optimizer_report_updated_at: overrides.optimizer_report_updated_at ?? null,
     governance_signals: overrides.governance_signals ?? null,
     governance_signals_updated_at: overrides.governance_signals_updated_at ?? null,
     permissions: overrides.permissions ?? null,
@@ -449,6 +452,72 @@ describe("ChannelDiscussion rollback interactions", () => {
                 "[Project Prompt Patch]\nApply these project-specific adjustments.\nExtra guidance: Keep staffing decisions visible in the room.",
               prompt_patch_source: "agent_optimizer_agent",
               prompt_patch_updated_at: "2026-04-01T10:40:00Z",
+              optimizer_report_source: "agent_optimizer_layer",
+              optimizer_report_updated_at: "2026-04-01T10:42:00Z",
+              optimizer_report: {
+                optimizer_type: "independent_rule_layer_v1",
+                prompt_patch_status: "updated",
+                low_score_summary: {
+                  low_score_count: 3,
+                  repeated_family_count: 2,
+                },
+                input_summary: {
+                  current_prompt_chars: 1280,
+                },
+                recommendations_by_target: {
+                  agent: [
+                    {
+                      target: "agent",
+                      priority: "high",
+                      family: "collaboration",
+                      family_label: "协作触发与补位判断",
+                      summary: "在多领域任务前先检查现有协作者，并说明是否需要补位。",
+                      rationale: "协作问题已经重复出现。",
+                      repeat_count: 2,
+                    },
+                  ],
+                  code: [
+                    {
+                      target: "code",
+                      priority: "high",
+                      family: "collaboration",
+                      family_label: "协作触发与补位判断",
+                      summary: "补充 silent collaboration skip 检测。",
+                      rationale: "当前仅能看到显式协作动作。",
+                      repeat_count: 2,
+                    },
+                  ],
+                  human: [
+                    {
+                      target: "human",
+                      priority: "medium",
+                      family: "knowledge",
+                      family_label: "知识、经验与方法论缺口",
+                      summary: "人工补充该类任务的 few-shot 案例。",
+                      rationale: "需要额外方法论支架。",
+                      repeat_count: 2,
+                    },
+                  ],
+                },
+                issue_families: [
+                  {
+                    family: "collaboration",
+                    label: "协作触发与补位判断",
+                    repeat_count: 2,
+                    average_score: 68,
+                    severity: "high",
+                    evidence: [
+                      {
+                        evaluation_id: "evaluation-1",
+                        score: 68,
+                        created_at: "2026-04-01T09:30:00Z",
+                        weaknesses_excerpt: "Does not staff early enough.",
+                        recommendations_excerpt: "Check collaborators before answering alone.",
+                      },
+                    ],
+                  },
+                ],
+              },
               governance_signals: {
                 source: "runtime_history",
                 target_agent_name: "director_agent",
@@ -552,7 +621,11 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(within(dialog).getByText("你是统筹导演，先做协作判断，再安排写作执行。")).toBeTruthy();
     expect(within(dialog).getByText("项目优化补丁")).toBeTruthy();
     expect(within(dialog).getByText(/Keep staffing decisions visible in the room/)).toBeTruthy();
-    expect(within(dialog).getByText("agent_optimizer_agent")).toBeTruthy();
+    expect(within(dialog).getByText("独立优化层报告")).toBeTruthy();
+    expect(within(dialog).getByText("agent_optimizer_layer")).toBeTruthy();
+    expect(within(dialog).getByText("建议推代码优化")).toBeTruthy();
+    expect(within(dialog).getByText(/silent collaboration skip/)).toBeTruthy();
+    expect(within(dialog).getByText("重复低分问题族")).toBeTruthy();
     expect(within(dialog).getByText("协作治理信号")).toBeTruthy();
     expect(within(dialog).getByText("补专用协作者 2")).toBeTruthy();
     expect(within(dialog).getByText("邀请进频道 1")).toBeTruthy();

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
+from .agent_optimizer import IndependentAgentOptimizer
 from .models import AgentEvaluation, AgentProfile, NovelProject
 from .presets import (
     BUILTIN_AGENT_SPECS,
@@ -10,6 +11,12 @@ from .presets import (
     detect_specialties,
     estimate_request_complexity,
     scoped_agent_id,
+)
+from ..runtime.agents import resolve_agent_prompt
+from ..runtime.optimizer_reports import (
+    OPTIMIZER_REPORT_METADATA_KEY,
+    OPTIMIZER_REPORT_SOURCE_METADATA_KEY,
+    OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY,
 )
 from ..runtime.prompt_loader import load_prompt_text, render_prompt_template
 from ..runtime.prompt_patches import (
@@ -68,9 +75,18 @@ def _format_governance_signal_lines(governance_signals: Optional[dict]) -> list[
 def _build_prompt_patch(
     latest: AgentEvaluation,
     *,
+    selected_prompt_lines: list[str],
     extra_guidance: str = "",
     governance_signals: Optional[dict] = None,
 ) -> str:
+    strength_line = latest.strengths.strip() or "Keep the currently working stable behaviors."
+    agent_guidance_lines = [line.strip() for line in selected_prompt_lines if line and line.strip()]
+    agent_guidance_section = ""
+    if agent_guidance_lines:
+        agent_guidance_section = "Active agent optimization rules:\n"
+        agent_guidance_section += "\n".join(f"- {line}" for line in agent_guidance_lines)
+        agent_guidance_section += "\n"
+
     signal_lines = _format_governance_signal_lines(governance_signals)
     governance_section = ""
     if signal_lines:
@@ -85,9 +101,8 @@ def _build_prompt_patch(
 
     return render_prompt_template(
         "project_prompt_patch.md",
-        strengths=latest.strengths,
-        weaknesses=latest.weaknesses,
-        recommendations=latest.recommendations,
+        strengths_line=strength_line,
+        agent_guidance_section=agent_guidance_section,
         governance_section=governance_section,
         extra_guidance_section=extra_guidance_section,
     )
@@ -232,9 +247,15 @@ class AgentRegistryService:
 
 
 class AgentEvaluationService:
-    def __init__(self, evaluations: AgentEvaluationRepository, agents: AgentRegistryService):
+    def __init__(
+        self,
+        evaluations: AgentEvaluationRepository,
+        agents: AgentRegistryService,
+        optimizer: Optional[IndependentAgentOptimizer] = None,
+    ):
         self.evaluations = evaluations
         self.agents = agents
+        self.optimizer = optimizer or IndependentAgentOptimizer()
 
     def review_agent(
         self,
@@ -297,28 +318,43 @@ class AgentEvaluationService:
         profile = self.agents.get_agent(agent_id)
         if profile is None or profile.project_id != project_id:
             return None
-        latest = self.latest_for_agent(project_id, agent_id)
-        if latest is None:
+        evaluations = self.list_for_agent(project_id, agent_id, limit=self.optimizer.evaluation_window_size)
+        if not evaluations:
             return profile
+        latest = evaluations[0]
         effective_governance_signals = governance_signals
         if not effective_governance_signals:
             latest_signals = latest.metadata.get("governance_signals")
             if isinstance(latest_signals, dict):
                 effective_governance_signals = latest_signals
-        optimization_block = _build_prompt_patch(
-            latest,
+        optimized_at = datetime.now().isoformat()
+        optimizer_report = self.optimizer.build_plan(
+            profile=profile,
+            evaluations=evaluations,
+            current_prompt=resolve_agent_prompt(profile),
             extra_guidance=extra_guidance,
             governance_signals=effective_governance_signals,
+            optimized_at=optimized_at,
         )
-        optimized_at = datetime.now().isoformat()
         metadata_updates = {
-            PROMPT_PATCH_METADATA_KEY: optimization_block,
-            PROMPT_PATCH_UPDATED_AT_METADATA_KEY: optimized_at,
-            PROMPT_PATCH_SOURCE_METADATA_KEY: "agent_optimizer_agent",
+            OPTIMIZER_REPORT_METADATA_KEY: optimizer_report,
+            OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY: optimized_at,
+            OPTIMIZER_REPORT_SOURCE_METADATA_KEY: self.optimizer.source_name,
             "optimized_at": optimized_at,
             "optimized_from_evaluation": latest.evaluation_id,
-            "optimizer_agent": "agent_optimizer_agent",
+            "optimizer_agent": self.optimizer.source_name,
         }
+        selected_prompt_lines = optimizer_report.get("selected_prompt_lines") or []
+        if isinstance(selected_prompt_lines, list) and (selected_prompt_lines or extra_guidance.strip()):
+            optimization_block = _build_prompt_patch(
+                latest,
+                selected_prompt_lines=[str(line) for line in selected_prompt_lines],
+                extra_guidance=extra_guidance,
+                governance_signals=effective_governance_signals,
+            )
+            metadata_updates[PROMPT_PATCH_METADATA_KEY] = optimization_block
+            metadata_updates[PROMPT_PATCH_UPDATED_AT_METADATA_KEY] = optimized_at
+            metadata_updates[PROMPT_PATCH_SOURCE_METADATA_KEY] = self.optimizer.source_name
         if effective_governance_signals:
             metadata_updates["last_governance_signals"] = effective_governance_signals
         return self.agents.update_agent(

@@ -1763,10 +1763,19 @@ def test_snapshot_owner_exposes_prompt_patch_and_governance_signals(tmp_path: Pa
         services.agent_evaluation_service.review_agent(
             project_id=project_id,
             agent_id=owner.agent_id,
-            score=83,
+            score=76,
             strengths="Keeps stage boundaries visible.",
             weaknesses="Still under-uses staffing on multi-domain requests.",
             recommendations="Check existing collaborators before answering long requests alone.",
+            metadata={"governance_signals": governance_signals},
+        )
+        services.agent_evaluation_service.review_agent(
+            project_id=project_id,
+            agent_id=owner.agent_id,
+            score=71,
+            strengths="Still keeps stage boundaries visible.",
+            weaknesses="Still delays staffing on multi-domain requests.",
+            recommendations="Make staffing decisions explicit before answering alone.",
             metadata={"governance_signals": governance_signals},
         )
         services.agent_evaluation_service.optimize_agent(
@@ -1782,8 +1791,13 @@ def test_snapshot_owner_exposes_prompt_patch_and_governance_signals(tmp_path: Pa
         assert stage1_owner["prompt_patch"]
         assert "[Project Prompt Patch]" in stage1_owner["prompt_patch"]
         assert "Keep staffing decisions visible in the room." in stage1_owner["prompt_patch"]
-        assert stage1_owner["prompt_patch_source"] == "agent_optimizer_agent"
+        assert stage1_owner["prompt_patch_source"] == "agent_optimizer_layer"
         assert stage1_owner["prompt_patch_updated_at"]
+        assert stage1_owner["optimizer_report"]["optimizer_type"] == "independent_rule_layer_v1"
+        assert stage1_owner["optimizer_report"]["low_score_summary"]["low_score_count"] == 2
+        assert stage1_owner["optimizer_report"]["recommendations_by_target"]["code"]
+        assert stage1_owner["optimizer_report_source"] == "agent_optimizer_layer"
+        assert stage1_owner["optimizer_report_updated_at"]
         assert stage1_owner["governance_signals"]["tool_calls"]["ensure_specialist_agent"] == 2
         assert stage1_owner["governance_signals"]["negative_outcomes"]["rollback_received_total"] == 2
         assert stage1_owner["governance_signals"]["target_room_stages"] == ["stage1_world"]

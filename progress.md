@@ -283,6 +283,36 @@
 - `npm run build` in `d:\V2\react` -> success
 - Generated frontend assets:
 - `agentworld_app/src/agentworld_app/web/static/assets/index-BUO4yt7-.js`
+
+## 2026-04-01 Stage 5 Slice: Independent Optimizer Layer
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/domain/agent_optimizer.py` as a dedicated optimizer layer instead of keeping all synthesis logic inside `optimize_agent()`.
+- The optimizer now aggregates a recent evaluation window, filters repeated low-score issue families, and reads the current effective prompt before deciding what should be promoted into the prompt patch.
+- Repeated issue families now route into three output tracks:
+- `agent` recommendations for prompt-level behavior changes
+- `code` recommendations for product/runtime changes
+- `human` recommendations for manual prompt, knowledge, or workflow intervention
+- Added `agentworld_app/src/agentworld_app/runtime/optimizer_reports.py` plus new metadata fields so optimizer reports are stored separately from the prompt patch itself.
+- Updated `agentworld_app/src/agentworld_app/runtime/prompts/project_prompt_patch.md` so the patch renders compact active rules instead of raw review prose.
+- Exposed `optimizer_report`, `optimizer_report_source`, and `optimizer_report_updated_at` in snapshot payloads and surfaced them in `react/src/components/ChannelDiscussion.tsx`.
+- Extended regression coverage in:
+- `agentworld_app/tests/test_agent_optimization.py`
+- `agentworld_app/tests/test_api.py`
+- `react/src/components/ChannelDiscussion.rollback.test.tsx`
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_agent_optimization.py -q` -> `1 passed`
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "prompt_patch and governance" -q` -> `1 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `47 passed`
+- `python -m pytest d:\V2\tests -q` -> `28 passed`
+- `npm run test` in `d:\V2\react` -> `8 passed`
+- `npm run lint` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success; generated `index-BLeUhx64.js` and updated `index.html`
+
+### Notes
+- This slice intentionally keeps the new optimizer layer rule-based so we can first stabilize the data contract and visibility before deciding whether to let a real optimizer agent or LLM own the final synthesis.
+- Prompt changes are now narrower: repeated low-score issue families are promoted into prompt rules, while `code` and `human` suggestions stay in the optimizer report instead of being stuffed into the prompt patch.
 - `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
 
 ### Notes

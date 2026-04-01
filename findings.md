@@ -365,6 +365,38 @@
 ### 1. `optimize_agent()` was still clobbering the baseline prompt source
 - Before this slice, optimization wrote the generated notes back into `AgentProfile.system_prompt`.
 - For builtin owners, that meant a single optimization pass could replace the file-based baseline prompt with only the optimization text.
+
+## 2026-04-01 Independent Optimizer Layer Findings
+
+### 1. The real missing abstraction was not "more prompt text", but a separate synthesis boundary
+- Once prompt patches stopped overwriting the baseline prompt, the next failure mode became obvious: `optimize_agent()` was still directly turning raw review prose into prompt text.
+- A dedicated optimizer layer is the right seam because it can read:
+- the current effective prompt
+- multiple recent evaluations
+- governance signals
+- and then decide what belongs in prompt, what belongs in code follow-up, and what should stay a human task
+
+### 2. Repeated low-score issue families are a better promotion gate than "latest review wins"
+- Using only the latest evaluation makes the system overfit to one-off failures and swing between local fixes.
+- Promoting only repeated low-score families gives a cleaner default:
+- stable agent rules go into the prompt patch
+- one-off issues stay in the optimizer report
+- systemic product gaps can be routed to code work instead of bloating the prompt
+
+### 3. `agent` / `code` / `human` routing is a better output model than a single monolithic patch
+- Some repeated issues are prompt-level behavior problems.
+- Some are product/runtime visibility or guardrail gaps.
+- Some clearly need manual prompt, knowledge, or workflow refinement.
+- Treating them as separate routes keeps the prompt patch smaller and makes follow-up ownership clearer.
+
+### 4. The current heuristic family buckets are intentionally coarse and should stay that way for now
+- The new optimizer layer uses coarse families such as collaboration, acceptance, knowledge, scope control, governance, and prompt stability.
+- These are routing buckets, not a claim that every problem can be perfectly taxonomized up front.
+- A coarse family + free-text recommendation is flexible enough for the current phase and avoids over-designing a rigid issue ontology too early.
+
+### 5. Snapshot visibility matters because optimizer output is not only for the LLM
+- Once the optimizer can emit `code` and `human` recommendations, hiding the report in metadata is not enough.
+- Exposing the report in snapshot and Agent detail UI makes it inspectable by humans, which is necessary if we want to trust the optimizer as a decision aid rather than a silent prompt mutator.
 - Treating optimization as a separate metadata patch is the safer model because it preserves the external prompt file as the base source of truth.
 
 ### 2. Prompt externalization is more convincing when the optimization template is file-based too
