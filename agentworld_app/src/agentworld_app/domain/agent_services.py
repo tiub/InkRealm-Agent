@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
 from .models import AgentEvaluation, AgentProfile, NovelProject
@@ -10,7 +11,12 @@ from .presets import (
     estimate_request_complexity,
     scoped_agent_id,
 )
-from ..runtime.prompt_loader import load_prompt_text
+from ..runtime.prompt_loader import load_prompt_text, render_prompt_template
+from ..runtime.prompt_patches import (
+    PROMPT_PATCH_METADATA_KEY,
+    PROMPT_PATCH_SOURCE_METADATA_KEY,
+    PROMPT_PATCH_UPDATED_AT_METADATA_KEY,
+)
 from ..storage.repositories import AgentEvaluationRepository, AgentProfileRepository
 
 if TYPE_CHECKING:
@@ -21,6 +27,70 @@ def _merge_score(previous_score: float, new_score: int, evaluation_count: int) -
     if evaluation_count <= 0:
         return float(new_score)
     return round(((previous_score * evaluation_count) + new_score) / (evaluation_count + 1), 2)
+
+
+def _format_governance_signal_lines(governance_signals: Optional[dict]) -> list[str]:
+    if not governance_signals:
+        return []
+
+    lines: list[str] = []
+    target_room_stages = governance_signals.get("target_room_stages") or []
+    if target_room_stages:
+        room_stage_text = ", ".join(str(stage) for stage in target_room_stages if str(stage).strip())
+        if room_stage_text:
+            lines.append(f"Owner rooms: {room_stage_text}")
+
+    tool_calls = governance_signals.get("tool_calls") or {}
+    for tool_name in (
+        "list_project_agents",
+        "ensure_specialist_agent",
+        "create_project_agent",
+        "invite_agent_to_room",
+    ):
+        count = int(tool_calls.get(tool_name) or 0)
+        if count > 0:
+            lines.append(f"{tool_name}: {count}")
+
+    negative_outcomes = governance_signals.get("negative_outcomes") or {}
+    for label, key in (
+        ("review rejections", "review_rejected"),
+        ("blocked stage advances", "stage_advance_blocked"),
+        ("rollback requests received", "rollback_received_total"),
+        ("open rollback requests", "rollback_received_open"),
+    ):
+        count = int(negative_outcomes.get(key) or 0)
+        if count > 0:
+            lines.append(f"{label}: {count}")
+
+    return lines
+
+
+def _build_prompt_patch(
+    latest: AgentEvaluation,
+    *,
+    extra_guidance: str = "",
+    governance_signals: Optional[dict] = None,
+) -> str:
+    signal_lines = _format_governance_signal_lines(governance_signals)
+    governance_section = ""
+    if signal_lines:
+        governance_section = "Observed collaboration governance signals:\n"
+        governance_section += "\n".join(f"- {line}" for line in signal_lines)
+        governance_section += "\n"
+
+    extra_guidance_section = ""
+    normalized_guidance = extra_guidance.strip()
+    if normalized_guidance:
+        extra_guidance_section = f"Extra guidance: {normalized_guidance}\n"
+
+    return render_prompt_template(
+        "project_prompt_patch.md",
+        strengths=latest.strengths,
+        weaknesses=latest.weaknesses,
+        recommendations=latest.recommendations,
+        governance_section=governance_section,
+        extra_guidance_section=extra_guidance_section,
+    )
 
 
 class AgentRegistryService:
@@ -178,6 +248,7 @@ class AgentEvaluationService:
         evaluator_agent_id: Optional[str] = None,
         metadata: Optional[dict] = None,
     ) -> AgentEvaluation:
+        evaluation_metadata = dict(metadata or {})
         evaluation = self.evaluations.create(
             project_id=project_id,
             agent_id=agent_id,
@@ -186,22 +257,27 @@ class AgentEvaluationService:
             strengths=strengths.strip(),
             weaknesses=weaknesses.strip(),
             recommendations=recommendations.strip(),
-            metadata=metadata,
+            metadata=evaluation_metadata,
         )
         profile = self.agents.get_agent(agent_id)
         if profile is not None:
             current_score = float(profile.metadata.get("quality_score", 75.0))
             evaluation_count = int(profile.metadata.get("evaluation_count", 0))
             merged_score = _merge_score(current_score, evaluation.score, evaluation_count)
+            profile_updates = {
+                "quality_score": merged_score,
+                "evaluation_count": evaluation_count + 1,
+                "last_evaluation_score": evaluation.score,
+                "last_evaluation_at": evaluation.created_at.isoformat(),
+                "last_recommendations": evaluation.recommendations,
+            }
+            governance_signals = evaluation.metadata.get("governance_signals")
+            if isinstance(governance_signals, dict) and governance_signals:
+                profile_updates["last_governance_signals"] = governance_signals
+                profile_updates["last_governance_signals_at"] = evaluation.created_at.isoformat()
             self.agents.update_agent(
                 agent_id,
-                metadata={
-                    "quality_score": merged_score,
-                    "evaluation_count": evaluation_count + 1,
-                    "last_evaluation_score": evaluation.score,
-                    "last_evaluation_at": evaluation.created_at.isoformat(),
-                    "last_recommendations": evaluation.recommendations,
-                },
+                metadata=profile_updates,
             )
         return evaluation
 
@@ -211,29 +287,43 @@ class AgentEvaluationService:
     def list_for_agent(self, project_id: str, agent_id: str, limit: int = 20) -> list[AgentEvaluation]:
         return self.evaluations.list_by_agent(project_id, agent_id, limit=limit)
 
-    def optimize_agent(self, project_id: str, agent_id: str, extra_guidance: str = "") -> Optional[AgentProfile]:
+    def optimize_agent(
+        self,
+        project_id: str,
+        agent_id: str,
+        extra_guidance: str = "",
+        governance_signals: Optional[dict] = None,
+    ) -> Optional[AgentProfile]:
         profile = self.agents.get_agent(agent_id)
         if profile is None or profile.project_id != project_id:
             return None
         latest = self.latest_for_agent(project_id, agent_id)
         if latest is None:
             return profile
-        optimization_block = (
-            "\n\n[Optimization Notes]\n"
-            f"Strengths: {latest.strengths}\n"
-            f"Weaknesses: {latest.weaknesses}\n"
-            f"Recommendations: {latest.recommendations}\n"
+        effective_governance_signals = governance_signals
+        if not effective_governance_signals:
+            latest_signals = latest.metadata.get("governance_signals")
+            if isinstance(latest_signals, dict):
+                effective_governance_signals = latest_signals
+        optimization_block = _build_prompt_patch(
+            latest,
+            extra_guidance=extra_guidance,
+            governance_signals=effective_governance_signals,
         )
-        if extra_guidance.strip():
-            optimization_block += f"Extra guidance: {extra_guidance.strip()}\n"
+        optimized_at = datetime.now().isoformat()
+        metadata_updates = {
+            PROMPT_PATCH_METADATA_KEY: optimization_block,
+            PROMPT_PATCH_UPDATED_AT_METADATA_KEY: optimized_at,
+            PROMPT_PATCH_SOURCE_METADATA_KEY: "agent_optimizer_agent",
+            "optimized_at": optimized_at,
+            "optimized_from_evaluation": latest.evaluation_id,
+            "optimizer_agent": "agent_optimizer_agent",
+        }
+        if effective_governance_signals:
+            metadata_updates["last_governance_signals"] = effective_governance_signals
         return self.agents.update_agent(
             agent_id,
-            system_prompt=((profile.system_prompt or "") + optimization_block).strip(),
-            metadata={
-                "optimized_at": latest.created_at.isoformat(),
-                "optimized_from_evaluation": latest.evaluation_id,
-                "optimizer_agent": "agent_optimizer_agent",
-            },
+            metadata=metadata_updates,
         )
 
 

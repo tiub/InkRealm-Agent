@@ -251,3 +251,18 @@
 - `python -m pytest agentworld_app/tests -q` -> `44 passed`
 - `npm run test` in `d:\V2\react` -> `8 passed`
 - `npm run lint` in `d:\V2\react` -> success
+
+## 2026-04-01 Addendum: Stage 5 Prompt Patch Foundation
+- Stage 5 should now be treated as `in_progress` rather than `pending`.
+- Completed in this slice:
+- stopped `optimize_agent()` from overwriting builtin or explicit base prompts through `system_prompt`
+- added runtime prompt composition so the effective prompt is now `base prompt + metadata prompt patch`
+- added `agentworld_app/src/agentworld_app/runtime/prompt_patches.py` for prompt-patch metadata keys and composition
+- added `agentworld_app/src/agentworld_app/runtime/prompts/project_prompt_patch.md` so the project-level optimization patch template also lives in prompt files rather than Python
+- updated `review_project_agent` to capture owner collaboration-governance signals from runtime packet history
+- updated `optimize_project_agent` / `AgentEvaluationService.optimize_agent()` to persist project-level optimization output into metadata prompt patch fields
+- added focused regression coverage for prompt composition and owner governance signal capture
+- Remaining likely next steps:
+- enrich governance signals beyond the current minimal tool-call / blocker / rollback set
+- decide whether to surface the latest governance signals directly in snapshot or API payloads for the UI
+- decide whether Stage 4 reviewer-driven rollback recovery should feed additional structured signals into the same optimization loop

@@ -17,6 +17,7 @@ from agentflow import (
 )
 
 from ..domain.models import AgentProfile
+from .prompt_patches import compose_prompt, extract_prompt_patch
 from .prompt_loader import (
     configure_prompt_dir_override,
     resolve_builtin_prompt,
@@ -377,13 +378,16 @@ def build_acceptance_reviewer_agent(runtime_config: AgentRuntimeConfig) -> Agent
 def resolve_agent_prompt(profile: AgentProfile) -> str:
     explicit = (profile.system_prompt or "").strip()
     if explicit:
-        return explicit
-    builtin = resolve_builtin_prompt(profile.name)
-    if builtin is not None:
-        return builtin
-    if profile.kind == "owner":
-        return resolve_registered_owner_prompt(profile.label)
-    return resolve_registered_specialist_prompt(profile.label)
+        base_prompt = explicit
+    else:
+        builtin = resolve_builtin_prompt(profile.name)
+        if builtin is not None:
+            base_prompt = builtin
+        elif profile.kind == "owner":
+            base_prompt = resolve_registered_owner_prompt(profile.label)
+        else:
+            base_prompt = resolve_registered_specialist_prompt(profile.label)
+    return compose_prompt(base_prompt, extract_prompt_patch(profile.metadata))
 
 
 def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:

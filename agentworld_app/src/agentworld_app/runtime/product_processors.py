@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from agentflow import InfoPacket, PacketType, Processor
+from agentflow.plugins.memory_plugin import MemoryPlugin
 
+from ..domain.models import AgentProfile
 from ..domain.services import ServiceContainer
 from ..domain.workflow import evaluate_stage_gate
 
@@ -35,6 +37,115 @@ def _resolve_acceptance_item_id(packet: InfoPacket, args: Dict[str, Any]) -> str
     if not item_id:
         raise ValueError("No acceptance_item_id provided or attached to the current discussion.")
     return str(item_id)
+
+
+OWNER_GOVERNANCE_CALL_TOOLS = (
+    "list_project_agents",
+    "ensure_specialist_agent",
+    "create_project_agent",
+    "invite_agent_to_room",
+)
+
+
+def _sender_matches_agent(sender_id: object, agent_name: str) -> bool:
+    if not isinstance(sender_id, str):
+        return False
+    return sender_id == agent_name or sender_id.startswith(f"{agent_name}_")
+
+
+def _requester_matches_agent(packet: InfoPacket, agent_name: str) -> bool:
+    return _sender_matches_agent(packet.get_metadata("requester"), agent_name)
+
+
+def _packet_tool_name(packet: InfoPacket) -> str:
+    if isinstance(packet.content, dict):
+        tool_name = packet.content.get("tool_name")
+        if isinstance(tool_name, str) and tool_name.strip():
+            return tool_name.strip()
+    tool_name = packet.get_metadata("tool_name")
+    if isinstance(tool_name, str):
+        return tool_name.strip()
+    return ""
+
+
+def _collect_owner_governance_signals(
+    processor: Processor,
+    services: ServiceContainer,
+    project_id: str,
+    profile: AgentProfile,
+) -> dict[str, Any] | None:
+    if profile.kind != "owner":
+        return None
+
+    packets: list[InfoPacket] = []
+    memory_plugins = processor.get_plugins(MemoryPlugin)
+    if memory_plugins:
+        packets = memory_plugins[0].manager.query()
+
+    tool_calls = {tool_name: 0 for tool_name in OWNER_GOVERNANCE_CALL_TOOLS}
+    negative_outcomes = {
+        "review_rejected": 0,
+        "stage_advance_blocked": 0,
+        "rollback_received_total": 0,
+        "rollback_received_open": 0,
+    }
+    relevant_packet_count = 0
+
+    for history_packet in packets:
+        packet_matches_owner = _sender_matches_agent(history_packet.sender_id, profile.name) or _requester_matches_agent(
+            history_packet,
+            profile.name,
+        )
+        if packet_matches_owner:
+            relevant_packet_count += 1
+
+        tool_name = _packet_tool_name(history_packet)
+        if (
+            history_packet.type == PacketType.CALL
+            and _sender_matches_agent(history_packet.sender_id, profile.name)
+            and tool_name in tool_calls
+        ):
+            tool_calls[tool_name] += 1
+
+        if (
+            history_packet.type == PacketType.RESPONSE
+            and _requester_matches_agent(history_packet, profile.name)
+            and isinstance(history_packet.content, dict)
+        ):
+            if tool_name == "review_acceptance_result" and "review_passed" in history_packet.content:
+                if not bool(history_packet.content.get("review_passed")):
+                    negative_outcomes["review_rejected"] += 1
+            elif tool_name == "advance_story_stage" and "allowed" in history_packet.content:
+                if not bool(history_packet.content.get("allowed")):
+                    negative_outcomes["stage_advance_blocked"] += 1
+
+    target_room_stages = sorted(
+        {
+            room.stage
+            for room in services.room_service.list_rooms(project_id)
+            if room.owner_agent_id == profile.agent_id
+        }
+    )
+    rollback_requests = services.rollback_request_service.list_project_requests(project_id, include_archived=True)
+    received_rollbacks = [
+        request
+        for request in rollback_requests
+        if request.target_room_stage in target_room_stages
+    ]
+    negative_outcomes["rollback_received_total"] = len(received_rollbacks)
+    negative_outcomes["rollback_received_open"] = len(
+        [request for request in received_rollbacks if request.status == "open"]
+    )
+
+    return {
+        "source": "runtime_history",
+        "target_agent_name": profile.name,
+        "target_room_stages": target_room_stages,
+        "packet_scan_count": len(packets),
+        "relevant_packet_count": relevant_packet_count,
+        "tool_calls": tool_calls,
+        "negative_outcomes": negative_outcomes,
+    }
 
 
 class PublishCanonProcessor(Processor):
@@ -951,12 +1062,23 @@ class ReviewProjectAgentProcessor(Processor):
         args = _extract_arguments(packet)
         agent_id = args.get("agent_id")
         if not agent_id and args.get("agent_name"):
-            profile = self.services.agent_registry_service.get_agent_by_name(self.project_id, str(args["agent_name"]))
-            if profile is None:
+            target_profile = self.services.agent_registry_service.get_agent_by_name(self.project_id, str(args["agent_name"]))
+            if target_profile is None:
                 raise ValueError(f"Unknown agent_name for project: {args['agent_name']}")
-            agent_id = profile.agent_id
+            agent_id = target_profile.agent_id
         if not agent_id:
             raise ValueError("review_project_agent requires agent_id or agent_name.")
+        target_profile = self.services.agent_registry_service.get_agent(str(agent_id))
+        evaluation_metadata = None
+        if target_profile is not None:
+            governance_signals = _collect_owner_governance_signals(
+                self,
+                self.services,
+                self.project_id,
+                target_profile,
+            )
+            if governance_signals is not None:
+                evaluation_metadata = {"governance_signals": governance_signals}
         evaluation = self.services.agent_evaluation_service.review_agent(
             project_id=self.project_id,
             agent_id=str(agent_id),
@@ -965,6 +1087,7 @@ class ReviewProjectAgentProcessor(Processor):
             weaknesses=str(args["weaknesses"]),
             recommendations=str(args["recommendations"]),
             evaluator_agent_id=packet.sender_id,
+            metadata=evaluation_metadata,
         )
         profile = self.services.agent_registry_service.get_agent(str(agent_id))
         return packet.create_child(
@@ -998,16 +1121,26 @@ class OptimizeProjectAgentProcessor(Processor):
         args = _extract_arguments(packet)
         agent_id = args.get("agent_id")
         if not agent_id and args.get("agent_name"):
-            profile = self.services.agent_registry_service.get_agent_by_name(self.project_id, str(args["agent_name"]))
-            if profile is None:
+            target_profile = self.services.agent_registry_service.get_agent_by_name(self.project_id, str(args["agent_name"]))
+            if target_profile is None:
                 raise ValueError(f"Unknown agent_name for project: {args['agent_name']}")
-            agent_id = profile.agent_id
+            agent_id = target_profile.agent_id
         if not agent_id:
             raise ValueError("optimize_project_agent requires agent_id or agent_name.")
+        target_profile = self.services.agent_registry_service.get_agent(str(agent_id))
+        governance_signals = None
+        if target_profile is not None:
+            governance_signals = _collect_owner_governance_signals(
+                self,
+                self.services,
+                self.project_id,
+                target_profile,
+            )
         profile = self.services.agent_evaluation_service.optimize_agent(
             project_id=self.project_id,
             agent_id=str(agent_id),
             extra_guidance=str(args.get("extra_guidance", "")),
+            governance_signals=governance_signals,
         )
         return packet.create_child(
             sender_id=self.sender_id,

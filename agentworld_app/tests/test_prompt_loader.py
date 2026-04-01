@@ -13,6 +13,7 @@ from agentworld_app.app import AgentWorldBackend
 from agentworld_app.config import AppConfig
 from agentworld_app.domain.models import AgentProfile
 from agentworld_app.runtime.agents import resolve_agent_prompt, resolve_agent_runtime_config
+from agentworld_app.runtime.prompt_patches import PROMPT_PATCH_METADATA_KEY
 from agentworld_app.runtime.prompt_loader import configure_prompt_dir_override, load_prompt_text, resolve_builtin_prompt
 
 
@@ -29,6 +30,7 @@ def _build_profile(
     label: str,
     kind: str,
     system_prompt: str | None = None,
+    metadata: dict | None = None,
 ) -> AgentProfile:
     return AgentProfile(
         agent_id="agent-test",
@@ -40,6 +42,7 @@ def _build_profile(
         source="test",
         status="active",
         system_prompt=system_prompt,
+        metadata=metadata or {},
     )
 
 
@@ -82,6 +85,22 @@ def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> N
     assert "历史顾问" in specialist_prompt
     assert "canon" in specialist_prompt
     assert "artifact" in specialist_prompt
+
+
+def test_resolve_agent_prompt_appends_project_patch_after_base_prompt() -> None:
+    profile = _build_profile(
+        name="world_spirit_agent",
+        label="世界观主持",
+        kind="owner",
+        metadata={PROMPT_PATCH_METADATA_KEY: "[Project Prompt Patch]\nCall ensure_specialist_agent earlier."},
+    )
+
+    prompt = resolve_agent_prompt(profile)
+
+    assert "approve_canon" in prompt
+    assert "[Project Prompt Patch]" in prompt
+    assert "Call ensure_specialist_agent earlier." in prompt
+    assert prompt.index("approve_canon") < prompt.index("[Project Prompt Patch]")
 
 
 def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Path) -> None:

@@ -358,4 +358,25 @@
 
 ### 3. Agent resource-detail interaction is easiest to lock through the existing rollback render harness
 - Reusing the jsdom/Radix harness already built for rollback dialogs kept the new frontend test cheap.
-- The stable user path is: open Agent 详情 from the member list, verify the default resource detail, then switch to another resource card and assert the panel content changes.
+- The stable user path is: open Agent 璇︽儏 from the member list, verify the default resource detail, then switch to another resource card and assert the panel content changes.
+
+## 2026-04-01 Stage 5 Foundation Findings
+
+### 1. `optimize_agent()` was still clobbering the baseline prompt source
+- Before this slice, optimization wrote the generated notes back into `AgentProfile.system_prompt`.
+- For builtin owners, that meant a single optimization pass could replace the file-based baseline prompt with only the optimization text.
+- Treating optimization as a separate metadata patch is the safer model because it preserves the external prompt file as the base source of truth.
+
+### 2. Prompt externalization is more convincing when the optimization template is file-based too
+- Static baseline prompts were already externalized, but the project-level patch framing text was still a prompt-like policy string.
+- Moving that template into `runtime/prompts/project_prompt_patch.md` keeps the repo aligned with the rule that prompt content should be independently editable outside Python code.
+
+### 3. Runtime packet history is already enough for a first governance-signal loop
+- We did not need new tracing infrastructure for the first Stage 5 slice.
+- Existing call packets and callback-wrapped tool responses already preserve enough metadata to count owner staffing behavior and negative workflow outcomes.
+- This makes `review_project_agent` a good first ingestion point for collaboration-governance signals.
+
+### 4. Rollback counts belong beside packet-history signals
+- Some governance problems are not best inferred from tool calls alone.
+- Counting rollback requests by the owner's room stage gives a direct project-level signal that downstream work is still sending issues back upstream.
+- This complements the packet-history signals without needing additional agent prompting changes first.

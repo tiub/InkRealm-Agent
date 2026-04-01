@@ -406,3 +406,24 @@
 ### Notes
 - Stage 6 is now complete relative to the current plan.
 - The remaining planned work is now centered on Stage 5 prompt optimization/governance and the still-open reviewer-driven parts of Stage 4.
+
+## 2026-04-01 Stage 5 Slice: Prompt Patch And Governance Signal Foundation
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/runtime/prompt_patches.py` so project-level prompt optimization is stored as metadata patch data instead of mutating `system_prompt`.
+- Updated `agentworld_app/src/agentworld_app/runtime/agents.py` so `resolve_agent_prompt()` now composes the effective prompt from the existing base prompt plus any stored prompt patch.
+- Added `agentworld_app/src/agentworld_app/runtime/prompts/project_prompt_patch.md` so the optimization patch template remains file-based and configurable.
+- Updated `agentworld_app/src/agentworld_app/domain/agent_services.py` so `optimize_agent()` persists prompt patch metadata and keeps builtin owner prompts externally managed.
+- Updated `agentworld_app/src/agentworld_app/runtime/product_processors.py` so `review_project_agent` and `optimize_project_agent` collect minimal owner governance signals from runtime packet history and rollback state.
+- Added regression coverage in `agentworld_app/tests/test_prompt_loader.py` and `agentworld_app/tests/test_agent_optimization.py`.
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_prompt_loader.py -q` -> `5 passed`
+- `python -m pytest d:\V2\agentworld_app\tests\test_agent_optimization.py -q` -> `1 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `46 passed`
+- `python -m pytest d:\V2\tests -q` -> `28 passed`
+
+### Notes
+- Builtin owner prompts remain file-based; optimization now adds a project patch layer rather than replacing the baseline prompt source.
+- The current governance signal set is intentionally small: staffing-related tool usage, review rejections, blocked stage advances, and rollback count by owner room.
+- This is the first Stage 5 delivery slice, not the full optimization loop.
