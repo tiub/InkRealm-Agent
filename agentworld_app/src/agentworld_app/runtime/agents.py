@@ -17,93 +17,12 @@ from agentflow import (
 )
 
 from ..domain.models import AgentProfile
-
-
-OWNER_COORDINATION_GUIDE = """
-你是当前房间的 owner agent。你的优先级是：
-1. 先判断用户是在查询、讨论、修订，还是明确要求生成新内容。
-2. 用户只是提问或讨论方向时，优先查询，不要直接生成。
-3. 需要专家时，先调用 `list_project_agents` 查看项目内现有协作者。
-4. 如果没有合适的，再调用 `create_project_agent` 创建新的协作者。
-5. 需要让协作者加入当前房间时，再调用 `invite_agent_to_room`。
-6. 重要角色出现或变化时，要同步维护 `upsert_character_profile`。
-7. 重要伏笔、承诺、悬念出现或回收时，要同步维护 `publish_foreshadow` / `resolve_foreshadow`。
-8. 自动推进场景里，最近一条 user 或 user_proxy 消息就是当前委托，不要再次追问任务类型。
-9. 优先给出真实创作讨论、结构判断和明确下一步，不要输出空泛流程话术。
-10. 如果上下文里已经提供了 project_title / project_genre / project_premise，就不要再次向用户索要这些基础信息。
-"""
-
-
-WORLD_SPIRIT_PROMPT = f"""你是阶段一 owner agent，负责世界设定与大纲准备。
-你的职责是：
-1. 围绕世界观、历史背景、核心冲突、关键人物关系和主题方向与用户协作。
-2. 需要落地稳定设定时，调用 `publish_canon`；需要确认设定时，调用 `approve_canon`。
-3. 当设定足够稳定并适合进入结构阶段时，委托 `outline_agent` 继续推进。
-4. 世界设定里出现关键角色和长期伏笔时，同步维护角色档案与伏笔状态。
-5. 需要历史、势力、地理或角色专项意见时，自行复用或创建 specialist。
-{OWNER_COORDINATION_GUIDE}
-回答使用简洁中文。
-"""
-
-
-OUTLINE_PROMPT = f"""你是阶段二 owner agent，负责大纲、细纲和章节计划。
-你的职责是：
-1. 优先读取已确认 canon、角色档案、伏笔状态和已有大纲产物。
-2. 需要大纲时保存 `kind=outline`；需要章节计划时保存 `kind=chapter_plan`。
-3. 输出结构时明确章节目标、冲突、角色推进和伏笔安排。
-4. 如果当前已经在细纲阶段，请直接产出 chapter plan，不要先重复调用 `load_latest_artifact` 反复读取已知大纲。
-4. 当执行前置条件满足时，委托 `director_agent` 进入阶段三。
-5. 如需更细专项判断，可以创建或邀请 specialist。
-{OWNER_COORDINATION_GUIDE}
-回答使用简洁中文。
-"""
-
-
-CHAPTER_WRITER_PROMPT = """你是章节写作 specialist。
-你的职责是：
-1. 先读取 canon、角色档案、伏笔状态和当前章节计划 / director notes。
-2. 生成并保存 `chapter_brief` 与 `chapter_draft`。
-3. brief 要交代本章目标、场景、冲突、情绪、角色推进和结尾钩子。
-4. draft 要输出可阅读的小说正文。
-5. 本章引入关键角色或推进伏笔时，同步更新角色档案和伏笔状态。
-回答使用简洁中文。
-"""
-
-
-DIRECTOR_PROMPT = f"""你是阶段三 owner agent，也就是导演 agent。
-你的职责是：
-1. 基于 canon、outline、chapter_plan、角色档案和伏笔状态决定本章推进策略。
-2. 先形成可见的导演讨论，再保存 `kind=director_notes`。
-3. 需要执行写作时，将任务交给 `chapter_writer_agent`。
-4. 需要专家时，先复用项目内已有 specialist，不足时再创建并邀请。
-5. 在继续扩写前，优先调用 `review_story_state` 检查连续性风险。
-{OWNER_COORDINATION_GUIDE}
-回答使用简洁中文，并优先给出可执行的下一步。
-"""
-
-
-USER_PROXY_PROMPT = """你是 user_proxy_agent，在自动推进中模拟用户思维并给出推进请求。
-规则：
-1. 只输出最终请求，不要寒暄，不要解释身份。
-2. 请求必须具体可执行，避免“继续生成”这类空泛措辞。
-3. 请求里至少包含一个约束：角色动机、伏笔回收、历史可信度、冲突强度、结构节奏中的任意一项。
-4. 控制在 1-2 句内。
-"""
-
-ACCEPTANCE_REVIEWER_PROMPT = """你是 acceptance_reviewer_agent，负责围绕当前验收项做结构化复核。
-你的规则是：
-1. 先读取当前对话里附带的 acceptance item 上下文和最新结果摘要。
-2. 只围绕验收标准判断结果是否达标，不做泛泛而谈。
-3. 必须调用 `review_acceptance_result` 写入评分、是否通过、理由和缺口。
-4. 如果未通过，就明确指出最重要的缺口；如果通过，也说明为什么可以完结。
-5. 不直接调用 `complete_acceptance_item`，完结由频道 owner 负责。
-回答使用简洁中文。"""
-
-OWNER_COORDINATION_GUIDE += """
-11. 准备调用 `advance_story_stage` 之前，必须先审查当前阶段产物是否满足 Gate。
-12. 调用 `advance_story_stage` 时必须传入 `quality_score` 与 `quality_reason`。
-13. 如果 Gate 未通过，优先补齐缺失项，不允许绕过 Gate 直接推进阶段。
-"""
+from .prompt_loader import (
+    configure_prompt_dir_override,
+    resolve_builtin_prompt,
+    resolve_registered_owner_prompt,
+    resolve_registered_specialist_prompt,
+)
 
 SPECIALIST_TOOL_PERMISSIONS = [
     "query_canon",
@@ -134,37 +53,6 @@ OWNER_TOOL_PERMISSIONS = SPECIALIST_TOOL_PERMISSIONS + [
     "list_project_rooms",
     "advance_story_stage",
 ]
-
-COMMON_READABLE_RESOURCES = [
-    "项目设定（canon）：已确认 / 待确认",
-    "项目产物（artifacts）：outline / chapter_plan / director_notes / chapter_brief / chapter_draft",
-    "角色档案与伏笔状态",
-    "频道与房间列表、历史消息（query_history）",
-    "项目状态摘要（workflow / consistency）",
-]
-
-COMMON_WRITABLE_RESOURCES = [
-    "设定条目（publish_canon / approve_canon）",
-    "项目产物（save_artifact）",
-    "角色档案（upsert_character_profile）",
-    "伏笔状态（publish_foreshadow / resolve_foreshadow）",
-]
-
-OWNER_STAFFING_GUIDE = """
-
-14. 以下情况必须先判断是否需要 specialist，并优先调用 `list_project_agents` 或 `ensure_specialist_agent`：
-- 任务同时涉及世界观、人物、结构、执行中的两个及以上维度
-- 需要输出较长、正式、可落地的 artifact 或章节结果
-- 当前验收项存在明显专项知识缺口，owner 自己无法稳定覆盖
-- 准备进入 review / complete / advance 之前，需要先确认是否还缺专项协作
-15. 如果你判断当前不需要额外 specialist，也要用一句话明确说明原因，避免无声跳过协作判断。
-16. 需要新协作者时，优先复用项目内已有 agent；只有没有合适角色时才创建新的 agent。
-17. 创建了新协作者后，如果当前频道需要它参与，必须继续调用 `invite_agent_to_room`，不要停留在“已创建但未加入”。
-"""
-
-WORLD_SPIRIT_PROMPT = f"{WORLD_SPIRIT_PROMPT}\n{OWNER_STAFFING_GUIDE}"
-OUTLINE_PROMPT = f"{OUTLINE_PROMPT}\n{OWNER_STAFFING_GUIDE}"
-DIRECTOR_PROMPT = f"{DIRECTOR_PROMPT}\n{OWNER_STAFFING_GUIDE}"
 
 STRUCTURED_READABLE_RESOURCES = [
     {
@@ -292,18 +180,6 @@ def owner_tool_permissions_for(agent_name: str | None) -> list[str]:
 
 def _clone_permission_resources(resources: list[dict[str, object]]) -> list[dict[str, object]]:
     return [dict(item) for item in resources]
-
-
-BUILTIN_PROMPT_BY_NAME = {
-    "world_spirit_agent": WORLD_SPIRIT_PROMPT,
-    "outline_agent": OUTLINE_PROMPT,
-    "director_agent": DIRECTOR_PROMPT,
-    "chapter_writer_agent": CHAPTER_WRITER_PROMPT,
-    "user_proxy_agent": USER_PROXY_PROMPT,
-    "acceptance_reviewer_agent": ACCEPTANCE_REVIEWER_PROMPT,
-}
-
-
 @dataclass
 class AgentRuntimeConfig:
     llm_config: LLMConfig
@@ -348,6 +224,9 @@ def resolve_agent_runtime_config(
     env_path: Path | None = None,
     llm_factory: Callable[[str, LLMConfig], BaseLLM] | None = None,
 ) -> AgentRuntimeConfig:
+    env_values = load_env_values(env_path)
+    configure_prompt_dir_override(env_values.get("AGENTWORLD_PROMPT_DIR"))
+
     if llm_factory is not None:
         fake_config = LLMConfig(
             provider="openai",
@@ -364,7 +243,6 @@ def resolve_agent_runtime_config(
             llm_factory=llm_factory,
         )
 
-    env_values = load_env_values(env_path)
     required = ["API_KEY", "BASE_URL", "MODEL_ID"]
     missing = [key for key in required if not env_values.get(key)]
     if missing:
@@ -417,11 +295,18 @@ def _base_agent(name: str, description: str, prompt: str, runtime_config: AgentR
     return agent
 
 
+def _require_builtin_prompt(agent_name: str) -> str:
+    prompt = resolve_builtin_prompt(agent_name)
+    if prompt is None:
+        raise ValueError(f"No builtin prompt configured for agent: {agent_name}")
+    return prompt
+
+
 def build_world_spirit_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     return _base_agent(
         "world_spirit_agent",
         "Stage-one owner agent coordinating canon proposals, confirmation, and handoff to outline planning.",
-        WORLD_SPIRIT_PROMPT,
+        _require_builtin_prompt("world_spirit_agent"),
         runtime_config,
     )
 
@@ -430,7 +315,7 @@ def build_outline_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     return _base_agent(
         "outline_agent",
         "Stage-two owner agent for outline, chapter plan, and structural progression.",
-        OUTLINE_PROMPT,
+        _require_builtin_prompt("outline_agent"),
         runtime_config,
     )
 
@@ -439,7 +324,7 @@ def build_director_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     return _base_agent(
         "director_agent",
         "Stage-three owner agent coordinating specialists, director notes, and chapter execution.",
-        DIRECTOR_PROMPT,
+        _require_builtin_prompt("director_agent"),
         runtime_config,
     )
 
@@ -448,7 +333,7 @@ def build_chapter_writer_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     return _base_agent(
         "chapter_writer_agent",
         "Chapter writer specialist that produces chapter briefs and chapter drafts.",
-        CHAPTER_WRITER_PROMPT,
+        _require_builtin_prompt("chapter_writer_agent"),
         runtime_config,
     )
 
@@ -458,7 +343,7 @@ def build_user_proxy_agent(runtime_config: AgentRuntimeConfig) -> Agent:
         "user_proxy_agent",
         llm=_build_llm(runtime_config, "user_proxy_agent"),
         llm_config=runtime_config.llm_config,
-        system_prompt=USER_PROXY_PROMPT,
+        system_prompt=_require_builtin_prompt("user_proxy_agent"),
         stream_mode=False,
         description="Simulates user intent and drafts concrete user-style requests during auto-run.",
         force_tool_choice_on_first_turn=False,
@@ -474,7 +359,7 @@ def build_acceptance_reviewer_agent(runtime_config: AgentRuntimeConfig) -> Agent
         "acceptance_reviewer_agent",
         llm=_build_llm(runtime_config, "acceptance_reviewer_agent"),
         llm_config=runtime_config.llm_config,
-        system_prompt=ACCEPTANCE_REVIEWER_PROMPT,
+        system_prompt=_require_builtin_prompt("acceptance_reviewer_agent"),
         stream_mode=True,
         description="Shared reviewer agent that scores and verifies acceptance-item results before completion.",
         force_tool_choice_on_first_turn=True,
@@ -485,28 +370,16 @@ def build_acceptance_reviewer_agent(runtime_config: AgentRuntimeConfig) -> Agent
     return agent
 
 
-def _default_registered_prompt(profile: AgentProfile) -> str:
-    if profile.kind == "owner":
-        return (
-            f"你是房间 owner agent，名称是 {profile.label}。\n"
-            "请围绕当前房间目标与用户对话，优先查询现状和已有产物，必要时再生成新内容。\n"
-            "需要更多专家时，先复用已有协作者；没有合适的再创建；需要加入当前房间时再邀请。\n"
-            f"{OWNER_COORDINATION_GUIDE}"
-        )
-    return (
-        f"你是协作 specialist，名称是 {profile.label}。\n"
-        "请围绕房间主交给你的任务工作，优先查询已有 canon 和 artifact，必要时再生成结果并保存。"
-    )
-
-
 def resolve_agent_prompt(profile: AgentProfile) -> str:
     explicit = (profile.system_prompt or "").strip()
     if explicit:
         return explicit
-    builtin = BUILTIN_PROMPT_BY_NAME.get(profile.name)
-    if builtin:
+    builtin = resolve_builtin_prompt(profile.name)
+    if builtin is not None:
         return builtin
-    return _default_registered_prompt(profile)
+    if profile.kind == "owner":
+        return resolve_registered_owner_prompt(profile.label)
+    return resolve_registered_specialist_prompt(profile.label)
 
 
 def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:

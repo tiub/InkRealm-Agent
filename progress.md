@@ -81,3 +81,47 @@
 | 目标是什么？ | 在已完成 owner 协作治理第一批能力的基础上，补齐跨阶段返工与恢复推进机制 |
 | 我学到了什么？ | 先收窄边界和增强可见性后，owner 才更容易真的做协作治理；阶段打回会是下一轮的核心状态机工作 |
 | 我做了什么？ | 已完成 owner 权限分层、协作触发 prompt 强化、资源详情点击，以及对应测试与构建验证 |
+
+## 2026-04-01 Maintenance Track: Repo Baseline and Service Modularization
+
+### Completed
+- Initialized a local git repository for `d:\V2` and created the baseline commit `c41e3ec chore: initialize monorepo baseline`
+- Added [`d:\V2\.gitignore`](d:/V2/.gitignore) for local runtime data, caches, and frontend dependencies
+- Added [`d:\V2\docs\repository-boundaries.md`](d:/V2/docs/repository-boundaries.md) to document the current monorepo boundary decision
+- Extracted the first service modularization slice into [`d:\V2\agentworld_app\src\agentworld_app\domain\content_services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/content_services.py), [`d:\V2\agentworld_app\src\agentworld_app\domain\agent_services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/agent_services.py), and [`d:\V2\agentworld_app\src\agentworld_app\domain\room_services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/room_services.py)
+- Updated [`d:\V2\agentworld_app\src\agentworld_app\app.py`](d:/V2/agentworld_app/src/agentworld_app/app.py) to assemble runtime services from the new focused modules
+- Kept [`d:\V2\agentworld_app\src\agentworld_app\domain\services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/services.py) as the compatibility surface for existing imports while the new modules take over active construction paths
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `19 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `24 passed`
+
+### Next
+- Slim [`d:\V2\agentworld_app\src\agentworld_app\domain\services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/services.py) further by relocating the remaining checklist/container logic into focused modules or a smaller facade
+- Choose the next large-file slice after this baseline, most likely [`d:\V2\agentworld_app\src\agentworld_app\web\studio.py`](d:/V2/agentworld_app/src/agentworld_app/web/studio.py) or [`d:\V2\agentworld_app\src\agentworld_app\storage\repositories.py`](d:/V2/agentworld_app/src/agentworld_app/storage/repositories.py)
+
+## 2026-04-01 Implementation Track: Streaming UX Fix and Service Facade Cleanup
+
+### Completed
+- Fixed streaming preview rendering so in-progress content is sanitized before display instead of showing raw internal tool traces or context wrappers
+- Added `updated_at` metadata to streaming preview items in [`d:\V2\agentworld_app\src\agentworld_app\web\snapshot_builder.py`](d:/V2/agentworld_app/src/agentworld_app/web/snapshot_builder.py)
+- Updated [`d:\V2\react\src\components\ChannelDiscussion.tsx`](d:/V2/react/src/components/ChannelDiscussion.tsx) to hide stale stream placeholders once the corresponding assistant reply is already present in conversation
+- Extended [`d:\V2\react\src\lib\types.ts`](d:/V2/react/src/lib/types.ts) so stream preview items can carry completion-aware metadata
+- Extracted acceptance checklist logic into [`d:\V2\agentworld_app\src\agentworld_app\domain\acceptance_services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/acceptance_services.py)
+- Extracted the orchestration container into [`d:\V2\agentworld_app\src\agentworld_app\domain\service_container.py`](d:/V2/agentworld_app/src/agentworld_app/domain/service_container.py)
+- Reduced [`d:\V2\agentworld_app\src\agentworld_app\domain\services.py`](d:/V2/agentworld_app/src/agentworld_app/domain/services.py) to a lightweight compatibility facade
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `19 passed`
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `24 passed`
+- `npm run build` -> success, generated `index-DRBBL851.js`
+
+### Notes
+- The frontend production bundle was rebuilt, so the previous hashed asset `index-CZBYpJuw.js` was replaced by `index-DRBBL851.js`
+- Prompt externalization from `runtime/agents.py` is still a good next slice, but it was not included in this implementation batch
+
+## 2026-04-01 Prompt Externalization Follow-up
+- Completed the runtime prompt migration in `agentworld_app/src/agentworld_app/runtime/agents.py`.
+- Wired `.env` support for `AGENTWORLD_PROMPT_DIR` through `resolve_agent_runtime_config()`.
+- Added regression tests in `agentworld_app/tests/test_prompt_loader.py`.
+- Verification: `python -m pytest d:\V2\agentworld_app\tests -q` -> `26 passed`.
