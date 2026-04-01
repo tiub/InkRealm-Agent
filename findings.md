@@ -272,3 +272,16 @@
 ### 4. `source_type="rollback"` needs explicit UI treatment
 - If rollback-generated acceptance items are rendered as generic custom items, users lose an important workflow cue.
 - A dedicated `回退项` label makes the checklist easier to scan and explains why that item exists.
+## 2026-04-01 Frontend Rollback Test Coverage Findings
+
+### 1. Helper extraction is the cheapest reliable test seam in the current frontend
+- `ChannelDiscussion.tsx` is still a very large stateful component.
+- Extracting pure rollback display helpers gives us meaningful regression coverage without first paying the cost of component-test scaffolding and heavy mocking.
+
+### 2. The highest-value rollback rules are priority and labeling rules
+- Badge priority, status labels, relation labels, and route labels are easy to regress during UI refactors.
+- These rules directly affect what users see in the room list and rollback cards, so locking them with fast unit tests is worthwhile even before dialog-level render tests exist.
+
+### 3. Lint is currently green enough for shipping, but not yet clean
+- `npm run lint` returns success with warnings only.
+- The remaining warnings are maintenance debt rather than release blockers, so they should be tracked as a follow-up cleanup slice instead of being folded into every feature change.

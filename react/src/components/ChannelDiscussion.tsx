@@ -50,6 +50,14 @@ import {
   streamChat,
   updateAcceptanceItem,
 } from "@/lib/api";
+import {
+  buildRoomRollbackBadge,
+  compareRollbackRequests,
+  resolveRollbackRelationLabel,
+  resolveRollbackRouteLabel,
+  resolveRollbackSeverityLabel,
+  resolveRollbackStatusLabel,
+} from "@/lib/rollback-ui";
 import { artifactDisplayName, formatDate } from "@/lib/story";
 import type {
   AgentPermissionProfile,
@@ -797,96 +805,6 @@ function resolveAcceptanceSourceLabel(sourceType: AcceptanceItem["source_type"])
     return "回退项";
   }
   return "自定义项";
-}
-
-function compareRollbackRequests(left: RollbackRequest, right: RollbackRequest): number {
-  const leftSeverity = left.severity === "hard" ? 0 : 1;
-  const rightSeverity = right.severity === "hard" ? 0 : 1;
-  if (leftSeverity !== rightSeverity) {
-    return leftSeverity - rightSeverity;
-  }
-  return right.created_at.localeCompare(left.created_at);
-}
-
-function resolveRollbackRouteLabel(
-  request: RollbackRequest,
-  roomTitleByStage: Record<string, string>
-): string {
-  const sourceLabel = roomTitleByStage[request.source_room_stage] ?? resolveRoomStageLabel(request.source_room_stage);
-  const targetLabel = roomTitleByStage[request.target_room_stage] ?? resolveRoomStageLabel(request.target_room_stage);
-  return `${sourceLabel} -> ${targetLabel}`;
-}
-
-function resolveRollbackRelationLabel(request: RollbackRequest, currentRoomStage: string): string {
-  if (request.target_room_stage === currentRoomStage) {
-    return request.severity === "hard" ? "当前频道待修补" : "当前频道补充中";
-  }
-  if (request.source_room_stage === currentRoomStage) {
-    return request.severity === "hard" ? "当前频道等待上游修复" : "当前频道已发起补充请求";
-  }
-  return "跨频道回退";
-}
-
-function resolveRollbackSeverityLabel(severity: RollbackRequest["severity"]): string {
-  return severity === "hard" ? "硬回退" : "软回退";
-}
-
-function resolveRollbackStatusLabel(status: RollbackRequest["status"]): string {
-  if (status === "open") {
-    return "处理中";
-  }
-  if (status === "resolved") {
-    return "已解决";
-  }
-  return "已归档";
-}
-
-function buildRoomRollbackBadge(
-  roomStage: string,
-  requests: RollbackRequest[]
-): { label: string; className: string } | null {
-  const openRequests = requests.filter((request) => request.status === "open");
-  const incomingHard = openRequests.filter(
-    (request) => request.target_room_stage === roomStage && request.severity === "hard"
-  ).length;
-  if (incomingHard) {
-    return {
-      label: `待修补 ${incomingHard}`,
-      className: "border-amber-300 bg-amber-50 text-amber-700",
-    };
-  }
-
-  const outgoingHard = openRequests.filter(
-    (request) => request.source_room_stage === roomStage && request.severity === "hard"
-  ).length;
-  if (outgoingHard) {
-    return {
-      label: `回退中 ${outgoingHard}`,
-      className: "border-rose-300 bg-rose-50 text-rose-700",
-    };
-  }
-
-  const incomingSoft = openRequests.filter(
-    (request) => request.target_room_stage === roomStage && request.severity === "soft"
-  ).length;
-  if (incomingSoft) {
-    return {
-      label: `补充请求 ${incomingSoft}`,
-      className: "border-sky-300 bg-sky-50 text-sky-700",
-    };
-  }
-
-  const outgoingSoft = openRequests.filter(
-    (request) => request.source_room_stage === roomStage && request.severity === "soft"
-  ).length;
-  if (outgoingSoft) {
-    return {
-      label: `待跟进 ${outgoingSoft}`,
-      className: "border-indigo-300 bg-indigo-50 text-indigo-700",
-    };
-  }
-
-  return null;
 }
 
 function moveItem<T>(items: T[], fromId: string, toId: string, getId: (item: T) => string): T[] {
@@ -2295,7 +2213,7 @@ const ChannelDiscussion = ({
                       <Badge variant="outline">{resolveRollbackRelationLabel(request, roomStage)}</Badge>
                     </div>
                     <div className="mt-2 text-sm font-medium text-foreground">
-                      {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                      {resolveRollbackRouteLabel(request, roomTitleByStage, resolveRoomStageLabel)}
                     </div>
                     <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.reason}</div>
                   </div>
@@ -2933,7 +2851,7 @@ const ChannelDiscussion = ({
                         <Badge variant="outline">{resolveRollbackStatusLabel(request.status)}</Badge>
                       </div>
                       <div className="mt-2 text-sm font-medium text-foreground">
-                        {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                        {resolveRollbackRouteLabel(request, roomTitleByStage, resolveRoomStageLabel)}
                       </div>
                       <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.reason}</div>
                       {request.expected_fix.trim() ? (
@@ -3008,7 +2926,7 @@ const ChannelDiscussion = ({
                             </Badge>
                           </div>
                           <div className="mt-2 text-sm font-medium text-foreground">
-                            {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                            {resolveRollbackRouteLabel(request, roomTitleByStage, resolveRoomStageLabel)}
                           </div>
                           <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.resolution_note?.trim() || request.reason}</div>
                         </button>
@@ -3046,7 +2964,7 @@ const ChannelDiscussion = ({
                         </Badge>
                       </div>
                       <div className="mt-2 text-sm font-medium text-foreground">
-                        {resolveRollbackRouteLabel(request, roomTitleByStage)}
+                        {resolveRollbackRouteLabel(request, roomTitleByStage, resolveRoomStageLabel)}
                       </div>
                       <div className="mt-1 text-xs leading-5 text-muted-foreground">{request.resolution_note?.trim() || request.reason}</div>
                     </button>
@@ -4618,7 +4536,7 @@ const ChannelDiscussion = ({
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">
-                        {resolveRollbackRouteLabel(selectedDetail.request, roomTitleByStage)}
+                        {resolveRollbackRouteLabel(selectedDetail.request, roomTitleByStage, resolveRoomStageLabel)}
                       </div>
                       <div className="mt-2 text-2xl font-semibold tracking-tight">
                         {resolveRollbackRelationLabel(selectedDetail.request, roomStage)}

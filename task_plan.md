@@ -195,3 +195,15 @@
 - Remaining likely next steps:
 - Decide whether Stage 6 should add automated frontend regression coverage for the rollback summary cards and detail dialog.
 - Decide whether resolved rollback history needs filtering or pagination if the project accumulates many rollback records.
+## 2026-04-01 Addendum: Frontend Rollback Regression Coverage
+- Stage 6 remains `in_progress`, but the frontend now has its first rollback-specific automated checks.
+- Completed in this slice:
+- Added a lightweight test harness to `react` with a `test` script powered by `vitest`.
+- Extracted pure rollback UI helper logic into `react/src/lib/rollback-ui.ts` so sorting, relation labels, route labels, status labels, and room badge rules can be tested without mounting the full discussion component.
+- Added `react/src/lib/rollback-ui.test.ts` covering the core rollback display rules that drive the room list and rollback summary cards.
+- Rebuilt the frontend bundle again after the helper extraction; the current static asset pair is:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-Dy6S5cs_.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
+- Remaining likely next steps:
+- Decide whether to stop at helper-level coverage or extend Stage 6 with a rendered component test for the rollback detail dialog interactions.
+- Decide whether to clean up the existing frontend lint warnings in `ChannelDiscussion.tsx` and shared UI primitives as a separate maintenance slice.

@@ -289,3 +289,23 @@
 - This closes the main UI gap from the previous rollback visibility slice: rollback requests are now first-class detail records, not just summary cards.
 - Stage 4 still remains `in_progress` overall because the broader plan still tracks remaining workflow/testing follow-up beyond this UI pass.
 - Phase 5 prompt optimization remains intentionally untouched in this batch, matching the current plan ordering.
+## 2026-04-01 Stage 6 Follow-up: Frontend Rollback Helper Tests
+
+### Completed
+- Added a minimal frontend test entrypoint in `react/package.json` with `vitest run`.
+- Installed the smallest new dev dependency set needed for this track: `vitest` plus `jsdom`.
+- Extracted rollback presentation helpers from `react/src/components/ChannelDiscussion.tsx` into `react/src/lib/rollback-ui.ts`.
+- Added `react/src/lib/rollback-ui.test.ts` to cover rollback ordering, room-badge priority, route labels, relation labels, severity labels, and status labels.
+- Updated `react/src/components/ChannelDiscussion.tsx` to consume the shared helper module so the tested logic is the same logic used by the UI.
+
+### Verification
+- `npm run test` in `d:\V2\react` -> `5 passed`
+- `npm run build` in `d:\V2\react` -> success
+- `npm run lint` in `d:\V2\react` -> 0 errors, 15 warnings
+- Current frontend assets after this rebuild:
+- `agentworld_app/src/agentworld_app/web/static/assets/index-Dy6S5cs_.js`
+- `agentworld_app/src/agentworld_app/web/static/assets/index-BmNmpJvM.css`
+
+### Notes
+- The lint warnings are pre-existing style/maintenance warnings, mainly `react-hooks/exhaustive-deps` suggestions in `ChannelDiscussion.tsx` and `react-refresh/only-export-components` warnings in shared UI primitive files.
+- This gives Stage 6 a real frontend regression foothold without introducing the heavier setup cost of full component-render tests yet.
