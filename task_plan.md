@@ -207,3 +207,16 @@
 - Remaining likely next steps:
 - Decide whether to stop at helper-level coverage or extend Stage 6 with a rendered component test for the rollback detail dialog interactions.
 - Decide whether to clean up the existing frontend lint warnings in `ChannelDiscussion.tsx` and shared UI primitives as a separate maintenance slice.
+## 2026-04-01 Addendum: Frontend Rollback Interaction Tests
+- Stage 6 remains `in_progress`, and the rollback UI now has rendered interaction coverage in addition to helper coverage.
+- Completed in this slice:
+- Added `react/src/components/ChannelDiscussion.rollback.test.tsx` to verify:
+- users can open rollback detail from an active rollback card
+- the rollback detail dialog shows key route / reason / expected-fix / linked-item data
+- jumping from rollback detail into the repair room calls the provided room-activation flow
+- resolved rollback history still remains inspectable even when there are no open rollback requests
+- Added `react/src/test/setup.ts` with the minimal jsdom/browser polyfills needed for the current Radix + scroll-area based UI.
+- Added `@testing-library/react` and `@testing-library/user-event` as dev dependencies for rendered interaction tests.
+- Remaining likely next steps:
+- Decide whether to treat the remaining lint warnings as the next maintenance slice.
+- Decide whether to add accessibility descriptions to the current dialogs, since Radix warns in tests when dialog content has no explicit description.

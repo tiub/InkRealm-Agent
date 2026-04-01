@@ -309,3 +309,21 @@
 ### Notes
 - The lint warnings are pre-existing style/maintenance warnings, mainly `react-hooks/exhaustive-deps` suggestions in `ChannelDiscussion.tsx` and `react-refresh/only-export-components` warnings in shared UI primitive files.
 - This gives Stage 6 a real frontend regression foothold without introducing the heavier setup cost of full component-render tests yet.
+## 2026-04-01 Stage 6 Follow-up: Frontend Rollback Interaction Tests
+
+### Completed
+- Added rendered rollback interaction coverage in `react/src/components/ChannelDiscussion.rollback.test.tsx`.
+- Added `react/src/test/setup.ts` for shared jsdom polyfills and automatic cleanup between tests.
+- Installed `@testing-library/react` and `@testing-library/user-event` so the rollback UI can be exercised through real button clicks instead of helper-only assertions.
+- Covered two key user-facing flows:
+- opening rollback detail from an active rollback card and jumping into the repair room
+- opening rollback detail from resolved-history fallback cards when no open rollback remains
+
+### Verification
+- `npm run test` in `d:\V2\react` -> `7 passed`
+- `npm run build` in `d:\V2\react` -> success
+- `npm run lint` in `d:\V2\react` -> 0 errors, 15 warnings
+
+### Notes
+- The current warnings still come from the previously identified hook-dependency and fast-refresh rules, not from the new tests.
+- This moves Stage 6 beyond helper-level regression coverage into actual rendered rollback interaction coverage.

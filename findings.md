@@ -285,3 +285,16 @@
 ### 3. Lint is currently green enough for shipping, but not yet clean
 - `npm run lint` returns success with warnings only.
 - The remaining warnings are maintenance debt rather than release blockers, so they should be tracked as a follow-up cleanup slice instead of being folded into every feature change.
+## 2026-04-01 Frontend Rollback Interaction Test Findings
+
+### 1. A small jsdom setup layer is enough to render the current rollback flows
+- The main blockers were browser-ish APIs such as `requestAnimationFrame`, scroll helpers, `ResizeObserver`, `IntersectionObserver`, and `PointerEvent`.
+- A narrow setup file is sufficient; we do not need a much heavier custom test environment yet.
+
+### 2. Dialog assertions need scoped queries because rollback text is intentionally repeated
+- The rollback UI repeats route and reason text in both summary cards and detail sections.
+- Using dialog-scoped queries is the stable way to test the rendered experience without turning the UI copy itself into a brittle selector contract.
+
+### 3. Rendered tests now cover the highest-value user interaction path
+- Helper tests already protected sorting and labeling rules.
+- The new rendered tests add confidence that users can actually open rollback detail and navigate into the repair room, which is the core workflow outcome of this feature.
