@@ -435,10 +435,14 @@ class SnapshotBuilder:
                         "sender": sender_id,
                         "label": self._sender_label(project_id, sender_id),
                         "content": "",
+                        "updated_at": packet.timestamp.isoformat(),
+                        "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
                     }
                     preview_by_sender[sender_id] = item
                     active_sender_ids.append(sender_id)
                 item["content"] += str(packet.content)
+                item["updated_at"] = packet.timestamp.isoformat()
+                item["acceptance_item_id"] = packet.get_metadata("acceptance_item_id")
                 continue
 
             if sender_id in preview_by_sender:

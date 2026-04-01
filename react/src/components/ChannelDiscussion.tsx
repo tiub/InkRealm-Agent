@@ -319,6 +319,26 @@ function stripInlineToolTelemetry(content: string): string {
   return jsonishNarrative || content;
 }
 
+function stripRoomContextEnvelope(content: string): string {
+  const normalized = content.trimStart();
+  if (!normalized.startsWith("<<ROOM_CONTEXT>>")) {
+    return content;
+  }
+  for (const separator of ["\n\n", "\n"]) {
+    const index = normalized.indexOf(separator);
+    if (index < 0) {
+      continue;
+    }
+    return normalized.slice(index + separator.length);
+  }
+  return "";
+}
+
+function sanitizeStreamPreviewContent(content: string): string {
+  const withoutContext = stripRoomContextEnvelope(content);
+  return stripInlineToolTelemetry(withoutContext).replace(/^\s+/, "");
+}
+
 function hasStableStreamingEnding(content: string): boolean {
   if (!content) {
     return false;
@@ -932,8 +952,40 @@ const ChannelDiscussion = ({
   const currentRoom = incomingSnapshot.current_room;
   const activeConversation = streamPreview?.conversation ?? incomingSnapshot.conversation;
   const activeActivity = streamPreview?.activity ?? incomingSnapshot.activity;
-  const activeStreamPreview = (streamPreview?.stream_preview ?? incomingSnapshot.stream_preview).filter(
-    (item) => item.content.trim() || item.label.trim()
+  const latestAssistantMessageBySender = useMemo(() => {
+    const latestBySender: Record<string, string> = {};
+    for (const item of activeConversation) {
+      if (item.role !== "assistant") {
+        continue;
+      }
+      const senderId = item.sender?.trim();
+      if (!senderId) {
+        continue;
+      }
+      if (!latestBySender[senderId] || latestBySender[senderId] < item.timestamp) {
+        latestBySender[senderId] = item.timestamp;
+      }
+    }
+    return latestBySender;
+  }, [activeConversation]);
+  const activeStreamPreview = useMemo(
+    () =>
+      (streamPreview?.stream_preview ?? incomingSnapshot.stream_preview)
+        .map((item) => ({
+          ...item,
+          content: buildStableStreamingContent(sanitizeStreamPreviewContent(item.content)),
+        }))
+        .filter((item) => {
+          if (!(item.content.trim() || item.label.trim())) {
+            return false;
+          }
+          const latestAssistantTimestamp = latestAssistantMessageBySender[item.sender];
+          if (!item.updated_at || !latestAssistantTimestamp) {
+            return true;
+          }
+          return latestAssistantTimestamp < item.updated_at;
+        }),
+    [incomingSnapshot.stream_preview, latestAssistantMessageBySender, streamPreview?.stream_preview]
   );
 
   const approvedCanon = useMemo(
@@ -1166,15 +1218,15 @@ const ChannelDiscussion = ({
       left.timestamp.localeCompare(right.timestamp)
     );
 
-    return [
-      ...merged,
-      ...activeStreamPreview.map((item, index) => ({
-        id: `stream-${item.sender}-${index}`,
-        type: "stream" as const,
-        label: item.label,
-        content: buildStableStreamingContent(item.content),
-      })),
-    ];
+      return [
+        ...merged,
+        ...activeStreamPreview.map((item, index) => ({
+          id: `stream-${item.sender}-${index}`,
+          type: "stream" as const,
+          label: item.label,
+          content: item.content,
+        })),
+      ];
   }, [activeActivity, activeConversation, activeStreamPreview]);
 
   useEffect(() => {

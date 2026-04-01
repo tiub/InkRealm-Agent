@@ -89,6 +89,8 @@ export interface StreamPreviewItem {
   sender: string;
   label: string;
   content: string;
+  updated_at?: string;
+  acceptance_item_id?: string | null;
 }
 
 export interface CanonEntry {
