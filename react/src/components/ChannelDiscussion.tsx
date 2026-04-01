@@ -20,6 +20,7 @@
   Wrench,
 } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -969,6 +970,11 @@ function extractComposerMentionState(text: string, cursor: number): ComposerMent
   };
 }
 
+function isScrollViewportNearBottom(element: HTMLElement, threshold = 72): boolean {
+  const remaining = element.scrollHeight - element.clientHeight - element.scrollTop;
+  return remaining <= threshold;
+}
+
 const ChannelDiscussion = ({
   projectId,
   snapshot: incomingSnapshot,
@@ -979,6 +985,9 @@ const ChannelDiscussion = ({
 }: ChannelDiscussionProps) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const conversationScrollAreaRef = useRef<HTMLDivElement | null>(null);
+  const conversationScrollViewportRef = useRef<HTMLElement | null>(null);
+  const shouldStickConversationToBottomRef = useRef(true);
   const [message, setMessage] = useState("");
   const [composerCursor, setComposerCursor] = useState(0);
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
@@ -1289,6 +1298,29 @@ const ChannelDiscussion = ({
     }
     return snapshot.chapters.find((chapter) => chapter.chapter_id === chapterId) ?? null;
   }, [selectedAcceptanceDetail, snapshot.chapters]);
+  const resolveConversationViewport = useCallback(() => {
+    const currentViewport = conversationScrollViewportRef.current;
+    if (currentViewport && conversationScrollAreaRef.current?.contains(currentViewport)) {
+      return currentViewport;
+    }
+    const nextViewport =
+      conversationScrollAreaRef.current?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null;
+    conversationScrollViewportRef.current = nextViewport;
+    return nextViewport;
+  }, []);
+  const scrollConversationToBottom = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      const viewport = resolveConversationViewport();
+      if (!viewport) {
+        return;
+      }
+      viewport.scrollTo({
+        top: viewport.scrollHeight,
+        behavior,
+      });
+    },
+    [resolveConversationViewport]
+  );
 
   useEffect(() => {
     if (!agentProfileOpen || !selectedAgent) {
@@ -1344,10 +1376,64 @@ const ChannelDiscussion = ({
         })),
       ];
   }, [activeActivity, activeConversation, activeStreamPreview]);
+  const conversationScrollSignature = useMemo(() => {
+    const lastFeedItem = feed[feed.length - 1];
+    const lastAutoRunStep = roomAutoRunSteps[roomAutoRunSteps.length - 1];
+    return [
+      roomStage,
+      feed.length,
+      lastFeedItem?.id ?? "empty",
+      lastFeedItem?.type ?? "none",
+      lastFeedItem?.content.length ?? 0,
+      lastFeedItem?.content.slice(-24) ?? "",
+      autoRunTraceVisible ? roomAutoRunSteps.length : 0,
+      lastAutoRunStep?.step_id ?? "",
+      autoRunJob?.status ?? "",
+    ].join("|");
+  }, [autoRunJob?.status, autoRunTraceVisible, feed, roomAutoRunSteps, roomStage]);
 
   useEffect(() => {
     setRoomSeenMap(readRoomSeenMap(projectId));
   }, [projectId]);
+
+  useEffect(() => {
+    const viewport = resolveConversationViewport();
+    if (!viewport) {
+      return;
+    }
+
+    const handleScroll = () => {
+      shouldStickConversationToBottomRef.current = isScrollViewportNearBottom(viewport);
+    };
+
+    handleScroll();
+    viewport.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener("scroll", handleScroll);
+    };
+  }, [resolveConversationViewport, roomStage]);
+
+  useEffect(() => {
+    shouldStickConversationToBottomRef.current = true;
+    const rafId = window.requestAnimationFrame(() => {
+      scrollConversationToBottom("auto");
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [projectId, roomStage, scrollConversationToBottom]);
+
+  useEffect(() => {
+    if (!shouldStickConversationToBottomRef.current) {
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      scrollConversationToBottom("auto");
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [conversationScrollSignature, scrollConversationToBottom]);
 
   useEffect(() => {
     setChecklistExpanded(false);
@@ -1448,6 +1534,10 @@ const ChannelDiscussion = ({
       setComposerCursor(0);
     }
 
+    shouldStickConversationToBottomRef.current = true;
+    window.requestAnimationFrame(() => {
+      scrollConversationToBottom("smooth");
+    });
     setIsSending(true);
     setStreamPreview(null);
     let didSyncSnapshot = false;
@@ -2812,7 +2902,8 @@ const ChannelDiscussion = ({
           </div>
 
             <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] overflow-hidden">
-              <ScrollArea className="h-full min-h-0 px-4 py-4">
+              <div ref={conversationScrollAreaRef} className="h-full min-h-0">
+                <ScrollArea className="h-full min-h-0 px-4 py-4">
               {feed.length || autoRunTraceVisible ? (
                 <div className="space-y-5 pb-4">
                   {autoRunTraceVisible ? (
@@ -2995,7 +3086,8 @@ const ChannelDiscussion = ({
                   </div>
                 </div>
               )}
-            </ScrollArea>
+                </ScrollArea>
+              </div>
 
             <div className="shrink-0 border-t border-border px-4 py-3">
               <div className="mb-3 flex flex-wrap gap-2">
