@@ -180,6 +180,7 @@ export interface AgentProfile {
   prompt_patch_source?: string | null;
   prompt_patch_updated_at?: string | null;
   experience_packs?: AgentExperiencePack[] | null;
+  experience_pack_reviews?: AgentExperiencePackReview[] | null;
   experience_pack_source?: string | null;
   experience_pack_updated_at?: string | null;
   optimizer_report?: AgentOptimizerReport | null;
@@ -209,6 +210,27 @@ export interface AgentExperiencePack {
   description?: string;
   content?: string;
   source?: string;
+}
+
+export interface AgentExperiencePackReview {
+  proposal_id: string;
+  layer?: string;
+  status: "pending_review" | "applied" | "rejected";
+  summary: string;
+  reason?: string | null;
+  source_families?: string[];
+  source_family_labels?: string[];
+  recommendation_summaries?: string[];
+  suggested_pack_names?: string[];
+  selected_pack_names?: string[];
+  applied_pack_names?: string[];
+  created_at?: string | null;
+  updated_at?: string | null;
+  optimized_at?: string | null;
+  reviewed_at?: string | null;
+  optimizer_source?: string | null;
+  review_source?: string | null;
+  review_note?: string | null;
 }
 
 export interface AgentOptimizerRecommendation {
@@ -255,6 +277,10 @@ export interface AgentOptimizerLayerProposal {
   hold_reason?: string;
   applied_at?: string;
   applied_artifact?: string;
+  review_proposal_id?: string;
+  review_status?: string;
+  suggested_pack_names?: string[];
+  selected_pack_names?: string[];
 }
 
 export interface AgentOptimizerExecutionSummary {

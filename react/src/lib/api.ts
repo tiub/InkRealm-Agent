@@ -160,6 +160,32 @@ export async function updateAgentExperiencePacks(
   return response.snapshot;
 }
 
+export async function reviewAgentExperiencePackProposal(
+  projectId: string,
+  agentId: string,
+  proposalId: string,
+  input: {
+    decision: "apply" | "reject";
+    packNames?: string[];
+    note?: string;
+    source?: string;
+  }
+): Promise<ProjectSnapshot> {
+  const response = await request<{ agent: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/agents/${agentId}/experience-pack-proposals/${proposalId}/review`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        decision: input.decision,
+        pack_names: input.packNames ?? [],
+        note: input.note ?? "",
+        source: input.source ?? "manual_curator",
+      }),
+    }
+  );
+  return response.snapshot;
+}
+
 export async function createAcceptanceItem(projectId: string, input: CreateAcceptanceItemInput): Promise<ProjectSnapshot> {
   const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
     `/api/projects/${projectId}/acceptance-items`,

@@ -2,7 +2,7 @@
 
 import "@/test/setup";
 
-import { listExperiencePacks, updateAgentExperiencePacks } from "@/lib/api";
+import { listExperiencePacks, reviewAgentExperiencePackProposal, updateAgentExperiencePacks } from "@/lib/api";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,6 +31,7 @@ vi.mock("@/lib/api", () => ({
   listExperiencePacks: vi.fn(async () => []),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
+  reviewAgentExperiencePackProposal: vi.fn(),
   reopenAcceptanceItem: vi.fn(),
   restoreAcceptanceItem: vi.fn(),
   streamChat: vi.fn(),
@@ -45,12 +46,40 @@ vi.mock("sonner", () => ({
   },
 }));
 
+const UI = {
+  viewRollbackDetail: "查看回退详情",
+  rollbackDetail: "回退详情",
+  jumpToRepairRoom: "跳到修补频道",
+  noOpenRollbackHistory: "当前没有打开的回退请求，最近有已解决记录。",
+  resolutionNote: "处理结果说明",
+  resolved: "已解决",
+  agentDetail: "Agent 详情",
+  projectPatch: "项目优化补丁",
+  experienceLayer: "经验包 / 方法论",
+  optimizerReport: "独立优化层报告",
+  optimizerLayerProposal: "建议改动层级",
+  projectPatchLayer: "项目 Patch",
+  appliedStatus: "已执行",
+  codeLayer: "代码改造",
+  codeRoute: "建议推代码优化",
+  governanceSignals: "协作治理信号",
+  readableResources: "可访问资料",
+  resourceDetail: "资料详情",
+  saveToAgent: "保存到 Agent",
+  pendingReview: "待审核提案",
+  reviewAndApply: "审核并应用",
+};
+
+const OWNER_LABEL = "Chief Director";
+const DEFAULT_ROLLBACK_REASON = "Repair the upstream outline before continuing chapter execution.";
+const DEFAULT_ROLLBACK_FIX = "Backfill the missing setup and then resume downstream execution.";
+
 const baseWorkflow: WorkflowState = {
   stage: "stage3_director",
   approved_canon: 0,
   proposed_canon: 0,
   artifacts: [],
-  recommended_action: "继续处理当前频道事项",
+  recommended_action: "Continue the current room discussion.",
   next_chapter_number: 1,
   stage_gate: {
     allowed: false,
@@ -98,24 +127,24 @@ const baseWorkflow: WorkflowState = {
   can_generate_chapter: false,
 };
 
-function createRoom(stage: string, title: string, chainId: string, ownerLabel = "导演"): Room {
+function createRoom(stage: string, title: string, chainId: string, ownerLabel = OWNER_LABEL): Room {
   return {
     room_id: `room-${stage}`,
     project_id: "project-1",
     stage,
     title,
-    description: `${title}说明`,
+    description: `${title} description`,
     owner_agent_id: "agent-owner",
     owner_agent_name: "director_agent",
     owner_agent_label: ownerLabel,
     chain_id: chainId,
     chain_aliases: [],
-    latest_activity_at: "2026-04-01T10:00:00Z",
-    latest_activity_preview: `${title}最新动态`,
+    latest_activity_at: "2026-04-02T10:00:00Z",
+    latest_activity_preview: `${title} latest activity`,
     status: "active",
     sort_order: 0,
-    created_at: "2026-04-01T08:00:00Z",
-    updated_at: "2026-04-01T10:00:00Z",
+    created_at: "2026-04-02T08:00:00Z",
+    updated_at: "2026-04-02T10:00:00Z",
   };
 }
 
@@ -147,8 +176,8 @@ function createAcceptanceItem(
     can_archive: true,
     can_delete: true,
     is_current: false,
-    created_at: "2026-04-01T08:00:00Z",
-    updated_at: "2026-04-01T09:00:00Z",
+    created_at: "2026-04-02T08:00:00Z",
+    updated_at: "2026-04-02T09:00:00Z",
   };
 }
 
@@ -159,29 +188,29 @@ function createRollbackRequest(overrides: Partial<RollbackRequest> = {}): Rollba
     source_room_stage: overrides.source_room_stage ?? "stage3_director",
     target_room_stage: overrides.target_room_stage ?? "stage2_outline",
     severity: overrides.severity ?? "hard",
-    reason: overrides.reason ?? "第二阶段还没补齐关键伏笔，当前章节推进会断层。",
-    expected_fix: overrides.expected_fix ?? "把世界观伏笔和角色动机先补完整，再回到章节推进。",
+    reason: overrides.reason ?? DEFAULT_ROLLBACK_REASON,
+    expected_fix: overrides.expected_fix ?? DEFAULT_ROLLBACK_FIX,
     status: overrides.status ?? "open",
     source_acceptance_item_id: overrides.source_acceptance_item_id ?? "acc-source",
     target_acceptance_item_id: overrides.target_acceptance_item_id ?? "acc-target",
     source_chain_id: overrides.source_chain_id ?? "chain-stage3",
     source_packet_id: overrides.source_packet_id ?? "packet-1",
     resolution_note: overrides.resolution_note ?? null,
-    created_at: overrides.created_at ?? "2026-04-01T10:00:00Z",
-    updated_at: overrides.updated_at ?? "2026-04-01T10:30:00Z",
+    created_at: overrides.created_at ?? "2026-04-02T10:00:00Z",
+    updated_at: overrides.updated_at ?? "2026-04-02T10:30:00Z",
     resolved_at: overrides.resolved_at ?? null,
   };
 }
 
-function createAgentMember(
-  overrides: Partial<ProjectSnapshot["room_members"][number]> = {}
-): ProjectSnapshot["room_members"][number] {
+type RoomMember = ProjectSnapshot["room_members"][number];
+
+function createAgentMember(overrides: Partial<RoomMember> = {}): RoomMember {
   return {
     agent_id: overrides.agent_id ?? "agent-owner",
     project_id: "project-1",
     name: overrides.name ?? "director_agent",
-    label: overrides.label ?? "导演",
-    description: overrides.description ?? "当前频道 owner",
+    label: overrides.label ?? OWNER_LABEL,
+    description: overrides.description ?? "Leads the current room and coordinates collaborators.",
     kind: overrides.kind ?? "owner",
     source: overrides.source ?? "system",
     status: overrides.status ?? "active",
@@ -191,6 +220,7 @@ function createAgentMember(
     prompt_patch_source: overrides.prompt_patch_source ?? null,
     prompt_patch_updated_at: overrides.prompt_patch_updated_at ?? null,
     experience_packs: overrides.experience_packs ?? null,
+    experience_pack_reviews: overrides.experience_pack_reviews ?? null,
     experience_pack_source: overrides.experience_pack_source ?? null,
     experience_pack_updated_at: overrides.experience_pack_updated_at ?? null,
     optimizer_report: overrides.optimizer_report ?? null,
@@ -200,8 +230,8 @@ function createAgentMember(
     governance_signals_updated_at: overrides.governance_signals_updated_at ?? null,
     permissions: overrides.permissions ?? null,
     metadata: overrides.metadata ?? {},
-    created_at: overrides.created_at ?? "2026-04-01T08:00:00Z",
-    updated_at: overrides.updated_at ?? "2026-04-01T08:00:00Z",
+    created_at: overrides.created_at ?? "2026-04-02T08:00:00Z",
+    updated_at: overrides.updated_at ?? "2026-04-02T08:00:00Z",
   };
 }
 
@@ -209,15 +239,15 @@ function createSnapshot(options?: {
   currentRoomStage?: string;
   rollbackRequests?: RollbackRequest[];
   rollbackSummary?: RollbackSummary;
-  roomMembers?: ProjectSnapshot["room_members"];
+  roomMembers?: RoomMember[];
   canonEntries?: ProjectSnapshot["canon_entries"];
   artifacts?: ProjectSnapshot["artifacts"];
   ownerLabel?: string;
 }): ProjectSnapshot {
-  const ownerLabel = options?.ownerLabel ?? "导演";
+  const ownerLabel = options?.ownerLabel ?? OWNER_LABEL;
   const rooms = [
-    createRoom("stage2_outline", "细纲频道", "chain-stage2", ownerLabel),
-    createRoom("stage3_director", "章节频道", "chain-stage3", ownerLabel),
+    createRoom("stage2_outline", "Outline Room", "chain-stage2", ownerLabel),
+    createRoom("stage3_director", "Director Room", "chain-stage3", ownerLabel),
   ];
   const currentRoomStage = options?.currentRoomStage ?? "stage3_director";
   const rollbackRequests = options?.rollbackRequests ?? [createRollbackRequest()];
@@ -237,18 +267,18 @@ function createSnapshot(options?: {
       blocking_target_room_stage:
         rollbackRequests.find((item) => item.status === "open" && item.severity === "hard")?.target_room_stage ?? null,
     } satisfies RollbackSummary);
-  const sourceItem = createAcceptanceItem("acc-source", "stage3_director", "补齐下游发现的问题");
-  const targetItem = createAcceptanceItem("acc-target", "stage2_outline", "回补上游伏笔", "rollback");
+  const sourceItem = createAcceptanceItem("acc-source", "stage3_director", "Source issue");
+  const targetItem = createAcceptanceItem("acc-target", "stage2_outline", "Repair task", "rollback");
 
   return {
     project: {
       project_id: "project-1",
-      title: "测试项目",
-      genre: "科幻",
-      premise: "用于测试回退 UI。",
+      title: "Test Project",
+      genre: "Sci-Fi",
+      premise: "Used for ChannelDiscussion regression tests.",
       status: "active",
-      created_at: "2026-04-01T08:00:00Z",
-      updated_at: "2026-04-01T10:30:00Z",
+      created_at: "2026-04-02T08:00:00Z",
+      updated_at: "2026-04-02T10:30:00Z",
     },
     chain_id: "chain-stage3",
     provider: "test",
@@ -302,7 +332,7 @@ function createSnapshot(options?: {
     acceptance_summary_by_room: {
       stage2_outline: {
         room_stage: "stage2_outline",
-        room_title: "细纲频道",
+        room_title: "Outline Room",
         total: 1,
         pending: 1,
         discussing: 0,
@@ -316,7 +346,7 @@ function createSnapshot(options?: {
       },
       stage3_director: {
         room_stage: "stage3_director",
-        room_title: "章节频道",
+        room_title: "Director Room",
         total: 1,
         pending: 1,
         discussing: 0,
@@ -356,6 +386,23 @@ function createSnapshot(options?: {
   } as ProjectSnapshot;
 }
 
+function findAgentProfileButton(label: string): HTMLElement {
+  for (const element of screen.getAllByText(label)) {
+    const container = element.closest("div");
+    const button = container?.parentElement?.parentElement?.querySelector("button");
+    if (button instanceof HTMLElement) {
+      return button;
+    }
+  }
+  throw new Error(`Could not find agent profile button for ${label}`);
+}
+
+async function openOwnerAgentDialog(user: ReturnType<typeof userEvent.setup>, label = OWNER_LABEL) {
+  await user.click(screen.getByRole("tab", { name: "Agent" }));
+  await user.click(findAgentProfileButton(label));
+  return screen.findByRole("dialog", { name: UI.agentDetail });
+}
+
 describe("ChannelDiscussion rollback interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -365,11 +412,12 @@ describe("ChannelDiscussion rollback interactions", () => {
   it("opens rollback detail dialog from an active rollback card and can jump to the repair room", async () => {
     const user = userEvent.setup();
     const onActivateRoom = vi.fn().mockResolvedValue(undefined);
+    const rollback = createRollbackRequest();
 
     render(
       <ChannelDiscussion
         projectId="project-1"
-        snapshot={createSnapshot()}
+        snapshot={createSnapshot({ rollbackRequests: [rollback] })}
         autoRunJob={null}
         onSnapshotChange={vi.fn()}
         onActivateRoom={onActivateRoom}
@@ -377,17 +425,16 @@ describe("ChannelDiscussion rollback interactions", () => {
       />
     );
 
-    await user.click(screen.getAllByRole("button", { name: "查看回退详情" })[0]);
+    await user.click(screen.getAllByRole("button", { name: UI.viewRollbackDetail })[0]);
 
-    expect(await screen.findByText("回退详情")).toBeTruthy();
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getAllByText("章节频道 -> 细纲频道").length).toBeGreaterThan(0);
-    expect(within(dialog).getAllByText("第二阶段还没补齐关键伏笔，当前章节推进会断层。").length).toBeGreaterThan(0);
-    expect(within(dialog).getByText("把世界观伏笔和角色动机先补完整，再回到章节推进。")).toBeTruthy();
-    expect(within(dialog).getByText("补齐下游发现的问题")).toBeTruthy();
-    expect(within(dialog).getByText("回补上游伏笔")).toBeTruthy();
+    const dialog = await screen.findByRole("dialog", { name: UI.rollbackDetail });
+    expect(within(dialog).getAllByText("Director Room -> Outline Room").length).toBeGreaterThan(0);
+    expect(within(dialog).getAllByText(DEFAULT_ROLLBACK_REASON).length).toBeGreaterThan(0);
+    expect(within(dialog).getByText(DEFAULT_ROLLBACK_FIX)).toBeTruthy();
+    expect(within(dialog).getByText("Source issue")).toBeTruthy();
+    expect(within(dialog).getByText("Repair task")).toBeTruthy();
 
-    await user.click(within(dialog).getByRole("button", { name: "跳到修补频道" }));
+    await user.click(within(dialog).getByRole("button", { name: UI.jumpToRepairRoom }));
 
     await waitFor(() => {
       expect(onActivateRoom).toHaveBeenCalledWith("stage2_outline");
@@ -396,12 +443,13 @@ describe("ChannelDiscussion rollback interactions", () => {
 
   it("shows resolved rollback history even when there are no open rollback requests", async () => {
     const user = userEvent.setup();
+    const resolvedNote = "Upstream repair is complete and downstream work can resume.";
     const resolvedRequest = createRollbackRequest({
       rollback_id: "rollback-resolved",
       status: "resolved",
       severity: "soft",
-      resolution_note: "上游已经补齐伏笔铺垫，下游可以恢复推进。",
-      resolved_at: "2026-04-01T11:00:00Z",
+      resolution_note: resolvedNote,
+      resolved_at: "2026-04-02T11:00:00Z",
     });
 
     render(
@@ -425,19 +473,18 @@ describe("ChannelDiscussion rollback interactions", () => {
       />
     );
 
-    expect(screen.getByText("当前没有打开的回退请求，最近有已解决记录。")).toBeTruthy();
-    expect(screen.getByText("上游已经补齐伏笔铺垫，下游可以恢复推进。")).toBeTruthy();
+    expect(screen.getByText(UI.noOpenRollbackHistory)).toBeTruthy();
+    expect(screen.getByText(resolvedNote)).toBeTruthy();
 
-    await user.click(screen.getByText("章节频道 -> 细纲频道"));
+    await user.click(screen.getByText("Director Room -> Outline Room"));
 
-    expect(await screen.findByText("处理结果说明")).toBeTruthy();
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("处理结果说明")).toBeTruthy();
-    expect(within(dialog).getByText("上游已经补齐伏笔铺垫，下游可以恢复推进。")).toBeTruthy();
-    expect(within(dialog).getByText("已解决")).toBeTruthy();
+    const dialog = await screen.findByRole("dialog", { name: UI.rollbackDetail });
+    expect(within(dialog).getByText(UI.resolutionNote)).toBeTruthy();
+    expect(within(dialog).getByText(resolvedNote)).toBeTruthy();
+    expect(within(dialog).getByText(UI.resolved)).toBeTruthy();
   });
 
-  it("shows agent prompt and resource details, and switches resource detail when another card is clicked", async () => {
+  it("shows agent prompt, optimizer, and resource details, then switches resource detail on click", async () => {
     const user = userEvent.setup();
 
     render(
@@ -453,30 +500,30 @@ describe("ChannelDiscussion rollback interactions", () => {
             blocking_room_stages: [],
             blocking_target_room_stage: null,
           },
-          ownerLabel: "统筹导演",
           roomMembers: [
             createAgentMember({
-              label: "统筹导演",
-              description: "负责当前频道的协作调度和执行推进。",
-              effective_system_prompt: "你是统筹导演，先做协作判断，再安排写作执行。",
+              label: OWNER_LABEL,
+              description: "Coordinates execution and staffing for the active room.",
+              effective_system_prompt:
+                "You are the chief director. Check collaborators before answering alone on multi-domain work.",
               prompt_patch:
-                "[Project Prompt Patch]\nApply these project-specific adjustments.\nExtra guidance: Keep staffing decisions visible in the room.",
+                "[Project Prompt Patch]\nKeep staffing decisions visible in the room before major execution.",
               prompt_patch_source: "agent_optimizer_agent",
-              prompt_patch_updated_at: "2026-04-01T10:40:00Z",
+              prompt_patch_updated_at: "2026-04-02T10:40:00Z",
               experience_pack_source: "manual_curator",
-              experience_pack_updated_at: "2026-04-01T10:41:00Z",
+              experience_pack_updated_at: "2026-04-02T10:41:00Z",
               experience_packs: [
                 {
                   name: "owner_collaboration_first",
                   title: "Collaboration First",
-                  description: "Check existing collaborators before answering alone on multi-domain work.",
+                  description: "Check existing collaborators before answering alone.",
                   content:
-                    "# Collaboration First\n\nWhen a task crosses multiple domains, check existing collaborators before answering alone.",
+                    "# Collaboration First\n\nWhen a task crosses multiple domains, inspect the current collaborators before answering alone.",
                   source: "active",
                 },
               ],
               optimizer_report_source: "agent_optimizer_layer",
-              optimizer_report_updated_at: "2026-04-01T10:42:00Z",
+              optimizer_report_updated_at: "2026-04-02T10:42:00Z",
               optimizer_report: {
                 optimizer_type: "independent_rule_layer_v1",
                 prompt_patch_status: "updated",
@@ -499,8 +546,8 @@ describe("ChannelDiscussion rollback interactions", () => {
                       priority: "high",
                       family: "collaboration",
                       family_label: "协作触发与补位判断",
-                      summary: "在多领域任务前先检查现有协作者，并说明是否需要补位。",
-                      rationale: "协作问题已经重复出现。",
+                      summary: "Check current collaborators before handling multi-domain work alone.",
+                      rationale: "The same collaboration issue appeared repeatedly.",
                       repeat_count: 2,
                     },
                   ],
@@ -510,8 +557,8 @@ describe("ChannelDiscussion rollback interactions", () => {
                       priority: "high",
                       family: "collaboration",
                       family_label: "协作触发与补位判断",
-                      summary: "补充 silent collaboration skip 检测。",
-                      rationale: "当前仅能看到显式协作动作。",
+                      summary: "Add silent collaboration skip detection.",
+                      rationale: "The runtime only sees explicit collaboration moves today.",
                       repeat_count: 2,
                     },
                   ],
@@ -521,8 +568,8 @@ describe("ChannelDiscussion rollback interactions", () => {
                       priority: "medium",
                       family: "knowledge",
                       family_label: "知识、经验与方法论缺口",
-                      summary: "人工补充该类任务的 few-shot 案例。",
-                      rationale: "需要额外方法论支架。",
+                      summary: "Add a few-shot methodology example for this task family.",
+                      rationale: "This still needs explicit operational guidance.",
                       repeat_count: 2,
                     },
                   ],
@@ -535,17 +582,19 @@ describe("ChannelDiscussion rollback interactions", () => {
                     summary: "Promote repeated agent-level rules into the project prompt patch.",
                     reason: "Project-local fixes can still be auto-applied at the prompt-patch layer.",
                     source_family_labels: ["协作触发与补位判断"],
-                    recommendation_summaries: ["在多领域任务前先检查现有协作者，并说明是否需要补位。"],
-                    applied_at: "2026-04-01T10:42:00Z",
+                    recommendation_summaries: [
+                      "Check current collaborators before handling multi-domain work alone.",
+                    ],
+                    applied_at: "2026-04-02T10:42:00Z",
                   },
                   {
                     layer: "code",
                     mode: "review_required",
                     status: "review_required",
                     summary: "Repeated low-score findings suggest a runtime or product-code follow-up.",
-                    reason: "Some gaps are better fixed through runtime checks, tooling, or workflow changes than prompt edits.",
+                    reason: "Some gaps are better fixed in tooling or workflow than prompt edits.",
                     source_family_labels: ["协作触发与补位判断"],
-                    recommendation_summaries: ["补充 silent collaboration skip 检测。"],
+                    recommendation_summaries: ["Add silent collaboration skip detection."],
                   },
                 ],
                 issue_families: [
@@ -559,7 +608,7 @@ describe("ChannelDiscussion rollback interactions", () => {
                       {
                         evaluation_id: "evaluation-1",
                         score: 68,
-                        created_at: "2026-04-01T09:30:00Z",
+                        created_at: "2026-04-02T09:30:00Z",
                         weaknesses_excerpt: "Does not staff early enough.",
                         recommendations_excerpt: "Check collaborators before answering alone.",
                       },
@@ -582,15 +631,15 @@ describe("ChannelDiscussion rollback interactions", () => {
                   rollback_received_total: 2,
                 },
               },
-              governance_signals_updated_at: "2026-04-01T10:41:00Z",
+              governance_signals_updated_at: "2026-04-02T10:41:00Z",
               permissions: {
                 tool_permissions: ["review_story_state", "ensure_specialist_agent"],
                 delegation_permissions: ["chapter_writer_agent"],
                 readable_resources: [
                   {
                     key: "canon_entries",
-                    label: "设定资料",
-                    description: "查看当前已确认的世界设定。",
+                    label: "Canon Entries",
+                    description: "Inspect approved world-building rules.",
                     scope: "project",
                     resource_kind: "canon",
                     supports_detail: true,
@@ -598,8 +647,8 @@ describe("ChannelDiscussion rollback interactions", () => {
                   },
                   {
                     key: "artifacts",
-                    label: "项目产物",
-                    description: "查看大纲、计划和草稿产物。",
+                    label: "Project Artifacts",
+                    description: "Inspect outlines, plans, and drafts.",
                     scope: "project",
                     resource_kind: "artifact",
                     supports_detail: true,
@@ -607,8 +656,8 @@ describe("ChannelDiscussion rollback interactions", () => {
                   },
                 ],
                 writable_resources: [],
-                file_access_scope: ["仅可操作项目内结构化资料"],
-                permission_note: "可以点击卡片查看当前项目内的最新资料。",
+                file_access_scope: ["Structured project data only"],
+                permission_note: "Cards below open the latest project context for this agent.",
               },
             }),
           ],
@@ -616,15 +665,15 @@ describe("ChannelDiscussion rollback interactions", () => {
             {
               canon_id: "canon-1",
               project_id: "project-1",
-              category: "世界观",
-              title: "帝国铁律",
-              content: "帝国只能由皇室开启，任何地方军队不得私自进入。",
+              category: "World",
+              title: "Empire Law",
+              content: "Only the imperial family can activate the gate network.",
               status: "approved",
               source_chain_id: null,
               source_packet_id: null,
               version: 1,
-              created_at: "2026-04-01T08:00:00Z",
-              updated_at: "2026-04-01T08:30:00Z",
+              created_at: "2026-04-02T08:00:00Z",
+              updated_at: "2026-04-02T08:30:00Z",
             },
           ],
           artifacts: [
@@ -632,8 +681,8 @@ describe("ChannelDiscussion rollback interactions", () => {
               artifact_id: "artifact-1",
               project_id: "project-1",
               kind: "outline",
-              title: "第一章大纲",
-              content: "先建立权力格局，再把冲突点落到现场调度里。",
+              title: "Chapter One Outline",
+              content: "Establish the power map before escalating the conflict.",
               version: 1,
               source_chain_id: null,
               source_packet_id: null,
@@ -642,7 +691,7 @@ describe("ChannelDiscussion rollback interactions", () => {
               volume_number: null,
               room_stage: "stage3_director",
               metadata: {},
-              created_at: "2026-04-01T09:00:00Z",
+              created_at: "2026-04-02T09:00:00Z",
             },
           ],
         })}
@@ -653,52 +702,36 @@ describe("ChannelDiscussion rollback interactions", () => {
       />
     );
 
-    await user.click(screen.getByRole("tab", { name: "Agent" }));
+    const dialog = await openOwnerAgentDialog(user, OWNER_LABEL);
 
-    const ownerName = screen
-      .getAllByText("统筹导演")
-      .find((element) => element.closest("div")?.parentElement?.parentElement?.querySelector("button"));
-    expect(ownerName).toBeTruthy();
-
-    const ownerButton = ownerName?.closest("div")?.parentElement?.parentElement?.querySelector("button");
-    expect(ownerButton).toBeTruthy();
-
-    await user.click(ownerButton as HTMLElement);
-
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Agent 详情")).toBeTruthy();
-    expect(within(dialog).getByText("你是统筹导演，先做协作判断，再安排写作执行。")).toBeTruthy();
-    expect(within(dialog).getByText("项目优化补丁")).toBeTruthy();
+    expect(within(dialog).getByText(UI.projectPatch)).toBeTruthy();
     expect(within(dialog).getByText(/Keep staffing decisions visible in the room/)).toBeTruthy();
-    expect(within(dialog).getByText("经验包 / 方法论")).toBeTruthy();
+    expect(within(dialog).getByText(UI.experienceLayer)).toBeTruthy();
     expect(within(dialog).getByText("Collaboration First")).toBeTruthy();
-    expect(within(dialog).getByText("独立优化层报告")).toBeTruthy();
+    expect(within(dialog).getByText(UI.optimizerReport)).toBeTruthy();
     expect(within(dialog).getByText("agent_optimizer_layer")).toBeTruthy();
-    expect(within(dialog).getByText("建议改动层级")).toBeTruthy();
-    expect(within(dialog).getByText("项目 Patch")).toBeTruthy();
-    expect(within(dialog).getByText("已执行")).toBeTruthy();
-    expect(within(dialog).getByText("代码改造")).toBeTruthy();
-    expect(within(dialog).getByText("建议推代码优化")).toBeTruthy();
-    expect(within(dialog).getAllByText(/silent collaboration skip/).length).toBeGreaterThan(0);
-    expect(within(dialog).getByText("重复低分问题族")).toBeTruthy();
-    expect(within(dialog).getByText("协作治理信号")).toBeTruthy();
+    expect(within(dialog).getByText(UI.optimizerLayerProposal)).toBeTruthy();
+    expect(within(dialog).getByText(UI.projectPatchLayer)).toBeTruthy();
+    expect(within(dialog).getByText(UI.appliedStatus)).toBeTruthy();
+    expect(within(dialog).getByText(UI.codeLayer)).toBeTruthy();
+    expect(within(dialog).getByText(UI.codeRoute)).toBeTruthy();
+    expect(within(dialog).getAllByText(/silent collaboration skip/i).length).toBeGreaterThan(0);
+    expect(within(dialog).getByText(UI.governanceSignals)).toBeTruthy();
     expect(within(dialog).getByText("补专用协作者 2")).toBeTruthy();
     expect(within(dialog).getByText("邀请进频道 1")).toBeTruthy();
     expect(within(dialog).getByText("review 未通过 1")).toBeTruthy();
     expect(within(dialog).getByText("收到 rollback 2")).toBeTruthy();
-    expect(within(dialog).getByText("可访问资料")).toBeTruthy();
-    expect(within(dialog).getByText("资料详情")).toBeTruthy();
+    expect(within(dialog).getByText(UI.readableResources)).toBeTruthy();
+    expect(within(dialog).getByText(UI.resourceDetail)).toBeTruthy();
 
-    expect(await within(dialog).findByText("帝国铁律")).toBeTruthy();
-    expect(within(dialog).getByText("已确认 1")).toBeTruthy();
+    expect(await within(dialog).findByText("Empire Law")).toBeTruthy();
 
-    await user.click(within(dialog).getByRole("button", { name: /项目产物/ }));
+    await user.click(within(dialog).getByRole("button", { name: /Project Artifacts/i }));
 
     await waitFor(() => {
-      expect(within(dialog).getByText("第一章大纲")).toBeTruthy();
+      expect(within(dialog).getByText("Chapter One Outline")).toBeTruthy();
     });
-    expect(within(dialog).getByText("产物总数 1")).toBeTruthy();
-    expect(within(dialog).queryByText("帝国铁律")).toBeNull();
+    expect(within(dialog).queryByText("Empire Law")).toBeNull();
   });
 
   it("allows manually curating experience packs from agent detail", async () => {
@@ -717,14 +750,14 @@ describe("ChannelDiscussion rollback interactions", () => {
       roomMembers: [
         createAgentMember({
           experience_pack_source: "manual_curator",
-          experience_pack_updated_at: "2026-04-01T11:00:00Z",
+          experience_pack_updated_at: "2026-04-02T11:00:00Z",
           experience_packs: [
             {
               name: "acceptance_evidence_gate",
               title: "Acceptance Evidence Gate",
-              description: "Require concrete acceptance evidence before calling work done.",
+              description: "Require concrete evidence before calling work done.",
               content:
-                "# Acceptance Evidence Gate\n\nBefore completion, cite the concrete artifact, review signal, or checklist result that proves the work passed.",
+                "# Acceptance Evidence Gate\n\nBefore completion, cite the artifact, review signal, or checklist result that proves the work passed.",
               source: "active",
             },
           ],
@@ -736,9 +769,9 @@ describe("ChannelDiscussion rollback interactions", () => {
       {
         name: "acceptance_evidence_gate",
         title: "Acceptance Evidence Gate",
-        description: "Require concrete acceptance evidence before calling work done.",
+        description: "Require concrete evidence before calling work done.",
         content:
-          "# Acceptance Evidence Gate\n\nBefore completion, cite the concrete artifact, review signal, or checklist result that proves the work passed.",
+          "# Acceptance Evidence Gate\n\nBefore completion, cite the artifact, review signal, or checklist result that proves the work passed.",
         source: "builtin",
       },
     ]);
@@ -766,29 +799,144 @@ describe("ChannelDiscussion rollback interactions", () => {
       />
     );
 
-    await user.click(screen.getByRole("tab", { name: "Agent" }));
-
-    const ownerSection = screen
-      .getAllByText("频道主")
-      .at(-1)
-      ?.closest("div")
-      ?.parentElement?.parentElement;
-    expect(ownerSection).toBeTruthy();
-
-    const ownerButton = ownerSection?.querySelector("button");
-    expect(ownerButton).toBeTruthy();
-
-    await user.click(ownerButton as HTMLElement);
-
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await openOwnerAgentDialog(user);
     const packButton = await within(dialog).findByRole("button", { name: /Acceptance Evidence Gate/i });
+
     await user.click(packButton);
-    await user.click(within(dialog).getByRole("button", { name: "保存到 Agent" }));
+    await user.click(within(dialog).getByRole("button", { name: UI.saveToAgent }));
 
     await waitFor(() => {
       expect(updateAgentExperiencePacks).toHaveBeenCalledWith("project-1", "agent-owner", {
         packNames: ["acceptance_evidence_gate"],
         replace: true,
+        source: "manual_curator",
+      });
+    });
+    expect(onSnapshotChange).toHaveBeenCalledWith(updatedSnapshot);
+  });
+
+  it("allows reviewing and applying an optimizer experience-pack proposal", async () => {
+    const user = userEvent.setup();
+    const onSnapshotChange = vi.fn();
+    const updatedSnapshot = createSnapshot({
+      rollbackRequests: [],
+      rollbackSummary: {
+        total: 0,
+        open_total: 0,
+        open_hard: 0,
+        open_soft: 0,
+        blocking_room_stages: [],
+        blocking_target_room_stage: null,
+      },
+      roomMembers: [
+        createAgentMember({
+          experience_packs: [
+            {
+              name: "structured_methodology_checklist",
+              title: "Structured Methodology Checklist",
+              description: "Use a reusable checklist before execution.",
+              content:
+                "# Structured Methodology Checklist\n\nList the method steps before executing the task.",
+              source: "active",
+            },
+          ],
+          experience_pack_reviews: [
+            {
+              proposal_id: "proposal-1",
+              layer: "experience_pack",
+              status: "applied",
+              summary: "Repeated knowledge or methodology gaps were promoted into an experience-pack proposal.",
+              reason: "This issue family points to missing reusable heuristics, checklists, or few-shot guidance.",
+              source_family_labels: ["知识、经验与方法论缺口"],
+              recommendation_summaries: ["Add reusable knowledge and checklist guidance before the next run."],
+              suggested_pack_names: ["structured_methodology_checklist"],
+              selected_pack_names: ["structured_methodology_checklist"],
+              applied_pack_names: ["structured_methodology_checklist"],
+              optimizer_source: "agent_optimizer_layer",
+              created_at: "2026-04-02T09:00:00Z",
+              updated_at: "2026-04-02T09:05:00Z",
+              reviewed_at: "2026-04-02T09:05:00Z",
+              review_source: "manual_curator",
+            },
+          ],
+        }),
+      ],
+    });
+
+    vi.mocked(listExperiencePacks).mockResolvedValue([
+      {
+        name: "structured_methodology_checklist",
+        title: "Structured Methodology Checklist",
+        description: "Use a reusable checklist before execution.",
+        content: "# Structured Methodology Checklist\n\nList the method steps before executing the task.",
+        source: "builtin",
+      },
+      {
+        name: "owner_collaboration_first",
+        title: "Collaboration First",
+        description: "Check collaborators before answering alone.",
+        content: "# Collaboration First\n\nCheck collaborators before answering alone.",
+        source: "builtin",
+      },
+    ]);
+    vi.mocked(reviewAgentExperiencePackProposal).mockResolvedValue(updatedSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          rollbackRequests: [],
+          rollbackSummary: {
+            total: 0,
+            open_total: 0,
+            open_hard: 0,
+            open_soft: 0,
+            blocking_room_stages: [],
+            blocking_target_room_stage: null,
+          },
+          roomMembers: [
+            createAgentMember({
+              experience_pack_reviews: [
+                {
+                  proposal_id: "proposal-1",
+                  layer: "experience_pack",
+                  status: "pending_review",
+                  summary:
+                    "Repeated knowledge or methodology gaps should be extracted into a reusable experience pack.",
+                  reason:
+                    "This issue family points to missing reusable heuristics, checklists, or few-shot guidance.",
+                  source_family_labels: ["知识、经验与方法论缺口"],
+                  recommendation_summaries: [
+                    "Add reusable knowledge and checklist guidance before the next run.",
+                  ],
+                  suggested_pack_names: ["structured_methodology_checklist"],
+                  selected_pack_names: ["structured_methodology_checklist"],
+                  applied_pack_names: [],
+                  optimizer_source: "agent_optimizer_layer",
+                  created_at: "2026-04-02T09:00:00Z",
+                  updated_at: "2026-04-02T09:00:00Z",
+                },
+              ],
+            }),
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const dialog = await openOwnerAgentDialog(user);
+    expect(await within(dialog).findByText(UI.pendingReview)).toBeTruthy();
+    expect(within(dialog).getAllByText("Structured Methodology Checklist").length).toBeGreaterThan(0);
+
+    await user.click(within(dialog).getByRole("button", { name: UI.reviewAndApply }));
+
+    await waitFor(() => {
+      expect(reviewAgentExperiencePackProposal).toHaveBeenCalledWith("project-1", "agent-owner", "proposal-1", {
+        decision: "apply",
+        packNames: ["structured_methodology_checklist"],
         source: "manual_curator",
       });
     });

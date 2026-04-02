@@ -5,6 +5,13 @@ from typing import TYPE_CHECKING, Optional
 
 from .agent_optimization_execution import AgentOptimizationExecutor
 from .agent_optimizer import IndependentAgentOptimizer
+from .experience_pack_review import (
+    EXPERIENCE_PACK_REVIEWS_METADATA_KEY,
+    apply_experience_pack_review_to_report,
+    extract_experience_pack_reviews,
+    review_experience_pack_proposal,
+    stage_experience_pack_reviews,
+)
 from .models import AgentEvaluation, AgentProfile, NovelProject
 from .presets import (
     BUILTIN_AGENT_SPECS,
@@ -241,6 +248,12 @@ class AgentEvaluationService:
     def list_for_agent(self, project_id: str, agent_id: str, limit: int = 20) -> list[AgentEvaluation]:
         return self.evaluations.list_by_agent(project_id, agent_id, limit=limit)
 
+    def _validate_experience_pack_names(self, pack_names: list[str]) -> list[str]:
+        try:
+            return [item["name"] for item in resolve_experience_pack_descriptors(pack_names)]
+        except FileNotFoundError as exc:
+            raise ValueError(str(exc)) from exc
+
     def set_experience_packs(
         self,
         project_id: str,
@@ -254,10 +267,7 @@ class AgentEvaluationService:
         if profile is None or profile.project_id != project_id:
             return None
 
-        try:
-            validated = [item["name"] for item in resolve_experience_pack_descriptors(pack_names)]
-        except FileNotFoundError as exc:
-            raise ValueError(str(exc)) from exc
+        validated = self._validate_experience_pack_names(pack_names)
         existing = extract_experience_pack_refs(profile.metadata)
         merged_refs = validated if replace else list(dict.fromkeys([*existing, *validated]))
         curated_at = datetime.now().isoformat()
@@ -268,6 +278,67 @@ class AgentEvaluationService:
                 EXPERIENCE_PACK_SOURCE_METADATA_KEY: source.strip() or "manual_curator",
                 EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY: curated_at,
             },
+        )
+
+    def review_experience_pack_proposal(
+        self,
+        project_id: str,
+        agent_id: str,
+        *,
+        proposal_id: str,
+        decision: str,
+        pack_names: list[str] | None = None,
+        note: str = "",
+        source: str = "manual_curator",
+    ) -> Optional[AgentProfile]:
+        profile = self.agents.get_agent(agent_id)
+        if profile is None or profile.project_id != project_id:
+            return None
+
+        reviewed_at = datetime.now().isoformat()
+        reviews = extract_experience_pack_reviews(profile.metadata)
+        current_review = next((item for item in reviews if item["proposal_id"] == proposal_id), None)
+        if current_review is None:
+            raise ValueError(f"Unknown experience-pack proposal: {proposal_id}")
+
+        normalized_decision = str(decision or "").strip().lower()
+        selected_pack_names = list(pack_names or [])
+        if normalized_decision == "apply" and not selected_pack_names:
+            selected_pack_names = list(
+                current_review.get("selected_pack_names") or current_review.get("suggested_pack_names") or []
+            )
+        validated_pack_names = self._validate_experience_pack_names(selected_pack_names) if normalized_decision == "apply" else []
+
+        updated_reviews, reviewed_item = review_experience_pack_proposal(
+            reviews,
+            proposal_id=proposal_id,
+            decision=normalized_decision,
+            pack_names=validated_pack_names,
+            note=note,
+            reviewed_at=reviewed_at,
+            review_source=source.strip() or "manual_curator",
+        )
+
+        metadata_updates: dict[str, object] = {
+            EXPERIENCE_PACK_REVIEWS_METADATA_KEY: updated_reviews,
+        }
+        updated_report = apply_experience_pack_review_to_report(
+            profile.metadata.get(OPTIMIZER_REPORT_METADATA_KEY),
+            review_item=reviewed_item,
+        )
+        if updated_report is not None:
+            metadata_updates[OPTIMIZER_REPORT_METADATA_KEY] = updated_report
+
+        if normalized_decision == "apply":
+            existing_refs = extract_experience_pack_refs(profile.metadata)
+            merged_refs = list(dict.fromkeys([*existing_refs, *validated_pack_names]))
+            metadata_updates[EXPERIENCE_PACK_REFS_METADATA_KEY] = merged_refs
+            metadata_updates[EXPERIENCE_PACK_SOURCE_METADATA_KEY] = source.strip() or "manual_curator"
+            metadata_updates[EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY] = reviewed_at
+
+        return self.agents.update_agent(
+            agent_id,
+            metadata=metadata_updates,
         )
 
     def optimize_agent(
@@ -306,10 +377,17 @@ class AgentEvaluationService:
             extra_guidance=extra_guidance,
             governance_signals=effective_governance_signals,
         )
+        staged_reviews, staged_report = stage_experience_pack_reviews(
+            metadata=profile.metadata,
+            optimizer_report=execution.report,
+            optimized_at=optimized_at,
+            optimizer_source=self.optimizer.source_name,
+        )
         metadata_updates = {
-            OPTIMIZER_REPORT_METADATA_KEY: execution.report,
+            OPTIMIZER_REPORT_METADATA_KEY: staged_report or execution.report,
             OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY: optimized_at,
             OPTIMIZER_REPORT_SOURCE_METADATA_KEY: self.optimizer.source_name,
+            EXPERIENCE_PACK_REVIEWS_METADATA_KEY: staged_reviews,
             "optimized_at": optimized_at,
             "optimized_from_evaluation": latest.evaluation_id,
             "optimizer_agent": self.optimizer.source_name,

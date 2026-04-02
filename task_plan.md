@@ -332,3 +332,24 @@
 - connect optimizer `experience_pack` proposals to a curator / optimizer review flow instead of leaving them manual-only
 - decide whether reusable pack authoring should stay inside `agentworld_app` first or later sync outward to SDK `skill` assets
 - consider whether the Agent detail UI needs pack grouping, ordering, or preview-only modes once the pack library grows
+
+## 2026-04-02 Addendum: Stage 5 Experience Pack Curator Review Flow
+- Stage 5 remains `in_progress`, and optimizer `experience_pack` proposals now land in a real curator review flow instead of stopping at a review hint.
+- Completed in this slice:
+- added `agentworld_app/src/agentworld_app/domain/experience_pack_review.py`
+- `AgentEvaluationService.optimize_agent()` now stages pending `experience_pack_reviews` into agent metadata after the optimizer/executor pass
+- added `AgentEvaluationService.review_experience_pack_proposal()` so curator decisions can approve/apply or reject a proposal
+- approving a proposal now updates both active `experience_pack_refs` and the matching `optimizer_report.layer_proposals[*]` execution state
+- rejecting a proposal now records the review result back into the stored review artifact and optimizer report
+- exposed `experience_pack_reviews` in snapshot payloads and added `POST /api/projects/{project_id}/agents/{agent_id}/experience-pack-proposals/{proposal_id}/review`
+- extended Agent detail UI so pending experience-pack proposals can be reviewed and applied directly from the existing “经验包 / 方法论” panel
+- repaired and expanded `react/src/components/ChannelDiscussion.rollback.test.tsx` so rollback, agent detail, manual curation, and proposal-review flows are all covered again
+- Verified in this slice:
+- `python -m pytest agentworld_app/tests -q` -> `54 passed`
+- `npm run test` in `d:\V2\react` -> `10 passed`
+- `npm run lint` in `d:\V2\react` -> success, 0 warnings
+- `npm run build` in `d:\V2\react` -> success, generated `index-CP2JpcU7.js` and `index-Bv8mfOz7.css`
+- Remaining likely next steps:
+- decide whether `base_prompt_review` should follow the same curator/review pattern or stay manual-only
+- decide whether reusable experience should remain app-local in `agentworld_app` first or later sync outward to SDK / skill assets
+- decide whether curator review should stay fully manual or later hand final synthesis to a dedicated optimizer/curator agent

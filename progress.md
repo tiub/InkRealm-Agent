@@ -536,3 +536,35 @@
 - This slice keeps `experience_pack` authoring file-based and outside Python prompt strings, matching the current prompt-management direction.
 - The current apply path is intentionally manual-first from the UI/API; optimizer proposals still stop at "suggest this layer" rather than auto-writing pack content.
 - Vite still reports the existing large-chunk warning on build. It remains a performance follow-up, not a correctness blocker.
+
+## 2026-04-02 Stage 5 Slice: Experience Pack Curator Review Flow
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/domain/experience_pack_review.py` to normalize pending review artifacts, map optimizer proposals to suggested packs, and write review decisions back into the optimizer report.
+- Updated `agentworld_app/src/agentworld_app/domain/agent_services.py` so `optimize_agent()` stages pending `experience_pack_reviews` and `review_experience_pack_proposal()` can approve/apply or reject them.
+- Extended snapshot and web wiring in:
+- `agentworld_app/src/agentworld_app/web/snapshot_builder.py`
+- `agentworld_app/src/agentworld_app/web/schemas.py`
+- `agentworld_app/src/agentworld_app/web/api.py`
+- `agentworld_app/src/agentworld_app/web/studio.py`
+- Added the review endpoint `POST /api/projects/{project_id}/agents/{agent_id}/experience-pack-proposals/{proposal_id}/review`.
+- Extended `react/src/lib/types.ts` and `react/src/lib/api.ts` for `experience_pack_reviews` plus proposal review calls.
+- Updated `react/src/components/ChannelDiscussion.tsx` so the existing “经验包 / 方法论” panel now shows pending proposals, lets curator select packs, and supports apply/reject review actions.
+- Rebuilt `react/src/components/ChannelDiscussion.rollback.test.tsx` from scratch after the interrupted file became corrupted, and added stable rendered coverage for:
+- rollback detail flow
+- resolved rollback history
+- agent detail optimizer/governance/resource sections
+- manual experience-pack curation
+- experience-pack proposal review/apply
+
+### Verification
+- `npm run test -- src/components/ChannelDiscussion.rollback.test.tsx` in `d:\V2\react` -> `5 passed`
+- `npm run test` in `d:\V2\react` -> `10 passed`
+- `npm run lint` in `d:\V2\react` -> success, 0 warnings
+- `npm run build` in `d:\V2\react` -> success, generated `index-CP2JpcU7.js` and `index-Bv8mfOz7.css`
+- `python -m pytest agentworld_app/tests -q` -> `54 passed`
+
+### Notes
+- This closes the previously documented gap where optimizer `experience_pack` proposals only surfaced as “review_required” hints.
+- The current design is still manual-first: the optimizer proposes the layer and suggested pack names, but curator review decides whether to apply or reject.
+- The remaining open design question is whether `base_prompt_review` should get the same review pipeline and whether reusable experience should stay app-local first or later sync outward to SDK / skill assets.

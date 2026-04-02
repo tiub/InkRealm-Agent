@@ -13,6 +13,7 @@ from agentflow.manager import InfoManager
 from agentflow.plugins.memory_plugin import MemoryPlugin
 from agentworld_app.app import AgentWorldBackend
 from agentworld_app.config import AppConfig
+from agentworld_app.domain.experience_pack_review import EXPERIENCE_PACK_REVIEWS_METADATA_KEY
 from agentworld_app.runtime.agents import resolve_agent_prompt
 from agentworld_app.runtime.optimizer_reports import OPTIMIZER_REPORT_METADATA_KEY, OPTIMIZER_REPORT_SOURCE_METADATA_KEY
 from agentworld_app.runtime.product_processors import OptimizeProjectAgentProcessor, ReviewProjectAgentProcessor
@@ -287,6 +288,79 @@ def test_optimize_agent_routes_knowledge_family_to_experience_pack(tmp_path: Pat
         )
         assert experience_proposal["status"] == "review_required"
         assert experience_proposal["mode"] == "review_required"
+        assert experience_proposal["review_status"] == "pending_review"
+        assert experience_proposal["review_proposal_id"]
+        assert "structured_methodology_checklist" in experience_proposal["suggested_pack_names"]
+        staged_reviews = optimized.metadata[EXPERIENCE_PACK_REVIEWS_METADATA_KEY]
+        assert len(staged_reviews) == 1
+        assert staged_reviews[0]["status"] == "pending_review"
+        assert staged_reviews[0]["suggested_pack_names"] == ["structured_methodology_checklist"]
         assert optimizer_report["execution_summary"]["applied_layers"] == ["project_patch"]
+    finally:
+        backend.close()
+
+
+def test_experience_pack_review_apply_updates_agent_and_report(tmp_path: Path) -> None:
+    backend = AgentWorldBackend(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
+    try:
+        project = backend.create_project(
+            title="Experience Pack Review",
+            genre="Test",
+            premise="Verify curator review can apply a suggested experience pack.",
+        )
+        owner = backend.services.agent_registry_service.get_agent_by_name(project.project_id, "world_spirit_agent")
+        assert owner is not None
+
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=73,
+            strengths="Keeps the room aligned.",
+            weaknesses="Still lacks a clear methodology checklist for these tasks.",
+            recommendations="Add reusable knowledge and checklist guidance before the next run.",
+        )
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=69,
+            strengths="Still keeps the room aligned.",
+            weaknesses="The task still misses reusable experience and method prompts.",
+            recommendations="Extract the repeated heuristic into a durable knowledge pack instead of another one-off note.",
+        )
+
+        optimized = backend.services.agent_evaluation_service.optimize_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+        )
+        assert optimized is not None
+        proposal = optimized.metadata[EXPERIENCE_PACK_REVIEWS_METADATA_KEY][0]
+
+        reviewed = backend.services.agent_evaluation_service.review_experience_pack_proposal(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            proposal_id=proposal["proposal_id"],
+            decision="apply",
+            pack_names=["structured_methodology_checklist"],
+            note="Approved the suggested reusable checklist.",
+            source="experience_pack_curator",
+        )
+        assert reviewed is not None
+
+        assert reviewed.metadata["experience_pack_refs"] == ["structured_methodology_checklist"]
+        assert reviewed.metadata["experience_pack_source"] == "experience_pack_curator"
+        assert reviewed.metadata[EXPERIENCE_PACK_REVIEWS_METADATA_KEY][0]["status"] == "applied"
+        assert reviewed.metadata[EXPERIENCE_PACK_REVIEWS_METADATA_KEY][0]["applied_pack_names"] == [
+            "structured_methodology_checklist"
+        ]
+        optimizer_report = reviewed.metadata[OPTIMIZER_REPORT_METADATA_KEY]
+        experience_proposal = next(
+            item for item in optimizer_report["layer_proposals"] if item["layer"] == "experience_pack"
+        )
+        assert experience_proposal["status"] == "applied"
+        assert experience_proposal["review_status"] == "applied"
+        assert "experience_pack" in optimizer_report["execution_summary"]["applied_layers"]
+        assert "experience_pack" not in optimizer_report["execution_summary"]["review_required_layers"]
+        resolved_prompt = resolve_agent_prompt(reviewed)
+        assert "Structured Methodology Checklist" in resolved_prompt
     finally:
         backend.close()

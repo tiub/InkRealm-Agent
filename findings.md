@@ -482,3 +482,25 @@
 ### 5. The existing rendered rollback harness remains a good test seam for agent-detail extensions
 - We did not need a brand-new frontend harness just to cover experience-pack curation.
 - Extending the existing `ChannelDiscussion.rollback.test.tsx` render path kept the new regression cheap while still covering the user-visible interaction.
+
+## 2026-04-02 Stage 5 Experience Pack Curator Review Findings
+
+### 1. `experience_pack` proposals need a real review artifact, not just a layer label in the optimizer report
+- Once `experience_pack` became a real prompt layer, leaving optimizer output at “review_required” was no longer enough.
+- Staging a first-class `experience_pack_reviews` artifact in agent metadata gives the system a concrete handoff point between optimizer diagnosis and curator action.
+
+### 2. Curator decisions should update both the review artifact and the optimizer report
+- If approval only changed active packs, the optimizer panel would still look stale.
+- Writing the decision back into the matching `layer_proposals[*]` entry keeps the diagnosis view and the execution/review view aligned.
+
+### 3. Suggested pack names should stay heuristic, not authoritative
+- The new flow can suggest pack names from repeated issue families, but it should not pretend it fully synthesized reusable methodology.
+- Keeping curator selection editable in the UI preserves honesty about the current synthesis quality while still making the review flow operational.
+
+### 4. The interrupted frontend test file was safer to rewrite than to patch in place
+- `react/src/components/ChannelDiscussion.rollback.test.tsx` had become structurally unreliable after the half-applied edit and mixed garbled text.
+- Rebuilding it as a clean fixture was faster and safer than trying to salvage line-by-line patches around corrupted strings.
+
+### 5. The Agent detail panel is still the right home for this first review flow
+- Proposal review here stays close to the effective prompt, active experience packs, optimizer report, and governance signals.
+- That keeps the first operational loop understandable without introducing a separate review dashboard before the workflow stabilizes.

@@ -15,6 +15,7 @@ from ..runtime.experience_packs import (
     extract_experience_pack_refs,
     resolve_experience_pack_descriptors,
 )
+from ..domain.experience_pack_review import extract_experience_pack_reviews
 from ..runtime.optimizer_reports import (
     OPTIMIZER_REPORT_SOURCE_METADATA_KEY,
     OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY,
@@ -127,6 +128,7 @@ class SnapshotBuilder:
         payload["experience_pack_updated_at"] = (
             str(experience_pack_updated_at).strip() if isinstance(experience_pack_updated_at, str) else None
         )
+        payload["experience_pack_reviews"] = extract_experience_pack_reviews(profile.metadata)
         payload["optimizer_report"] = extract_optimizer_report(profile.metadata)
         optimizer_report_source = profile.metadata.get(OPTIMIZER_REPORT_SOURCE_METADATA_KEY)
         payload["optimizer_report_source"] = (

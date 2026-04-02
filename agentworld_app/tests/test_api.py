@@ -1852,6 +1852,75 @@ def test_agent_experience_packs_can_be_listed_and_applied(tmp_path: Path):
         assert "[Experience Packs]" in updated_owner["effective_system_prompt"]
 
 
+def test_agent_experience_pack_proposal_can_be_reviewed_and_applied(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        owner = _current_room_owner(snapshot)
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        services.agent_evaluation_service.review_agent(
+            project_id=project_id,
+            agent_id=owner["agent_id"],
+            score=73,
+            strengths="Keeps the room aligned.",
+            weaknesses="Still lacks a clear methodology checklist for these tasks.",
+            recommendations="Add reusable knowledge and checklist guidance before the next run.",
+        )
+        services.agent_evaluation_service.review_agent(
+            project_id=project_id,
+            agent_id=owner["agent_id"],
+            score=69,
+            strengths="Still keeps the room aligned.",
+            weaknesses="The task still misses reusable experience and method prompts.",
+            recommendations="Extract the repeated heuristic into a durable knowledge pack instead of another one-off note.",
+        )
+
+        optimized = client.post(
+            f"/api/projects/{project_id}/agents/{owner['agent_id']}/optimize",
+            json={"extra_guidance": ""},
+        )
+        assert optimized.status_code == 200
+        optimized_snapshot = optimized.json()["snapshot"]
+        optimized_owner = _current_room_owner(optimized_snapshot)
+        pending_reviews = optimized_owner["experience_pack_reviews"]
+        assert len(pending_reviews) == 1
+        proposal_id = pending_reviews[0]["proposal_id"]
+        assert pending_reviews[0]["status"] == "pending_review"
+        assert pending_reviews[0]["suggested_pack_names"] == ["structured_methodology_checklist"]
+
+        reviewed = client.post(
+            f"/api/projects/{project_id}/agents/{owner['agent_id']}/experience-pack-proposals/{proposal_id}/review",
+            json={
+                "decision": "apply",
+                "pack_names": ["structured_methodology_checklist"],
+                "note": "Approved reusable methodology guidance.",
+                "source": "experience_pack_curator",
+            },
+        )
+        assert reviewed.status_code == 200
+        reviewed_snapshot = reviewed.json()["snapshot"]
+        reviewed_owner = _current_room_owner(reviewed_snapshot)
+        assert reviewed_owner["experience_pack_source"] == "experience_pack_curator"
+        assert [item["name"] for item in reviewed_owner["experience_packs"]] == ["structured_methodology_checklist"]
+        assert reviewed_owner["experience_pack_reviews"][0]["status"] == "applied"
+        assert reviewed_owner["optimizer_report"]["execution_summary"]["applied_layers"] == [
+            "project_patch",
+            "experience_pack",
+        ]
+        experience_layer = next(
+            item
+            for item in reviewed_owner["optimizer_report"]["layer_proposals"]
+            if item["layer"] == "experience_pack"
+        )
+        assert experience_layer["status"] == "applied"
+        assert experience_layer["review_status"] == "applied"
+        assert "Structured Methodology Checklist" in reviewed_owner["effective_system_prompt"]
+
+
 def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 

@@ -1084,6 +1084,30 @@ class AgentWorldStudio:
             raise ValueError(f"Unknown agent_id for project: {agent_id}")
         return {"agent": profile.to_dict(), "snapshot": self.get_snapshot(project_id)}
 
+    def review_agent_experience_pack_proposal(
+        self,
+        *,
+        project_id: str,
+        agent_id: str,
+        proposal_id: str,
+        decision: str,
+        pack_names: list[str],
+        note: str = "",
+        source: str = "manual_curator",
+    ) -> dict:
+        profile = self.backend.services.agent_evaluation_service.review_experience_pack_proposal(
+            project_id=project_id,
+            agent_id=agent_id,
+            proposal_id=proposal_id,
+            decision=decision,
+            pack_names=pack_names,
+            note=note,
+            source=source,
+        )
+        if profile is None:
+            raise ValueError(f"Unknown agent_id for project: {agent_id}")
+        return {"agent": profile.to_dict(), "snapshot": self.get_snapshot(project_id)}
+
     def list_project_rooms(self, project_id: str) -> list[dict]:
         return [self._snapshot_builder._serialize_room(project_id, room) for room in self.backend.services.room_service.list_rooms(project_id)]
 
