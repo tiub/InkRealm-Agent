@@ -176,6 +176,10 @@ export interface AgentProfile {
   status: string;
   system_prompt: string | null;
   effective_system_prompt?: string | null;
+  base_prompt_supplement?: string | null;
+  base_prompt_supplement_source?: string | null;
+  base_prompt_supplement_updated_at?: string | null;
+  base_prompt_reviews?: AgentBasePromptReview[] | null;
   prompt_patch?: string | null;
   prompt_patch_source?: string | null;
   prompt_patch_updated_at?: string | null;
@@ -233,6 +237,28 @@ export interface AgentExperiencePackReview {
   review_note?: string | null;
 }
 
+export interface AgentBasePromptReview {
+  proposal_id: string;
+  layer?: string;
+  status: "pending_review" | "applied" | "rejected";
+  summary: string;
+  reason?: string | null;
+  source_families?: string[];
+  source_family_labels?: string[];
+  recommendation_summaries?: string[];
+  suggested_prompt_lines?: string[];
+  selected_prompt_lines?: string[];
+  applied_prompt_lines?: string[];
+  applied_patch_text?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  optimized_at?: string | null;
+  reviewed_at?: string | null;
+  optimizer_source?: string | null;
+  review_source?: string | null;
+  review_note?: string | null;
+}
+
 export interface AgentOptimizerRecommendation {
   target: "agent" | "code" | "human";
   priority: "high" | "medium" | "low";
@@ -281,6 +307,9 @@ export interface AgentOptimizerLayerProposal {
   review_status?: string;
   suggested_pack_names?: string[];
   selected_pack_names?: string[];
+  selected_prompt_lines?: string[];
+  applied_prompt_lines?: string[];
+  applied_patch_text?: string | null;
 }
 
 export interface AgentOptimizerExecutionSummary {

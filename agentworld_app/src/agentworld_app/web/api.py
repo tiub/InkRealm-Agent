@@ -23,6 +23,7 @@ from .schemas import (
     OptimizeAgentRequest,
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
+    ReviewAgentBasePromptProposalRequest,
     ReviewAgentExperiencePackProposalRequest,
     ResolveRollbackRequest,
     UpdateAgentExperiencePacksRequest,
@@ -168,6 +169,27 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 proposal_id=proposal_id,
                 decision=payload.decision,
                 pack_names=payload.pack_names,
+                note=payload.note,
+                source=payload.source,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/agents/{agent_id}/base-prompt-proposals/{proposal_id}/review")
+    async def review_project_agent_base_prompt_proposal(
+        request: Request,
+        project_id: str,
+        agent_id: str,
+        proposal_id: str,
+        payload: ReviewAgentBasePromptProposalRequest,
+    ) -> dict:
+        try:
+            return studio(request).review_agent_base_prompt_proposal(
+                project_id=project_id,
+                agent_id=agent_id,
+                proposal_id=proposal_id,
+                decision=payload.decision,
+                prompt_lines=payload.prompt_lines,
                 note=payload.note,
                 source=payload.source,
             )

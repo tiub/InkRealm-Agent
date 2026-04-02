@@ -496,6 +496,19 @@ class IndependentAgentOptimizer:
             item for item in promoted_families if isinstance(item, dict) and str(item.get("family")) == "prompt"
         ]
         if prompt_families:
+            prompt_agent_items = [
+                item
+                for item in recommendations_by_target.get("agent", [])
+                if str(item.get("family") or "") == "prompt"
+            ]
+            prompt_candidate_lines = [
+                line
+                for line in dict.fromkeys(
+                    _clean_text(str(item.get("candidate_prompt_line") or item.get("summary") or ""))
+                    for item in prompt_agent_items
+                )
+                if line
+            ]
             proposals.append(
                 {
                     "layer": "base_prompt_review",
@@ -512,6 +525,7 @@ class IndependentAgentOptimizer:
                             if str(item.get("family") or "") == "prompt"
                         ]
                     ),
+                    "candidate_prompt_lines": prompt_candidate_lines,
                 }
             )
 

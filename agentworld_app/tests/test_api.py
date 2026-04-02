@@ -1921,6 +1921,78 @@ def test_agent_experience_pack_proposal_can_be_reviewed_and_applied(tmp_path: Pa
         assert "Structured Methodology Checklist" in reviewed_owner["effective_system_prompt"]
 
 
+def test_agent_base_prompt_proposal_can_be_reviewed_and_applied(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        owner = _current_room_owner(snapshot)
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        services.agent_evaluation_service.review_agent(
+            project_id=project_id,
+            agent_id=owner["agent_id"],
+            score=74,
+            strengths="Keeps the room active.",
+            weaknesses="The current prompt still blurs role boundaries.",
+            recommendations="Review the system prompt and tighten the stable instruction order.",
+        )
+        services.agent_evaluation_service.review_agent(
+            project_id=project_id,
+            agent_id=owner["agent_id"],
+            score=70,
+            strengths="Still keeps the room active.",
+            weaknesses="The prompt wording still lets the owner drift across role boundaries.",
+            recommendations="Audit the base prompt instead of only appending more temporary instructions.",
+        )
+
+        optimized = client.post(
+            f"/api/projects/{project_id}/agents/{owner['agent_id']}/optimize",
+            json={"extra_guidance": ""},
+        )
+        assert optimized.status_code == 200
+        optimized_snapshot = optimized.json()["snapshot"]
+        optimized_owner = _current_room_owner(optimized_snapshot)
+        pending_reviews = optimized_owner["base_prompt_reviews"]
+        assert len(pending_reviews) == 1
+        proposal_id = pending_reviews[0]["proposal_id"]
+        assert pending_reviews[0]["status"] == "pending_review"
+        assert pending_reviews[0]["suggested_prompt_lines"]
+
+        reviewed = client.post(
+            f"/api/projects/{project_id}/agents/{owner['agent_id']}/base-prompt-proposals/{proposal_id}/review",
+            json={
+                "decision": "apply",
+                "prompt_lines": ["Keep the stable role contract explicit before applying project-level adjustments."],
+                "note": "Approved a stable base-layer reminder for prompt order.",
+                "source": "base_prompt_curator",
+            },
+        )
+        assert reviewed.status_code == 200
+        reviewed_snapshot = reviewed.json()["snapshot"]
+        reviewed_owner = _current_room_owner(reviewed_snapshot)
+        assert reviewed_owner["base_prompt_supplement_source"] == "base_prompt_curator"
+        assert reviewed_owner["base_prompt_supplement_updated_at"]
+        assert "[Base Prompt Supplement]" in reviewed_owner["base_prompt_supplement"]
+        assert reviewed_owner["base_prompt_reviews"][0]["status"] == "applied"
+        assert reviewed_owner["optimizer_report"]["execution_summary"]["applied_layers"] == [
+            "project_patch",
+            "base_prompt_review",
+        ]
+        base_prompt_layer = next(
+            item
+            for item in reviewed_owner["optimizer_report"]["layer_proposals"]
+            if item["layer"] == "base_prompt_review"
+        )
+        assert base_prompt_layer["status"] == "applied"
+        assert base_prompt_layer["review_status"] == "applied"
+        assert "Keep the stable role contract explicit before applying project-level adjustments." in reviewed_owner[
+            "effective_system_prompt"
+        ]
+
+
 def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 

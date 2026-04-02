@@ -504,3 +504,8 @@
 ### 5. The Agent detail panel is still the right home for this first review flow
 - Proposal review here stays close to the effective prompt, active experience packs, optimizer report, and governance signals.
 - That keeps the first operational loop understandable without introducing a separate review dashboard before the workflow stabilizes.
+### 6. Base-prompt fixes need a managed supplement layer before they touch prompt files
+- Letting optimizer review directly overwrite file-based prompt assets would couple runtime diagnosis to source-of-truth prompt storage too early.
+- A runtime `base_prompt_supplement` layer gives the system a real apply target while preserving explicit human review and keeping the file-based prompts externally managed.
+- This also keeps the effective prompt order debuggable: `base prompt -> base_prompt_supplement -> experience packs -> project patch`.
+- With that seam in place, a later workflow can decide whether a reviewed supplement should stay app-local or be curated back into SDK / skill / prompt source assets.

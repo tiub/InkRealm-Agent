@@ -46,6 +46,7 @@ import {
   listExperiencePacks,
   reorderAcceptanceItems,
   reorderRooms,
+  reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
   reopenAcceptanceItem,
   restoreAcceptanceItem,
@@ -64,6 +65,7 @@ import {
 import { artifactDisplayName, formatDate } from "@/lib/story";
 import type {
   AgentExperiencePack,
+  AgentBasePromptReview,
   AgentExperiencePackReview,
   AgentGovernanceSignals,
   AgentOptimizerExecutionSummary,
@@ -677,6 +679,9 @@ function normalizeOptimizerLayerProposals(value: unknown): AgentOptimizerLayerPr
         review_status: typeof item.review_status === "string" ? item.review_status : undefined,
         suggested_pack_names: normalizeStringArray(item.suggested_pack_names),
         selected_pack_names: normalizeStringArray(item.selected_pack_names),
+        selected_prompt_lines: normalizeStringArray(item.selected_prompt_lines),
+        applied_prompt_lines: normalizeStringArray(item.applied_prompt_lines),
+        applied_patch_text: typeof item.applied_patch_text === "string" ? item.applied_patch_text : undefined,
       },
     ];
   });
@@ -751,6 +756,73 @@ function normalizeAgentExperiencePackReviews(value: unknown): AgentExperiencePac
   });
 }
 
+function normalizeAgentBasePromptReviews(value: unknown): AgentBasePromptReview[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.proposal_id !== "string" || typeof item.status !== "string") {
+      return [];
+    }
+    if (item.status !== "pending_review" && item.status !== "applied" && item.status !== "rejected") {
+      return [];
+    }
+    return [
+      {
+        proposal_id: item.proposal_id,
+        layer: typeof item.layer === "string" ? item.layer : undefined,
+        status: item.status,
+        summary: typeof item.summary === "string" ? item.summary : "",
+        reason: typeof item.reason === "string" ? item.reason : undefined,
+        source_families: normalizeStringArray(item.source_families),
+        source_family_labels: normalizeStringArray(item.source_family_labels),
+        recommendation_summaries: normalizeStringArray(item.recommendation_summaries),
+        suggested_prompt_lines: normalizeStringArray(item.suggested_prompt_lines),
+        selected_prompt_lines: normalizeStringArray(item.selected_prompt_lines),
+        applied_prompt_lines: normalizeStringArray(item.applied_prompt_lines),
+        applied_patch_text: typeof item.applied_patch_text === "string" ? item.applied_patch_text : undefined,
+        created_at: typeof item.created_at === "string" ? item.created_at : undefined,
+        updated_at: typeof item.updated_at === "string" ? item.updated_at : undefined,
+        optimized_at: typeof item.optimized_at === "string" ? item.optimized_at : undefined,
+        reviewed_at: typeof item.reviewed_at === "string" ? item.reviewed_at : undefined,
+        optimizer_source: typeof item.optimizer_source === "string" ? item.optimizer_source : undefined,
+        review_source: typeof item.review_source === "string" ? item.review_source : undefined,
+        review_note: typeof item.review_note === "string" ? item.review_note : undefined,
+      },
+    ];
+  });
+}
+
+function resolveAgentBasePromptSupplement(agent: AgentProfile | null): {
+  text: string | null;
+  source: string | null;
+  updatedAt: string | null;
+} {
+  const metadataPatch = readAgentMetadataValue(agent, "base_prompt_supplement");
+  const metadataSource = readAgentMetadataValue(agent, "base_prompt_supplement_source");
+  const metadataUpdatedAt = readAgentMetadataValue(agent, "base_prompt_supplement_updated_at");
+  return {
+    text:
+      typeof agent?.base_prompt_supplement === "string"
+        ? agent.base_prompt_supplement
+        : typeof metadataPatch === "string"
+          ? metadataPatch
+          : null,
+    source:
+      typeof agent?.base_prompt_supplement_source === "string"
+        ? agent.base_prompt_supplement_source
+        : typeof metadataSource === "string"
+          ? metadataSource
+          : null,
+    updatedAt:
+      typeof agent?.base_prompt_supplement_updated_at === "string"
+        ? agent.base_prompt_supplement_updated_at
+        : typeof metadataUpdatedAt === "string"
+          ? metadataUpdatedAt
+          : null,
+  };
+}
+
 function resolveAgentPromptPatch(agent: AgentProfile | null): {
   text: string | null;
   source: string | null;
@@ -808,6 +880,11 @@ function resolveAgentExperiencePacks(agent: AgentProfile | null): {
 function resolveAgentExperiencePackReviews(agent: AgentProfile | null): AgentExperiencePackReview[] {
   const metadataValue = readAgentMetadataValue(agent, "experience_pack_reviews");
   return normalizeAgentExperiencePackReviews(agent?.experience_pack_reviews ?? metadataValue);
+}
+
+function resolveAgentBasePromptReviews(agent: AgentProfile | null): AgentBasePromptReview[] {
+  const metadataValue = readAgentMetadataValue(agent, "base_prompt_reviews");
+  return normalizeAgentBasePromptReviews(agent?.base_prompt_reviews ?? metadataValue);
 }
 
 function resolveAgentOptimizerReport(agent: AgentProfile | null): {
@@ -1000,6 +1077,12 @@ const EXPERIENCE_PACK_REVIEW_STATUS_LABELS: Record<AgentExperiencePackReview["st
   rejected: "已驳回",
 };
 
+const BASE_PROMPT_REVIEW_STATUS_LABELS: Record<AgentBasePromptReview["status"], string> = {
+  pending_review: "待审核",
+  applied: "已应用",
+  rejected: "已驳回",
+};
+
 type DetailItem =
   | {
       kind: "artifact";
@@ -1088,6 +1171,7 @@ const EMPTY_ACCEPTANCE_ITEMS_BY_ROOM: Record<string, AcceptanceItem[]> = {};
 const EMPTY_ACCEPTANCE_SUMMARY_BY_ROOM: Record<string, AcceptanceRoomSummary> = {};
 const EMPTY_ACCEPTANCE_ITEMS: AcceptanceItem[] = [];
 const EMPTY_ROLLBACK_REQUESTS: RollbackRequest[] = [];
+const EMPTY_AGENT_BASE_PROMPT_REVIEWS: AgentBasePromptReview[] = [];
 const EMPTY_AGENT_EXPERIENCE_REVIEWS: AgentExperiencePackReview[] = [];
 
 function AgentAvatar({
@@ -1617,8 +1701,10 @@ const ChannelDiscussion = ({
   const [selectedAgent, setSelectedAgent] = useState<AgentProfile | null>(null);
   const [selectedAgentResource, setSelectedAgentResource] = useState<AgentPermissionResource | null>(null);
   const [availableExperiencePacks, setAvailableExperiencePacks] = useState<AgentExperiencePack[]>([]);
+  const [basePromptReviewSelections, setBasePromptReviewSelections] = useState<Record<string, string[]>>({});
   const [selectedExperiencePackNames, setSelectedExperiencePackNames] = useState<string[]>([]);
   const [experienceReviewSelections, setExperienceReviewSelections] = useState<Record<string, string[]>>({});
+  const [reviewingBasePromptProposalId, setReviewingBasePromptProposalId] = useState<string | null>(null);
   const [isExperiencePackLoading, setIsExperiencePackLoading] = useState(false);
   const [isExperiencePackSaving, setIsExperiencePackSaving] = useState(false);
   const [reviewingExperienceProposalId, setReviewingExperienceProposalId] = useState<string | null>(null);
@@ -1899,6 +1985,13 @@ const ChannelDiscussion = ({
     [acceptanceItemsByRoom, acceptanceSummaryByRoom, snapshot.rooms]
   );
   const selectedAgentPermissions = selectedAgent ? resolveAgentPermissions(selectedAgent) : FALLBACK_AGENT_PERMISSIONS;
+  const selectedAgentBasePrompt = selectedAgent
+    ? resolveAgentBasePromptSupplement(selectedAgent)
+    : { text: null, source: null, updatedAt: null };
+  const selectedAgentBasePromptReviews = useMemo(
+    () => (selectedAgent ? resolveAgentBasePromptReviews(selectedAgent) : EMPTY_AGENT_BASE_PROMPT_REVIEWS),
+    [selectedAgent]
+  );
   const selectedAgentPromptPatch = selectedAgent
     ? resolveAgentPromptPatch(selectedAgent)
     : { text: null, source: null, updatedAt: null };
@@ -2097,10 +2190,32 @@ const ChannelDiscussion = ({
 
   useEffect(() => {
     if (!agentProfileOpen || !selectedAgent) {
+      setBasePromptReviewSelections({});
       setSelectedExperiencePackNames([]);
       return;
     }
     setSelectedExperiencePackNames(resolveAgentExperiencePacks(selectedAgent).packs.map((pack) => pack.name));
+  }, [agentProfileOpen, selectedAgent]);
+
+  useEffect(() => {
+    if (!agentProfileOpen || !selectedAgent) {
+      setBasePromptReviewSelections({});
+      return;
+    }
+    const reviews = resolveAgentBasePromptReviews(selectedAgent);
+    setBasePromptReviewSelections((current) => {
+      const next: Record<string, string[]> = {};
+      for (const review of reviews) {
+        const currentSelection = current[review.proposal_id] ?? [];
+        next[review.proposal_id] =
+          currentSelection.length > 0
+            ? currentSelection
+            : review.selected_prompt_lines?.length
+              ? review.selected_prompt_lines
+              : review.suggested_prompt_lines ?? [];
+      }
+      return next;
+    });
   }, [agentProfileOpen, selectedAgent]);
 
   useEffect(() => {
@@ -2512,6 +2627,18 @@ const ChannelDiscussion = ({
     }
   }
 
+  function handleToggleBasePromptReviewLine(proposalId: string, promptLine: string) {
+    setBasePromptReviewSelections((current) => {
+      const selected = current[proposalId] ?? [];
+      return {
+        ...current,
+        [proposalId]: selected.includes(promptLine)
+          ? selected.filter((item) => item !== promptLine)
+          : [...selected, promptLine],
+      };
+    });
+  }
+
   function handleToggleExperienceReviewPack(proposalId: string, packName: string) {
     setExperienceReviewSelections((current) => {
       const selected = current[proposalId] ?? [];
@@ -2522,6 +2649,37 @@ const ChannelDiscussion = ({
           : [...selected, packName],
       };
     });
+  }
+
+  async function handleReviewBasePromptProposal(
+    review: AgentBasePromptReview,
+    decision: "apply" | "reject"
+  ) {
+    if (!selectedAgent) {
+      return;
+    }
+    setReviewingBasePromptProposalId(review.proposal_id);
+    try {
+      const nextSnapshot = await reviewAgentBasePromptProposal(
+        projectId,
+        selectedAgent.agent_id,
+        review.proposal_id,
+        {
+          decision,
+          promptLines:
+            decision === "apply"
+              ? basePromptReviewSelections[review.proposal_id] ?? review.suggested_prompt_lines ?? []
+              : [],
+          source: "manual_curator",
+        }
+      );
+      onSnapshotChange(nextSnapshot);
+      toast.success(decision === "apply" ? "基础 Prompt 提案已审核并应用。" : "基础 Prompt 提案已驳回。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "处理基础 Prompt 提案失败。");
+    } finally {
+      setReviewingBasePromptProposalId(null);
+    }
   }
 
   async function handleReviewExperienceProposal(
@@ -4778,6 +4936,147 @@ const ChannelDiscussion = ({
                     </div>
                     <div className="mt-3 max-h-[38vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
                       {selectedAgent.effective_system_prompt?.trim() || selectedAgent.system_prompt?.trim() || "暂无提示词。"}
+                    </div>
+                  </div>
+
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">基础 Prompt 复核层</div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentBasePrompt.source ? (
+                          <Badge variant="outline">{selectedAgentBasePrompt.source}</Badge>
+                        ) : null}
+                        {selectedAgentBasePrompt.updatedAt ? (
+                          <Badge variant="outline">{formatDate(selectedAgentBasePrompt.updatedAt)}</Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                    {selectedAgentBasePromptReviews.length ? (
+                      <div className="mt-3 space-y-3 rounded-2xl border border-border bg-accent/15 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-medium text-foreground">待审核提案</div>
+                            <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                              optimizer 认为这类问题已经上升到基础 Prompt 层，但真正落地仍需要 curator 人工审核。
+                            </div>
+                          </div>
+                          <Badge variant="outline">{selectedAgentBasePromptReviews.length} 条</Badge>
+                        </div>
+                        {selectedAgentBasePromptReviews.map((review) => {
+                          const selectedLines =
+                            basePromptReviewSelections[review.proposal_id] ??
+                            review.selected_prompt_lines ??
+                            review.suggested_prompt_lines ??
+                            [];
+                          const isPending = review.status === "pending_review";
+                          const displayedLines =
+                            review.status === "applied"
+                              ? review.applied_prompt_lines ?? []
+                              : review.status === "rejected"
+                                ? review.selected_prompt_lines ?? []
+                                : selectedLines;
+                          return (
+                            <div key={review.proposal_id} className="rounded-2xl border border-border bg-white p-3">
+                              <div className="flex flex-wrap gap-2">
+                                <Badge variant="outline">{BASE_PROMPT_REVIEW_STATUS_LABELS[review.status]}</Badge>
+                                {review.optimizer_source ? <Badge variant="outline">{review.optimizer_source}</Badge> : null}
+                                {review.updated_at ? <Badge variant="outline">{formatDate(review.updated_at)}</Badge> : null}
+                              </div>
+                              <div className="mt-2 text-sm leading-6 text-foreground">{review.summary}</div>
+                              {review.reason ? (
+                                <div className="mt-2 text-xs leading-5 text-muted-foreground">{review.reason}</div>
+                              ) : null}
+                              {review.source_family_labels?.length ? (
+                                <div className="mt-2 flex flex-wrap gap-2">
+                                  {review.source_family_labels.map((label) => (
+                                    <Badge key={label} variant="outline">
+                                      {label}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {review.recommendation_summaries?.length ? (
+                                <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+                                  {review.recommendation_summaries.map((summary) => (
+                                    <div key={summary}>- {summary}</div>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {isPending && review.suggested_prompt_lines?.length ? (
+                                <div className="mt-3 grid gap-2">
+                                  {review.suggested_prompt_lines.map((line) => {
+                                    const isSelected = selectedLines.includes(line);
+                                    return (
+                                      <button
+                                        key={`${review.proposal_id}-${line}`}
+                                        type="button"
+                                        aria-pressed={isSelected}
+                                        onClick={() => handleToggleBasePromptReviewLine(review.proposal_id, line)}
+                                        className={cn(
+                                          "rounded-2xl border px-3 py-3 text-left text-sm leading-6 transition",
+                                          isSelected
+                                            ? "border-primary bg-primary/5 shadow-sm"
+                                            : "border-border bg-accent/10 hover:border-primary/35"
+                                        )}
+                                      >
+                                        <div className="flex items-start justify-between gap-3">
+                                          <div className="min-w-0 text-foreground">{line}</div>
+                                          <Badge variant="outline">{isSelected ? "已选" : "可选"}</Badge>
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : displayedLines.length ? (
+                                <div className="mt-3 space-y-2">
+                                  {displayedLines.map((line) => (
+                                    <div
+                                      key={`${review.proposal_id}-${line}`}
+                                      className="rounded-2xl border border-border bg-accent/15 px-3 py-3 text-sm leading-6 text-foreground"
+                                    >
+                                      {line}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {isPending ? (
+                                <div className="mt-3 flex flex-wrap gap-2">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    className="h-8 rounded-full px-3 text-xs"
+                                    disabled={reviewingBasePromptProposalId === review.proposal_id}
+                                    onClick={() => {
+                                      void handleReviewBasePromptProposal(review, "reject");
+                                    }}
+                                  >
+                                    驳回提案
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    className="h-8 rounded-full px-3 text-xs"
+                                    disabled={
+                                      reviewingBasePromptProposalId === review.proposal_id || selectedLines.length === 0
+                                    }
+                                    onClick={() => {
+                                      void handleReviewBasePromptProposal(review, "apply");
+                                    }}
+                                  >
+                                    {reviewingBasePromptProposalId === review.proposal_id ? "处理中..." : "审核并应用"}
+                                  </Button>
+                                </div>
+                              ) : null}
+                              {review.review_note ? (
+                                <div className="mt-2 text-xs leading-5 text-muted-foreground">{review.review_note}</div>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    <div className="mt-3 max-h-[20vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                      {selectedAgentBasePrompt.text?.trim() ||
+                        "当前还没有人工应用的基础 Prompt 补充。这层适合沉淀稳定的角色级规则，但仍保持人工审核。"}
                     </div>
                   </div>
 

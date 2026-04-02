@@ -568,3 +568,17 @@
 - This closes the previously documented gap where optimizer `experience_pack` proposals only surfaced as “review_required” hints.
 - The current design is still manual-first: the optimizer proposes the layer and suggested pack names, but curator review decides whether to apply or reject.
 - The remaining open design question is whether `base_prompt_review` should get the same review pipeline and whether reusable experience should stay app-local first or later sync outward to SDK / skill assets.
+## 2026-04-02
+- Added `agentworld_app/src/agentworld_app/domain/base_prompt_review.py` to stage, review, apply, and reject optimizer-driven base-prompt proposals.
+- Added `agentworld_app/src/agentworld_app/runtime/base_prompt_supplements.py` plus `agentworld_app/src/agentworld_app/runtime/prompts/base_prompt_review_patch.md` so approved base-prompt changes land in a managed runtime supplement instead of mutating prompt files.
+- Updated `agentworld_app/src/agentworld_app/runtime/agents.py` so the effective prompt order is now `base prompt -> base_prompt_supplement -> experience packs -> project patch`.
+- Updated `agentworld_app/src/agentworld_app/domain/agent_optimizer.py` so `base_prompt_review` proposals now carry prompt-line candidates for curator review.
+- Updated `agentworld_app/src/agentworld_app/domain/agent_services.py` so `optimize_agent()` stages pending `base_prompt_reviews` and `review_base_prompt_proposal()` can approve/apply or reject them.
+- Updated `agentworld_app/src/agentworld_app/web/snapshot_builder.py`, `schemas.py`, `api.py`, and `studio.py` to expose the new base-prompt review flow through snapshot payloads and a dedicated review endpoint.
+- Updated `react/src/lib/types.ts`, `react/src/lib/api.ts`, and `react/src/components/ChannelDiscussion.tsx` so Agent detail now shows the active base-prompt supplement and supports reviewing base-prompt proposals.
+- Extended `react/src/components/ChannelDiscussion.rollback.test.tsx` with base-prompt review coverage.
+- `python -m pytest d:\V2\agentworld_app\tests -q` -> `56 passed`
+- `npm run test -- src/components/ChannelDiscussion.rollback.test.tsx` in `d:\V2\react` -> `6 passed`
+- `npm run test` in `d:\V2\react` -> `11 passed`
+- `npm run lint` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success, generated `index-CvUepPW2.js`

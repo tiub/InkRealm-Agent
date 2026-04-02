@@ -2,7 +2,12 @@
 
 import "@/test/setup";
 
-import { listExperiencePacks, reviewAgentExperiencePackProposal, updateAgentExperiencePacks } from "@/lib/api";
+import {
+  listExperiencePacks,
+  reviewAgentBasePromptProposal,
+  reviewAgentExperiencePackProposal,
+  updateAgentExperiencePacks,
+} from "@/lib/api";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,6 +36,7 @@ vi.mock("@/lib/api", () => ({
   listExperiencePacks: vi.fn(async () => []),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
+  reviewAgentBasePromptProposal: vi.fn(),
   reviewAgentExperiencePackProposal: vi.fn(),
   reopenAcceptanceItem: vi.fn(),
   restoreAcceptanceItem: vi.fn(),
@@ -216,6 +222,10 @@ function createAgentMember(overrides: Partial<RoomMember> = {}): RoomMember {
     status: overrides.status ?? "active",
     system_prompt: overrides.system_prompt ?? null,
     effective_system_prompt: overrides.effective_system_prompt ?? null,
+    base_prompt_supplement: overrides.base_prompt_supplement ?? null,
+    base_prompt_supplement_source: overrides.base_prompt_supplement_source ?? null,
+    base_prompt_supplement_updated_at: overrides.base_prompt_supplement_updated_at ?? null,
+    base_prompt_reviews: overrides.base_prompt_reviews ?? null,
     prompt_patch: overrides.prompt_patch ?? null,
     prompt_patch_source: overrides.prompt_patch_source ?? null,
     prompt_patch_updated_at: overrides.prompt_patch_updated_at ?? null,
@@ -506,6 +516,39 @@ describe("ChannelDiscussion rollback interactions", () => {
               description: "Coordinates execution and staffing for the active room.",
               effective_system_prompt:
                 "You are the chief director. Check collaborators before answering alone on multi-domain work.",
+              base_prompt_supplement:
+                "[Base Prompt Supplement]\nKeep the stable role contract explicit before applying project-level adjustments.",
+              base_prompt_supplement_source: "base_prompt_curator",
+              base_prompt_supplement_updated_at: "2026-04-02T10:39:00Z",
+              base_prompt_reviews: [
+                {
+                  proposal_id: "base-proposal-1",
+                  layer: "base_prompt_review",
+                  status: "applied",
+                  summary: "Repeated prompt drift was promoted into a curated base-prompt review.",
+                  reason: "Role-wide instruction drift should be fixed in the curated base prompt layer.", /*
+                  source_family_labels: ["鎻愮ず璇嶄笌鎸囦护绋冲畾鎬?],
+                  */
+                  source_family_labels: ["Prompt Stability"],
+                  recommendation_summaries: ["Keep the stable instruction order explicit in the base role contract."],
+                  suggested_prompt_lines: [
+                    "Keep the stable role contract explicit before applying project-level adjustments.",
+                  ],
+                  selected_prompt_lines: [
+                    "Keep the stable role contract explicit before applying project-level adjustments.",
+                  ],
+                  applied_prompt_lines: [
+                    "Keep the stable role contract explicit before applying project-level adjustments.",
+                  ],
+                  applied_patch_text:
+                    "[Base Prompt Supplement]\nKeep the stable role contract explicit before applying project-level adjustments.",
+                  optimizer_source: "agent_optimizer_layer",
+                  created_at: "2026-04-02T10:38:00Z",
+                  updated_at: "2026-04-02T10:39:00Z",
+                  reviewed_at: "2026-04-02T10:39:00Z",
+                  review_source: "base_prompt_curator",
+                },
+              ],
               prompt_patch:
                 "[Project Prompt Patch]\nKeep staffing decisions visible in the room before major execution.",
               prompt_patch_source: "agent_optimizer_agent",
@@ -704,12 +747,14 @@ describe("ChannelDiscussion rollback interactions", () => {
 
     const dialog = await openOwnerAgentDialog(user, OWNER_LABEL);
 
+    expect(within(dialog).getByText("base_prompt_curator")).toBeTruthy();
+    expect(within(dialog).getAllByText(/stable role contract explicit/i).length).toBeGreaterThan(0);
     expect(within(dialog).getByText(UI.projectPatch)).toBeTruthy();
     expect(within(dialog).getByText(/Keep staffing decisions visible in the room/)).toBeTruthy();
     expect(within(dialog).getByText(UI.experienceLayer)).toBeTruthy();
     expect(within(dialog).getByText("Collaboration First")).toBeTruthy();
     expect(within(dialog).getByText(UI.optimizerReport)).toBeTruthy();
-    expect(within(dialog).getByText("agent_optimizer_layer")).toBeTruthy();
+    expect(within(dialog).getAllByText("agent_optimizer_layer").length).toBeGreaterThan(0);
     expect(within(dialog).getByText(UI.optimizerLayerProposal)).toBeTruthy();
     expect(within(dialog).getByText(UI.projectPatchLayer)).toBeTruthy();
     expect(within(dialog).getByText(UI.appliedStatus)).toBeTruthy();
@@ -937,6 +982,113 @@ describe("ChannelDiscussion rollback interactions", () => {
       expect(reviewAgentExperiencePackProposal).toHaveBeenCalledWith("project-1", "agent-owner", "proposal-1", {
         decision: "apply",
         packNames: ["structured_methodology_checklist"],
+        source: "manual_curator",
+      });
+    });
+    expect(onSnapshotChange).toHaveBeenCalledWith(updatedSnapshot);
+  });
+
+  it("allows reviewing and applying an optimizer base-prompt proposal", async () => {
+    const user = userEvent.setup();
+    const onSnapshotChange = vi.fn();
+    const appliedLine = "Keep the stable role contract explicit before applying project-level adjustments.";
+    const updatedSnapshot = createSnapshot({
+      rollbackRequests: [],
+      rollbackSummary: {
+        total: 0,
+        open_total: 0,
+        open_hard: 0,
+        open_soft: 0,
+        blocking_room_stages: [],
+        blocking_target_room_stage: null,
+      },
+      roomMembers: [
+        createAgentMember({
+          base_prompt_supplement: `[Base Prompt Supplement]\n${appliedLine}`,
+          base_prompt_supplement_source: "manual_curator",
+          base_prompt_supplement_updated_at: "2026-04-02T09:05:00Z",
+          base_prompt_reviews: [
+            {
+              proposal_id: "base-proposal-1",
+              layer: "base_prompt_review",
+              status: "applied",
+              summary: "Repeated prompt drift was promoted into a curated base-prompt review.",
+              reason: "Role-wide instruction drift should be fixed in the curated base prompt layer.", /*
+              source_family_labels: ["鎻愮ず璇嶄笌鎸囦护绋冲畾鎬?],
+              */
+              source_family_labels: ["Prompt Stability"],
+              recommendation_summaries: ["Keep the stable instruction order explicit in the base role contract."],
+              suggested_prompt_lines: [appliedLine],
+              selected_prompt_lines: [appliedLine],
+              applied_prompt_lines: [appliedLine],
+              applied_patch_text: `[Base Prompt Supplement]\n${appliedLine}`,
+              optimizer_source: "agent_optimizer_layer",
+              created_at: "2026-04-02T09:00:00Z",
+              updated_at: "2026-04-02T09:05:00Z",
+              reviewed_at: "2026-04-02T09:05:00Z",
+              review_source: "manual_curator",
+            },
+          ],
+        }),
+      ],
+    });
+
+    vi.mocked(reviewAgentBasePromptProposal).mockResolvedValue(updatedSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          rollbackRequests: [],
+          rollbackSummary: {
+            total: 0,
+            open_total: 0,
+            open_hard: 0,
+            open_soft: 0,
+            blocking_room_stages: [],
+            blocking_target_room_stage: null,
+          },
+          roomMembers: [
+            createAgentMember({
+              base_prompt_reviews: [
+                {
+                  proposal_id: "base-proposal-1",
+                  layer: "base_prompt_review",
+                  status: "pending_review",
+                  summary: "Repeated prompt drift should be reviewed in the curated base prompt layer.",
+                  reason: "Role-wide instruction drift should be fixed in the curated base prompt layer.", /*
+                  source_family_labels: ["鎻愮ず璇嶄笌鎸囦护绋冲畾鎬?],
+                  */
+                  source_family_labels: ["Prompt Stability"],
+                  recommendation_summaries: ["Keep the stable instruction order explicit in the base role contract."],
+                  suggested_prompt_lines: [appliedLine],
+                  selected_prompt_lines: [appliedLine],
+                  applied_prompt_lines: [],
+                  optimizer_source: "agent_optimizer_layer",
+                  created_at: "2026-04-02T09:00:00Z",
+                  updated_at: "2026-04-02T09:00:00Z",
+                },
+              ],
+            }),
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const dialog = await openOwnerAgentDialog(user);
+    expect(await within(dialog).findByText("agent_optimizer_layer")).toBeTruthy();
+    expect(within(dialog).getAllByText(appliedLine).length).toBeGreaterThan(0);
+
+    await user.click(within(dialog).getByRole("button", { name: UI.reviewAndApply }));
+
+    await waitFor(() => {
+      expect(reviewAgentBasePromptProposal).toHaveBeenCalledWith("project-1", "agent-owner", "base-proposal-1", {
+        decision: "apply",
+        promptLines: [appliedLine],
         source: "manual_curator",
       });
     });

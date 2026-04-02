@@ -5,10 +5,16 @@ import re
 
 from agentflow import PacketType, format_chain_trace, get_chain_packets
 
+from ..domain.base_prompt_review import extract_base_prompt_reviews
 from ..domain.models import AgentProfile, Room
 from ..domain.services import ServiceContainer
 from ..domain.workflow import WorkflowState, room_gate_summary
 from ..runtime.agents import describe_agent_permissions, resolve_agent_prompt
+from ..runtime.base_prompt_supplements import (
+    BASE_PROMPT_SUPPLEMENT_SOURCE_METADATA_KEY,
+    BASE_PROMPT_SUPPLEMENT_UPDATED_AT_METADATA_KEY,
+    extract_base_prompt_supplement,
+)
 from ..runtime.experience_packs import (
     EXPERIENCE_PACK_SOURCE_METADATA_KEY,
     EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY,
@@ -119,6 +125,20 @@ class SnapshotBuilder:
         payload["prompt_patch_updated_at"] = (
             str(prompt_patch_updated_at).strip() if isinstance(prompt_patch_updated_at, str) else None
         )
+        payload["base_prompt_supplement"] = extract_base_prompt_supplement(profile.metadata) or None
+        base_prompt_supplement_source = profile.metadata.get(BASE_PROMPT_SUPPLEMENT_SOURCE_METADATA_KEY)
+        payload["base_prompt_supplement_source"] = (
+            str(base_prompt_supplement_source).strip()
+            if isinstance(base_prompt_supplement_source, str)
+            else None
+        )
+        base_prompt_supplement_updated_at = profile.metadata.get(BASE_PROMPT_SUPPLEMENT_UPDATED_AT_METADATA_KEY)
+        payload["base_prompt_supplement_updated_at"] = (
+            str(base_prompt_supplement_updated_at).strip()
+            if isinstance(base_prompt_supplement_updated_at, str)
+            else None
+        )
+        payload["base_prompt_reviews"] = extract_base_prompt_reviews(profile.metadata)
         payload["experience_packs"] = resolve_experience_pack_descriptors(extract_experience_pack_refs(profile.metadata))
         experience_pack_source = profile.metadata.get(EXPERIENCE_PACK_SOURCE_METADATA_KEY)
         payload["experience_pack_source"] = (

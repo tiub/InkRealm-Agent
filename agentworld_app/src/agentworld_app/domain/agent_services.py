@@ -5,6 +5,13 @@ from typing import TYPE_CHECKING, Optional
 
 from .agent_optimization_execution import AgentOptimizationExecutor
 from .agent_optimizer import IndependentAgentOptimizer
+from .base_prompt_review import (
+    BASE_PROMPT_REVIEWS_METADATA_KEY,
+    apply_base_prompt_review_to_report,
+    extract_base_prompt_reviews,
+    review_base_prompt_proposal,
+    stage_base_prompt_reviews,
+)
 from .experience_pack_review import (
     EXPERIENCE_PACK_REVIEWS_METADATA_KEY,
     apply_experience_pack_review_to_report,
@@ -27,6 +34,11 @@ from ..runtime.experience_packs import (
     EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY,
     extract_experience_pack_refs,
     resolve_experience_pack_descriptors,
+)
+from ..runtime.base_prompt_supplements import (
+    BASE_PROMPT_SUPPLEMENT_METADATA_KEY,
+    BASE_PROMPT_SUPPLEMENT_SOURCE_METADATA_KEY,
+    BASE_PROMPT_SUPPLEMENT_UPDATED_AT_METADATA_KEY,
 )
 from ..runtime.optimizer_reports import (
     OPTIMIZER_REPORT_METADATA_KEY,
@@ -341,6 +353,64 @@ class AgentEvaluationService:
             metadata=metadata_updates,
         )
 
+    def review_base_prompt_proposal(
+        self,
+        project_id: str,
+        agent_id: str,
+        *,
+        proposal_id: str,
+        decision: str,
+        prompt_lines: list[str] | None = None,
+        note: str = "",
+        source: str = "manual_curator",
+    ) -> Optional[AgentProfile]:
+        profile = self.agents.get_agent(agent_id)
+        if profile is None or profile.project_id != project_id:
+            return None
+
+        reviewed_at = datetime.now().isoformat()
+        reviews = extract_base_prompt_reviews(profile.metadata)
+        current_review = next((item for item in reviews if item["proposal_id"] == proposal_id), None)
+        if current_review is None:
+            raise ValueError(f"Unknown base-prompt proposal: {proposal_id}")
+
+        normalized_decision = str(decision or "").strip().lower()
+        selected_prompt_lines = list(prompt_lines or [])
+        if normalized_decision == "apply" and not selected_prompt_lines:
+            selected_prompt_lines = list(
+                current_review.get("selected_prompt_lines") or current_review.get("suggested_prompt_lines") or []
+            )
+
+        updated_reviews, reviewed_item = review_base_prompt_proposal(
+            reviews,
+            proposal_id=proposal_id,
+            decision=normalized_decision,
+            prompt_lines=selected_prompt_lines,
+            note=note,
+            reviewed_at=reviewed_at,
+            review_source=source.strip() or "manual_curator",
+        )
+
+        metadata_updates: dict[str, object] = {
+            BASE_PROMPT_REVIEWS_METADATA_KEY: updated_reviews,
+        }
+        updated_report = apply_base_prompt_review_to_report(
+            profile.metadata.get(OPTIMIZER_REPORT_METADATA_KEY),
+            review_item=reviewed_item,
+        )
+        if updated_report is not None:
+            metadata_updates[OPTIMIZER_REPORT_METADATA_KEY] = updated_report
+
+        if normalized_decision == "apply":
+            metadata_updates[BASE_PROMPT_SUPPLEMENT_METADATA_KEY] = reviewed_item.get("applied_patch_text") or ""
+            metadata_updates[BASE_PROMPT_SUPPLEMENT_SOURCE_METADATA_KEY] = source.strip() or "manual_curator"
+            metadata_updates[BASE_PROMPT_SUPPLEMENT_UPDATED_AT_METADATA_KEY] = reviewed_at
+
+        return self.agents.update_agent(
+            agent_id,
+            metadata=metadata_updates,
+        )
+
     def optimize_agent(
         self,
         project_id: str,
@@ -383,11 +453,18 @@ class AgentEvaluationService:
             optimized_at=optimized_at,
             optimizer_source=self.optimizer.source_name,
         )
+        staged_base_prompt_reviews, staged_report = stage_base_prompt_reviews(
+            metadata=profile.metadata,
+            optimizer_report=staged_report or execution.report,
+            optimized_at=optimized_at,
+            optimizer_source=self.optimizer.source_name,
+        )
         metadata_updates = {
             OPTIMIZER_REPORT_METADATA_KEY: staged_report or execution.report,
             OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY: optimized_at,
             OPTIMIZER_REPORT_SOURCE_METADATA_KEY: self.optimizer.source_name,
             EXPERIENCE_PACK_REVIEWS_METADATA_KEY: staged_reviews,
+            BASE_PROMPT_REVIEWS_METADATA_KEY: staged_base_prompt_reviews,
             "optimized_at": optimized_at,
             "optimized_from_evaluation": latest.evaluation_id,
             "optimizer_agent": self.optimizer.source_name,

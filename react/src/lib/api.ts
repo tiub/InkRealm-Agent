@@ -186,6 +186,32 @@ export async function reviewAgentExperiencePackProposal(
   return response.snapshot;
 }
 
+export async function reviewAgentBasePromptProposal(
+  projectId: string,
+  agentId: string,
+  proposalId: string,
+  input: {
+    decision: "apply" | "reject";
+    promptLines?: string[];
+    note?: string;
+    source?: string;
+  }
+): Promise<ProjectSnapshot> {
+  const response = await request<{ agent: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/agents/${agentId}/base-prompt-proposals/${proposalId}/review`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        decision: input.decision,
+        prompt_lines: input.promptLines ?? [],
+        note: input.note ?? "",
+        source: input.source ?? "manual_curator",
+      }),
+    }
+  );
+  return response.snapshot;
+}
+
 export async function createAcceptanceItem(projectId: string, input: CreateAcceptanceItemInput): Promise<ProjectSnapshot> {
   const response = await request<{ item: unknown; snapshot: ProjectSnapshot }>(
     `/api/projects/${projectId}/acceptance-items`,

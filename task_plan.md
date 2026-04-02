@@ -353,3 +353,23 @@
 - decide whether `base_prompt_review` should follow the same curator/review pattern or stay manual-only
 - decide whether reusable experience should remain app-local in `agentworld_app` first or later sync outward to SDK / skill assets
 - decide whether curator review should stay fully manual or later hand final synthesis to a dedicated optimizer/curator agent
+## 2026-04-02 Addendum: Stage 5 Base Prompt Review Flow
+- Stage 5 remains `in_progress`, but optimizer `base_prompt_review` proposals now land in a real curator review flow instead of stopping at a review hint.
+- Completed in this slice:
+- added `agentworld_app/src/agentworld_app/domain/base_prompt_review.py`
+- added runtime-managed `base_prompt_supplement` support through `agentworld_app/src/agentworld_app/runtime/base_prompt_supplements.py`
+- added `agentworld_app/src/agentworld_app/runtime/prompts/base_prompt_review_patch.md`
+- `AgentEvaluationService.optimize_agent()` now stages pending `base_prompt_reviews` into agent metadata after the optimizer/executor pass
+- added `AgentEvaluationService.review_base_prompt_proposal()` so curator decisions can approve/apply or reject a base-prompt proposal
+- approving a proposal now updates both active `base_prompt_supplement` metadata and the matching `optimizer_report.layer_proposals[*]` execution state
+- exposed `base_prompt_supplement` and `base_prompt_reviews` in snapshot payloads and added `POST /api/projects/{project_id}/agents/{agent_id}/base-prompt-proposals/{proposal_id}/review`
+- extended Agent detail UI so pending base-prompt proposals can be reviewed and applied directly beside the effective prompt and other optimization layers
+- Verified in this slice:
+- `python -m pytest agentworld_app/tests -q` -> `56 passed`
+- `npm run test -- src/components/ChannelDiscussion.rollback.test.tsx` in `d:\V2\react` -> `6 passed`
+- `npm run test` in `d:\V2\react` -> `11 passed`
+- `npm run lint` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success, generated `index-CvUepPW2.js`
+- Remaining likely next steps:
+- decide whether approved `base_prompt_supplement` content should stay app-local long-term or later sync back into prompt source / SDK / skill assets
+- decide whether repeated prompt-family proposals need cooldown or dedupe against the same historical evaluation window after a supplement has already been applied

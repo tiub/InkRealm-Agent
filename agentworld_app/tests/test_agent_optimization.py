@@ -13,8 +13,10 @@ from agentflow.manager import InfoManager
 from agentflow.plugins.memory_plugin import MemoryPlugin
 from agentworld_app.app import AgentWorldBackend
 from agentworld_app.config import AppConfig
+from agentworld_app.domain.base_prompt_review import BASE_PROMPT_REVIEWS_METADATA_KEY
 from agentworld_app.domain.experience_pack_review import EXPERIENCE_PACK_REVIEWS_METADATA_KEY
 from agentworld_app.runtime.agents import resolve_agent_prompt
+from agentworld_app.runtime.base_prompt_supplements import BASE_PROMPT_SUPPLEMENT_METADATA_KEY
 from agentworld_app.runtime.optimizer_reports import OPTIMIZER_REPORT_METADATA_KEY, OPTIMIZER_REPORT_SOURCE_METADATA_KEY
 from agentworld_app.runtime.product_processors import OptimizeProjectAgentProcessor, ReviewProjectAgentProcessor
 from agentworld_app.runtime.prompt_patches import PROMPT_PATCH_METADATA_KEY, PROMPT_PATCH_SOURCE_METADATA_KEY
@@ -243,7 +245,80 @@ def test_optimize_agent_routes_prompt_family_to_base_prompt_review(tmp_path: Pat
         )
         assert base_prompt_proposal["status"] == "review_required"
         assert base_prompt_proposal["mode"] == "review_required"
+        assert base_prompt_proposal["review_status"] == "pending_review"
+        assert base_prompt_proposal["review_proposal_id"]
+        assert base_prompt_proposal["candidate_prompt_lines"]
+        staged_reviews = optimized.metadata[BASE_PROMPT_REVIEWS_METADATA_KEY]
+        assert len(staged_reviews) == 1
+        assert staged_reviews[0]["status"] == "pending_review"
+        assert staged_reviews[0]["suggested_prompt_lines"]
         assert optimizer_report["execution_summary"]["applied_layers"] == ["project_patch"]
+    finally:
+        backend.close()
+
+
+def test_base_prompt_review_apply_updates_agent_and_report(tmp_path: Path) -> None:
+    backend = AgentWorldBackend(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
+    try:
+        project = backend.create_project(
+            title="Base Prompt Review",
+            genre="Test",
+            premise="Verify curator review can apply a base-prompt supplement.",
+        )
+        owner = backend.services.agent_registry_service.get_agent_by_name(project.project_id, "world_spirit_agent")
+        assert owner is not None
+
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=74,
+            strengths="Keeps the room active.",
+            weaknesses="The current prompt still blurs role boundaries.",
+            recommendations="Review the system prompt and tighten the stable instruction order.",
+        )
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=70,
+            strengths="Still keeps the room active.",
+            weaknesses="The prompt wording still lets the owner drift across role boundaries.",
+            recommendations="Audit the base prompt instead of only appending more temporary instructions.",
+        )
+
+        optimized = backend.services.agent_evaluation_service.optimize_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+        )
+        assert optimized is not None
+        proposal = optimized.metadata[BASE_PROMPT_REVIEWS_METADATA_KEY][0]
+
+        reviewed = backend.services.agent_evaluation_service.review_base_prompt_proposal(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            proposal_id=proposal["proposal_id"],
+            decision="apply",
+            prompt_lines=["Keep the stable role contract explicit before applying project-level adjustments."],
+            note="Approved a stable base-layer reminder for prompt order.",
+            source="base_prompt_curator",
+        )
+        assert reviewed is not None
+
+        assert reviewed.metadata[BASE_PROMPT_SUPPLEMENT_METADATA_KEY]
+        assert reviewed.metadata[BASE_PROMPT_REVIEWS_METADATA_KEY][0]["status"] == "applied"
+        assert reviewed.metadata[BASE_PROMPT_REVIEWS_METADATA_KEY][0]["applied_prompt_lines"] == [
+            "Keep the stable role contract explicit before applying project-level adjustments."
+        ]
+        optimizer_report = reviewed.metadata[OPTIMIZER_REPORT_METADATA_KEY]
+        base_prompt_proposal = next(
+            item for item in optimizer_report["layer_proposals"] if item["layer"] == "base_prompt_review"
+        )
+        assert base_prompt_proposal["status"] == "applied"
+        assert base_prompt_proposal["review_status"] == "applied"
+        assert "base_prompt_review" in optimizer_report["execution_summary"]["applied_layers"]
+        assert "base_prompt_review" not in optimizer_report["execution_summary"]["review_required_layers"]
+        resolved_prompt = resolve_agent_prompt(reviewed)
+        assert "[Base Prompt Supplement]" in resolved_prompt
+        assert "Keep the stable role contract explicit before applying project-level adjustments." in resolved_prompt
     finally:
         backend.close()
 

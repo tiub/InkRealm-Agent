@@ -17,6 +17,7 @@ from agentflow import (
 )
 
 from ..domain.models import AgentProfile
+from .base_prompt_supplements import extract_base_prompt_supplement
 from .experience_packs import extract_experience_pack_refs, render_experience_pack_layer
 from .prompt_patches import compose_prompt, extract_prompt_patch
 from .prompt_loader import (
@@ -388,8 +389,9 @@ def resolve_agent_prompt(profile: AgentProfile) -> str:
             base_prompt = resolve_registered_owner_prompt(profile.label)
         else:
             base_prompt = resolve_registered_specialist_prompt(profile.label)
+    prompt_with_base_review = compose_prompt(base_prompt, extract_base_prompt_supplement(profile.metadata))
     prompt_with_experience = compose_prompt(
-        base_prompt,
+        prompt_with_base_review,
         render_experience_pack_layer(extract_experience_pack_refs(profile.metadata)),
     )
     return compose_prompt(prompt_with_experience, extract_prompt_patch(profile.metadata))
