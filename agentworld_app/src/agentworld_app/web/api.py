@@ -14,6 +14,11 @@ from .schemas import (
     ActivateRoomRequest,
     AutoRunRequest,
     ChatRequest,
+    ChannelPostPublishRequest,
+    CloseChannelPostRequest,
+    ChannelPostReviewRequest,
+    CreateChannelPostObjectionRequest,
+    CreateChannelPostRequest,
     CreateAcceptanceItemRequest,
     CreateAgentRequest,
     CreateProjectRequest,
@@ -25,6 +30,7 @@ from .schemas import (
     ReorderRoomsRequest,
     ReviewAgentBasePromptProposalRequest,
     ReviewAgentExperiencePackProposalRequest,
+    ResolveMaterialImpactRequest,
     ResolveRollbackRequest,
     UpdateAgentExperiencePacksRequest,
     UpdateAcceptanceItemRequest,
@@ -93,12 +99,18 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/projects/{project_id}")
-    async def get_project_snapshot(request: Request, project_id: str, room_stage: str | None = None) -> dict:
+    async def get_project_snapshot(
+        request: Request,
+        project_id: str,
+        room_stage: str | None = None,
+        post_id: str | None = None,
+    ) -> dict:
         try:
             snapshot = studio(request).get_snapshot(
                 project_id,
                 room_stage=room_stage,
-                persist_active_room=room_stage is None,
+                post_id=post_id,
+                persist_active_room=room_stage is None and post_id is None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -235,6 +247,115 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def reorder_project_rooms(request: Request, project_id: str, payload: ReorderRoomsRequest) -> dict:
         try:
             return studio(request).reorder_rooms(project_id, payload.room_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/channel-posts")
+    async def create_channel_post(request: Request, project_id: str, payload: CreateChannelPostRequest) -> dict:
+        try:
+            return studio(request).create_channel_post(
+                project_id=project_id,
+                room_stage=payload.room_stage,
+                domain=payload.domain,
+                title=payload.title,
+                proposer_name=payload.proposer_name,
+                motivation=payload.motivation,
+                impact_scope=payload.impact_scope,
+                alternatives=payload.alternatives,
+                risks=payload.risks,
+                existing_coverage=payload.existing_coverage,
+                status=payload.status,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/channel-posts/{post_id}/review-request")
+    async def request_channel_post_review(
+        request: Request,
+        project_id: str,
+        post_id: str,
+        payload: ChannelPostReviewRequest,
+    ) -> dict:
+        try:
+            return studio(request).request_channel_post_review(
+                project_id=project_id,
+                post_id=post_id,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/channel-posts/{post_id}/publish")
+    async def publish_channel_post(
+        request: Request,
+        project_id: str,
+        post_id: str,
+        payload: ChannelPostPublishRequest,
+    ) -> dict:
+        try:
+            return studio(request).publish_channel_post(
+                project_id=project_id,
+                post_id=post_id,
+                material_title=payload.material_title,
+                material_content=payload.material_content,
+                impacts=[impact.model_dump() for impact in payload.impacts],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/channel-posts/{post_id}/objections")
+    async def create_channel_post_objection(
+        request: Request,
+        project_id: str,
+        post_id: str,
+        payload: CreateChannelPostObjectionRequest,
+    ) -> dict:
+        try:
+            return studio(request).create_channel_post_objection(
+                project_id=project_id,
+                post_id=post_id,
+                proposer_name=payload.proposer_name,
+                motivation=payload.motivation,
+                title=payload.title,
+                impact_scope=payload.impact_scope,
+                alternatives=payload.alternatives,
+                risks=payload.risks,
+                existing_coverage=payload.existing_coverage,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/channel-posts/{post_id}/close")
+    async def close_channel_post(
+        request: Request,
+        project_id: str,
+        post_id: str,
+        payload: CloseChannelPostRequest,
+    ) -> dict:
+        try:
+            return studio(request).close_channel_post(
+                project_id=project_id,
+                post_id=post_id,
+                resolution_note=payload.resolution_note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/public-materials/{material_id}/impacts/{impact_id}/resolve")
+    async def resolve_material_impact(
+        request: Request,
+        project_id: str,
+        material_id: str,
+        impact_id: str,
+        payload: ResolveMaterialImpactRequest,
+    ) -> dict:
+        try:
+            return studio(request).resolve_material_impact(
+                project_id=project_id,
+                material_id=material_id,
+                impact_id=impact_id,
+                resolution_note=payload.resolution_note,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -490,6 +611,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 message=payload.message,
                 chain_id=payload.chain_id,
                 room_stage=payload.room_stage,
+                post_id=payload.post_id,
                 acceptance_item_id=payload.acceptance_item_id,
                 timeout=payload.timeout or 60.0,
             )
@@ -509,6 +631,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 message=payload.message,
                 chain_id=payload.chain_id,
                 room_stage=payload.room_stage,
+                post_id=payload.post_id,
                 acceptance_item_id=payload.acceptance_item_id,
                 timeout=payload.timeout or 60.0,
             )
@@ -523,6 +646,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 message=payload.message,
                 chain_id=payload.chain_id,
                 room_stage=payload.room_stage,
+                post_id=payload.post_id,
                 acceptance_item_id=payload.acceptance_item_id,
                 timeout=payload.timeout or 60.0,
             )

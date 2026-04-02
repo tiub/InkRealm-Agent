@@ -5,15 +5,17 @@ import {
   BookText,
   Hash,
   LayoutDashboard,
+  LibraryBig,
   LoaderCircle,
   RefreshCw,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
-import ChannelDiscussion from "@/components/ChannelDiscussion";
 import ChapterDetail from "@/components/ChapterDetail";
+import ChannelPostWorkspace from "@/components/ChannelPostWorkspace";
 import ProjectOverview from "@/components/ProjectOverview";
+import PublicMaterialsView from "@/components/PublicMaterialsView";
 import { Button } from "@/components/ui/button";
 import {
   activateRoom,
@@ -26,18 +28,40 @@ import {
 } from "@/lib/api";
 import type { AutoRunJobResponse, ProjectSnapshot } from "@/lib/types";
 
-type NavTab = "channels" | "overview" | "chapters";
+type NavTab = "channels" | "materials" | "overview" | "chapters";
 
 interface WorkDetailProps {
   projectId: string;
   onBack: () => void;
 }
 
-function mergeSnapshotPreservingViewedRoom(
+function mergeSnapshotPreservingViewedContext(
   currentSnapshot: ProjectSnapshot | undefined,
   nextSnapshot: ProjectSnapshot,
-  viewedRoomStage: string | null
+  viewedRoomStage: string | null,
+  selectedPostId: string | null
 ): ProjectSnapshot {
+  if (
+    currentSnapshot &&
+    selectedPostId &&
+    currentSnapshot.current_post?.post_id === selectedPostId &&
+    nextSnapshot.current_post?.post_id !== selectedPostId
+  ) {
+    return {
+      ...nextSnapshot,
+      chain_id: currentSnapshot.chain_id,
+      current_room: currentSnapshot.current_room,
+      current_post: currentSnapshot.current_post,
+      conversation: currentSnapshot.conversation,
+      activity: currentSnapshot.activity,
+      stream_preview: currentSnapshot.stream_preview,
+      room_members: currentSnapshot.room_members,
+      invitable_agents: currentSnapshot.invitable_agents,
+      available_agents: currentSnapshot.available_agents,
+      trace: currentSnapshot.trace,
+    };
+  }
+
   if (!currentSnapshot || !viewedRoomStage) {
     return nextSnapshot;
   }
@@ -73,10 +97,16 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
   const [autoRunJob, setAutoRunJob] = useState<AutoRunJobResponse | null>(null);
   const [completedAutoRunJobId, setCompletedAutoRunJobId] = useState<string | null>(null);
   const [viewedRoomStage, setViewedRoomStage] = useState<string | null>(null);
+  const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
+
+  const snapshotQueryKey = useMemo(
+    () => ["snapshot", projectId, viewedRoomStage ?? "", selectedPostId ?? ""] as const,
+    [projectId, viewedRoomStage, selectedPostId]
+  );
 
   const snapshotQuery = useQuery({
-    queryKey: ["snapshot", projectId],
-    queryFn: () => fetchProjectSnapshot(projectId, viewedRoomStage),
+    queryKey: snapshotQueryKey,
+    queryFn: () => fetchProjectSnapshot(projectId, viewedRoomStage, selectedPostId),
   });
 
   const healthQuery = useQuery({
@@ -88,11 +118,11 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
   const applySnapshot = useCallback(
     (nextSnapshot: ProjectSnapshot) => {
-      queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId], (currentSnapshot) =>
-        mergeSnapshotPreservingViewedRoom(currentSnapshot, nextSnapshot, viewedRoomStage)
+      queryClient.setQueryData<ProjectSnapshot>(snapshotQueryKey, (currentSnapshot) =>
+        mergeSnapshotPreservingViewedContext(currentSnapshot, nextSnapshot, viewedRoomStage, selectedPostId)
       );
     },
-    [projectId, queryClient, viewedRoomStage]
+    [queryClient, selectedPostId, snapshotQueryKey, viewedRoomStage]
   );
 
   const runtimeReloadMutation = useMutation({
@@ -111,9 +141,10 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
   const activateRoomMutation = useMutation({
     mutationFn: (stage: string) => activateRoom(projectId, stage),
-    onSuccess: (snapshot) => {
-      queryClient.setQueryData(["snapshot", projectId], snapshot);
+    onSuccess: (nextSnapshot) => {
+      queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, "", ""], nextSnapshot);
       setViewedRoomStage(null);
+      setSelectedPostId(null);
       setActiveTab("channels");
     },
     onError: (error: Error) => {
@@ -232,16 +263,26 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
   const handleJumpToRoom = async (stage: string) => {
     if (autoRunJob?.status === "running") {
-      const next = await fetchProjectSnapshot(projectId, stage);
+      const next = await fetchProjectSnapshot(projectId, stage, null);
       setViewedRoomStage(stage);
-      queryClient.setQueryData(["snapshot", projectId], next);
+      setSelectedPostId(null);
+      queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, stage, ""], next);
       setActiveTab("channels");
       return;
     }
 
     const next = await activateRoomMutation.mutateAsync(stage);
     setViewedRoomStage(null);
-    applySnapshot(next);
+    setSelectedPostId(null);
+    queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, "", ""], next);
+    setActiveTab("channels");
+  };
+
+  const handleOpenPost = async (roomStage: string, postId: string) => {
+    const next = await fetchProjectSnapshot(projectId, roomStage, postId);
+    setViewedRoomStage(roomStage);
+    setSelectedPostId(postId);
+    queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, roomStage, postId], next);
     setActiveTab("channels");
   };
 
@@ -264,6 +305,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
   const project = snapshot.project;
   const navItems: Array<{ id: NavTab; label: string; icon: typeof Hash }> = [
     { id: "channels", label: "频道讨论", icon: Hash },
+    { id: "materials", label: "公共资料", icon: LibraryBig },
     { id: "overview", label: "项目概览", icon: LayoutDashboard },
     { id: "chapters", label: "章节细节", icon: BookText },
   ];
@@ -280,9 +322,9 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
         ? `自动推进完成 · ${autoRunJob.steps.length} 步`
         : autoRunJob?.status === "paused"
           ? `自动推进已暂停 · ${autoRunJob.steps.length} 步`
-        : autoRunJob?.status === "failed"
-          ? "自动推进失败"
-          : null;
+          : autoRunJob?.status === "failed"
+            ? "自动推进失败"
+            : null;
 
   return (
     <div className="h-[100dvh] overflow-hidden px-2 py-2 lg:px-3">
@@ -309,6 +351,11 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
                 <span className="rounded-full border border-border bg-white px-2.5 py-1 text-muted-foreground">
                   当前频道 {snapshot.current_room?.title ?? "未选择"}
                 </span>
+                {snapshot.current_post ? (
+                  <span className="rounded-full border border-border bg-white px-2.5 py-1 text-muted-foreground">
+                    当前帖子 {snapshot.current_post.title}
+                  </span>
+                ) : null}
                 <div className="rounded-full bg-white px-2.5 py-1 text-[11px] text-muted-foreground">
                   已确认设定 {snapshot.summary.canon.approved}
                 </div>
@@ -360,9 +407,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
             <div className="flex min-w-[340px] max-w-[520px] flex-nowrap items-center justify-end gap-1.5 overflow-x-auto pb-0.5">
               <div className="min-w-[170px] rounded-full border border-border bg-white px-2.5 py-1 text-xs text-muted-foreground whitespace-nowrap">
                 <span className="mr-2 uppercase tracking-[0.16em]">Provider</span>
-                <span className="font-medium text-foreground">
-                  {healthQuery.data?.model ?? snapshot.model}
-                </span>
+                <span className="font-medium text-foreground">{healthQuery.data?.model ?? snapshot.model}</span>
               </div>
               <Button variant="outline" size="sm" className="whitespace-nowrap" onClick={() => runtimeReloadMutation.mutate()}>
                 <RefreshCw className="mr-1.5 size-3.5" />
@@ -408,13 +453,22 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
         <section className="min-h-0 flex-1 overflow-hidden">
           {activeTab === "channels" ? (
-            <ChannelDiscussion
+            <ChannelPostWorkspace
               projectId={projectId}
               snapshot={snapshot}
-              autoRunJob={autoRunJob}
               onSnapshotChange={applySnapshot}
               onActivateRoom={handleJumpToRoom}
+              onSelectPost={setSelectedPostId}
               isRoomSwitching={activateRoomMutation.isPending}
+            />
+          ) : null}
+
+          {activeTab === "materials" ? (
+            <PublicMaterialsView
+              projectId={projectId}
+              snapshot={snapshot}
+              onSnapshotChange={applySnapshot}
+              onOpenPost={handleOpenPost}
             />
           ) : null}
 

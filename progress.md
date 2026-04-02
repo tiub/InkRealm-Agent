@@ -582,3 +582,35 @@
 - `npm run test` in `d:\V2\react` -> `11 passed`
 - `npm run lint` in `d:\V2\react` -> success
 - `npm run build` in `d:\V2\react` -> success, generated `index-CvUepPW2.js`
+## 2026-04-02 Implementation Track: Channel Post + Public Materials Dual-Layer Workspace
+
+### Completed
+- Landed the core backend slice for the new dual-layer novel-creation workflow:
+- added `ChannelPost`, `PublicMaterial`, `PublicMaterialRevision`, and `MaterialImpactLink`
+- wired repositories, snapshot serialization, post-specific chain routing, and API endpoints for create/review-request/publish/objection/impact-resolve
+- added the missing objection-dismiss path through `close_channel_post`, so unresolved objections can now be closed and the current active material restored without publishing a replacement revision
+- Extended the React app with:
+- `ChannelPostWorkspace.tsx`
+- `PublicMaterialsView.tsx`
+- `WorkDetail.tsx` tab wiring for `频道讨论` and `公共资料`
+- Added backend regression tests in `agentworld_app/tests/test_api.py` covering:
+- independent post-chain snapshots that do not pollute the room main chain
+- review-request auto-creation of linked acceptance items
+- publish gating on review state
+- material publication, revision creation, and impact-link creation
+- impact resolution
+- objection supersede flow
+- objection close + material restore flow
+- Added lightweight frontend regression coverage in `react/src/components/PostMaterialViews.test.tsx` covering:
+- post filtering + selection in `ChannelPostWorkspace`
+- public-material filtering + source-post jump + impact resolution in `PublicMaterialsView`
+
+### Verification
+- `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "channel_post or material_impact or close_objection" -q` -> `6 passed`
+- `python -m py_compile d:\V2\agentworld_app\src\agentworld_app\domain\channel_post_services.py d:\V2\agentworld_app\src\agentworld_app\web\api.py d:\V2\agentworld_app\src\agentworld_app\web\schemas.py d:\V2\agentworld_app\src\agentworld_app\web\studio.py` -> success
+- `node ./node_modules/typescript/lib/tsc.js -p d:\V2\react\tsconfig.app.json --noEmit` -> success
+- `npm run test -- src/components/PostMaterialViews.test.tsx` in `d:\V2\react` -> `2 passed`
+
+### Notes
+- The previously documented gap “objection concludes with no content change, restore the active material instead of publishing a new revision” is no longer open in code.
+- The current React workspace is intentionally `v1`: it covers the new dual-layer structure and key actions, but it does not yet inherit every advanced behavior from the older monolithic discussion surface.

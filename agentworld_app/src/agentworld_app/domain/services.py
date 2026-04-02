@@ -5,6 +5,13 @@ from .acceptance_services import (
     ACCEPTANCE_PRIORITY,
     AcceptanceChecklistService,
 )
+from .channel_post_services import (
+    CHANNEL_POST_DOMAINS,
+    CHANNEL_POST_STATUSES,
+    MATERIAL_IMPACT_ACTIONS,
+    MATERIAL_IMPACT_TARGET_TYPES,
+    ChannelPostService,
+)
 from .agent_services import AgentEvaluationService, AgentRegistryService
 from .content_services import (
     ArtifactService,
@@ -29,14 +36,19 @@ __all__ = [
     "ACCEPTANCE_OPEN_STATUSES",
     "ACCEPTANCE_PRIORITY",
     "AcceptanceChecklistService",
+    "CHANNEL_POST_DOMAINS",
+    "CHANNEL_POST_STATUSES",
     "AgentEvaluationService",
     "AgentRegistryService",
     "ArtifactService",
     "BackgroundJobService",
     "CanonService",
+    "ChannelPostService",
     "CharacterRegistryService",
     "ChapterSequenceService",
     "ForeshadowService",
+    "MATERIAL_IMPACT_ACTIONS",
+    "MATERIAL_IMPACT_TARGET_TYPES",
     "ProjectService",
     "RollbackRequestService",
     "ROOM_STAGE_ORDER",

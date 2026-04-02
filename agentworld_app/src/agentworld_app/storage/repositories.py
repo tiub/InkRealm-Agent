@@ -13,10 +13,14 @@ from ..domain.models import (
     Artifact,
     BackgroundJob,
     CanonEntry,
+    ChannelPost,
     ChapterRecord,
     CharacterProfile,
     ForeshadowEntry,
+    MaterialImpactLink,
     NovelProject,
+    PublicMaterial,
+    PublicMaterialRevision,
     RollbackRequest,
     Room,
     RoomMember,
@@ -1886,6 +1890,632 @@ class RoomThreadRepository:
             metadata=merged_metadata,
             updated_at=datetime.fromisoformat(now),
         )
+
+
+class ChannelPostRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> ChannelPost:
+        return ChannelPost(
+            post_id=row["post_id"],
+            project_id=row["project_id"],
+            room_id=row["room_id"],
+            room_stage=row["room_stage"],
+            domain=row["domain"],
+            title=row["title"],
+            proposer_name=row["proposer_name"],
+            motivation=row["motivation"],
+            impact_scope=row["impact_scope"],
+            alternatives=row["alternatives"],
+            risks=row["risks"],
+            existing_coverage=row["existing_coverage"],
+            status=row["status"],
+            acceptance_item_id=row["acceptance_item_id"],
+            published_material_id=row["published_material_id"],
+            parent_post_id=row["parent_post_id"],
+            relation_type=row["relation_type"],
+            source_material_id=row["source_material_id"],
+            current_chain_id=row["current_chain_id"],
+            previous_chain_id=row["previous_chain_id"],
+            metadata=json.loads(row["metadata_json"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        room_id: str,
+        room_stage: str,
+        domain: str,
+        title: str,
+        proposer_name: str,
+        motivation: str = "",
+        impact_scope: str = "",
+        alternatives: str = "",
+        risks: str = "",
+        existing_coverage: str = "",
+        status: str = "proposed",
+        acceptance_item_id: Optional[str] = None,
+        published_material_id: Optional[str] = None,
+        parent_post_id: Optional[str] = None,
+        relation_type: str = "post",
+        source_material_id: Optional[str] = None,
+        current_chain_id: str = "",
+        previous_chain_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> ChannelPost:
+        now = _now_iso()
+        post = ChannelPost(
+            post_id=f"post-{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            room_id=room_id,
+            room_stage=room_stage,
+            domain=domain,
+            title=title,
+            proposer_name=proposer_name,
+            motivation=motivation,
+            impact_scope=impact_scope,
+            alternatives=alternatives,
+            risks=risks,
+            existing_coverage=existing_coverage,
+            status=status,
+            acceptance_item_id=acceptance_item_id,
+            published_material_id=published_material_id,
+            parent_post_id=parent_post_id,
+            relation_type=relation_type,
+            source_material_id=source_material_id,
+            current_chain_id=current_chain_id,
+            previous_chain_id=previous_chain_id,
+            metadata=metadata or {},
+            created_at=datetime.fromisoformat(now),
+            updated_at=datetime.fromisoformat(now),
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO channel_posts(
+                    post_id, project_id, room_id, room_stage, domain, title, proposer_name,
+                    motivation, impact_scope, alternatives, risks, existing_coverage,
+                    status, acceptance_item_id, published_material_id, parent_post_id,
+                    relation_type, source_material_id, current_chain_id, previous_chain_id,
+                    metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    post.post_id,
+                    post.project_id,
+                    post.room_id,
+                    post.room_stage,
+                    post.domain,
+                    post.title,
+                    post.proposer_name,
+                    post.motivation,
+                    post.impact_scope,
+                    post.alternatives,
+                    post.risks,
+                    post.existing_coverage,
+                    post.status,
+                    post.acceptance_item_id,
+                    post.published_material_id,
+                    post.parent_post_id,
+                    post.relation_type,
+                    post.source_material_id,
+                    post.current_chain_id,
+                    post.previous_chain_id,
+                    json.dumps(post.metadata, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            self.db.connection.commit()
+        return post
+
+    def get(self, post_id: str) -> Optional[ChannelPost]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT * FROM channel_posts WHERE post_id = ?",
+                (post_id,),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def list_by_project(self, project_id: str, include_archived: bool = True) -> List[ChannelPost]:
+        query = "SELECT * FROM channel_posts WHERE project_id = ?"
+        params: list[Any] = [project_id]
+        if not include_archived:
+            query += " AND status != ?"
+            params.append("archived")
+        query += " ORDER BY updated_at DESC, created_at DESC"
+        with self.db.lock:
+            rows = self.db.connection.execute(query, tuple(params)).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def list_by_room(self, project_id: str, room_stage: str, include_archived: bool = True) -> List[ChannelPost]:
+        query = "SELECT * FROM channel_posts WHERE project_id = ? AND room_stage = ?"
+        params: list[Any] = [project_id, room_stage]
+        if not include_archived:
+            query += " AND status != ?"
+            params.append("archived")
+        query += " ORDER BY updated_at DESC, created_at DESC"
+        with self.db.lock:
+            rows = self.db.connection.execute(query, tuple(params)).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def update(self, post_id: str, **changes: Any) -> Optional[ChannelPost]:
+        field_map = {
+            "domain": "domain",
+            "title": "title",
+            "proposer_name": "proposer_name",
+            "motivation": "motivation",
+            "impact_scope": "impact_scope",
+            "alternatives": "alternatives",
+            "risks": "risks",
+            "existing_coverage": "existing_coverage",
+            "status": "status",
+            "acceptance_item_id": "acceptance_item_id",
+            "published_material_id": "published_material_id",
+            "parent_post_id": "parent_post_id",
+            "relation_type": "relation_type",
+            "source_material_id": "source_material_id",
+            "current_chain_id": "current_chain_id",
+            "previous_chain_id": "previous_chain_id",
+            "metadata": "metadata_json",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for key, column in field_map.items():
+            if key not in changes:
+                continue
+            value = changes[key]
+            if key == "metadata":
+                value = json.dumps(dict(value or {}), ensure_ascii=False, sort_keys=True)
+            updates.append(f"{column} = ?")
+            values.append(value)
+        if not updates:
+            return self.get(post_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        values.append(now)
+        values.append(post_id)
+        with self.db.lock:
+            self.db.connection.execute(
+                f"UPDATE channel_posts SET {', '.join(updates)} WHERE post_id = ?",
+                tuple(values),
+            )
+            self.db.connection.commit()
+        return self.get(post_id)
+
+
+class PublicMaterialRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> PublicMaterial:
+        return PublicMaterial(
+            material_id=row["material_id"],
+            project_id=row["project_id"],
+            source_post_id=row["source_post_id"],
+            room_stage=row["room_stage"],
+            domain=row["domain"],
+            title=row["title"],
+            status=row["status"],
+            active_revision_id=row["active_revision_id"],
+            current_version=int(row["current_version"]),
+            review_acceptance_item_id=row["review_acceptance_item_id"],
+            review_result_id=row["review_result_id"],
+            metadata=json.loads(row["metadata_json"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        source_post_id: str,
+        room_stage: str,
+        domain: str,
+        title: str,
+        status: str,
+        active_revision_id: Optional[str] = None,
+        current_version: int = 0,
+        review_acceptance_item_id: Optional[str] = None,
+        review_result_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> PublicMaterial:
+        now = _now_iso()
+        material = PublicMaterial(
+            material_id=f"material-{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            source_post_id=source_post_id,
+            room_stage=room_stage,
+            domain=domain,
+            title=title,
+            status=status,
+            active_revision_id=active_revision_id,
+            current_version=current_version,
+            review_acceptance_item_id=review_acceptance_item_id,
+            review_result_id=review_result_id,
+            metadata=metadata or {},
+            created_at=datetime.fromisoformat(now),
+            updated_at=datetime.fromisoformat(now),
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO public_materials(
+                    material_id, project_id, source_post_id, room_stage, domain, title, status,
+                    active_revision_id, current_version, review_acceptance_item_id, review_result_id,
+                    metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    material.material_id,
+                    material.project_id,
+                    material.source_post_id,
+                    material.room_stage,
+                    material.domain,
+                    material.title,
+                    material.status,
+                    material.active_revision_id,
+                    material.current_version,
+                    material.review_acceptance_item_id,
+                    material.review_result_id,
+                    json.dumps(material.metadata, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            self.db.connection.commit()
+        return material
+
+    def get(self, material_id: str) -> Optional[PublicMaterial]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT * FROM public_materials WHERE material_id = ?",
+                (material_id,),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def list_by_project(self, project_id: str, include_archived: bool = True) -> List[PublicMaterial]:
+        query = "SELECT * FROM public_materials WHERE project_id = ?"
+        params: list[Any] = [project_id]
+        if not include_archived:
+            query += " AND status != ?"
+            params.append("archived")
+        query += " ORDER BY updated_at DESC, created_at DESC"
+        with self.db.lock:
+            rows = self.db.connection.execute(query, tuple(params)).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def update(self, material_id: str, **changes: Any) -> Optional[PublicMaterial]:
+        field_map = {
+            "source_post_id": "source_post_id",
+            "room_stage": "room_stage",
+            "domain": "domain",
+            "title": "title",
+            "status": "status",
+            "active_revision_id": "active_revision_id",
+            "current_version": "current_version",
+            "review_acceptance_item_id": "review_acceptance_item_id",
+            "review_result_id": "review_result_id",
+            "metadata": "metadata_json",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for key, column in field_map.items():
+            if key not in changes:
+                continue
+            value = changes[key]
+            if key == "metadata":
+                value = json.dumps(dict(value or {}), ensure_ascii=False, sort_keys=True)
+            updates.append(f"{column} = ?")
+            values.append(value)
+        if not updates:
+            return self.get(material_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        values.append(now)
+        values.append(material_id)
+        with self.db.lock:
+            self.db.connection.execute(
+                f"UPDATE public_materials SET {', '.join(updates)} WHERE material_id = ?",
+                tuple(values),
+            )
+            self.db.connection.commit()
+        return self.get(material_id)
+
+
+class PublicMaterialRevisionRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> PublicMaterialRevision:
+        return PublicMaterialRevision(
+            revision_id=row["revision_id"],
+            material_id=row["material_id"],
+            project_id=row["project_id"],
+            source_post_id=row["source_post_id"],
+            version=int(row["version"]),
+            title=row["title"],
+            content=row["content"],
+            status=row["status"],
+            review_acceptance_item_id=row["review_acceptance_item_id"],
+            review_result_id=row["review_result_id"],
+            metadata=json.loads(row["metadata_json"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def _next_version(self, material_id: str) -> int:
+        row = self.db.connection.execute(
+            """
+            SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+            FROM public_material_revisions
+            WHERE material_id = ?
+            """,
+            (material_id,),
+        ).fetchone()
+        return int(row["next_version"]) if row is not None else 1
+
+    def create(
+        self,
+        *,
+        material_id: str,
+        project_id: str,
+        source_post_id: str,
+        title: str,
+        content: str,
+        status: str,
+        version: Optional[int] = None,
+        review_acceptance_item_id: Optional[str] = None,
+        review_result_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> PublicMaterialRevision:
+        now = _now_iso()
+        resolved_version = int(version) if version is not None else self._next_version(material_id)
+        revision = PublicMaterialRevision(
+            revision_id=f"revision-{uuid.uuid4().hex[:12]}",
+            material_id=material_id,
+            project_id=project_id,
+            source_post_id=source_post_id,
+            version=resolved_version,
+            title=title,
+            content=content,
+            status=status,
+            review_acceptance_item_id=review_acceptance_item_id,
+            review_result_id=review_result_id,
+            metadata=metadata or {},
+            created_at=datetime.fromisoformat(now),
+            updated_at=datetime.fromisoformat(now),
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO public_material_revisions(
+                    revision_id, material_id, project_id, source_post_id, version, title, content,
+                    status, review_acceptance_item_id, review_result_id, metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    revision.revision_id,
+                    revision.material_id,
+                    revision.project_id,
+                    revision.source_post_id,
+                    revision.version,
+                    revision.title,
+                    revision.content,
+                    revision.status,
+                    revision.review_acceptance_item_id,
+                    revision.review_result_id,
+                    json.dumps(revision.metadata, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            self.db.connection.commit()
+        return revision
+
+    def get(self, revision_id: str) -> Optional[PublicMaterialRevision]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT * FROM public_material_revisions WHERE revision_id = ?",
+                (revision_id,),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def list_by_material(self, material_id: str) -> List[PublicMaterialRevision]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                """
+                SELECT * FROM public_material_revisions
+                WHERE material_id = ?
+                ORDER BY version DESC, updated_at DESC
+                """,
+                (material_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def update(self, revision_id: str, **changes: Any) -> Optional[PublicMaterialRevision]:
+        field_map = {
+            "source_post_id": "source_post_id",
+            "title": "title",
+            "content": "content",
+            "status": "status",
+            "review_acceptance_item_id": "review_acceptance_item_id",
+            "review_result_id": "review_result_id",
+            "metadata": "metadata_json",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for key, column in field_map.items():
+            if key not in changes:
+                continue
+            value = changes[key]
+            if key == "metadata":
+                value = json.dumps(dict(value or {}), ensure_ascii=False, sort_keys=True)
+            updates.append(f"{column} = ?")
+            values.append(value)
+        if not updates:
+            return self.get(revision_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        values.append(now)
+        values.append(revision_id)
+        with self.db.lock:
+            self.db.connection.execute(
+                f"UPDATE public_material_revisions SET {', '.join(updates)} WHERE revision_id = ?",
+                tuple(values),
+            )
+            self.db.connection.commit()
+        return self.get(revision_id)
+
+
+class MaterialImpactLinkRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> MaterialImpactLink:
+        return MaterialImpactLink(
+            impact_id=row["impact_id"],
+            project_id=row["project_id"],
+            material_id=row["material_id"],
+            revision_id=row["revision_id"],
+            target_type=row["target_type"],
+            target_id=row["target_id"],
+            impact_action=row["impact_action"],
+            status=row["status"],
+            note=row["note"],
+            metadata=json.loads(row["metadata_json"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+            resolved_at=datetime.fromisoformat(row["resolved_at"]) if row["resolved_at"] else None,
+        )
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        material_id: str,
+        revision_id: Optional[str],
+        target_type: str,
+        target_id: str,
+        impact_action: str,
+        status: str = "open",
+        note: str = "",
+        metadata: Optional[dict] = None,
+        resolved_at: Optional[str] = None,
+    ) -> MaterialImpactLink:
+        now = _now_iso()
+        impact = MaterialImpactLink(
+            impact_id=f"impact-{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            material_id=material_id,
+            revision_id=revision_id,
+            target_type=target_type,
+            target_id=target_id,
+            impact_action=impact_action,
+            status=status,
+            note=note,
+            metadata=metadata or {},
+            created_at=datetime.fromisoformat(now),
+            updated_at=datetime.fromisoformat(now),
+            resolved_at=datetime.fromisoformat(resolved_at) if resolved_at else None,
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO material_impact_links(
+                    impact_id, project_id, material_id, revision_id, target_type, target_id,
+                    impact_action, status, note, metadata_json, created_at, updated_at, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    impact.impact_id,
+                    impact.project_id,
+                    impact.material_id,
+                    impact.revision_id,
+                    impact.target_type,
+                    impact.target_id,
+                    impact.impact_action,
+                    impact.status,
+                    impact.note,
+                    json.dumps(impact.metadata, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                    resolved_at,
+                ),
+            )
+            self.db.connection.commit()
+        return impact
+
+    def get(self, impact_id: str) -> Optional[MaterialImpactLink]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT * FROM material_impact_links WHERE impact_id = ?",
+                (impact_id,),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def list_by_project(self, project_id: str, include_archived: bool = True) -> List[MaterialImpactLink]:
+        query = "SELECT * FROM material_impact_links WHERE project_id = ?"
+        params: list[Any] = [project_id]
+        if not include_archived:
+            query += " AND status != ?"
+            params.append("archived")
+        query += " ORDER BY updated_at DESC, created_at DESC"
+        with self.db.lock:
+            rows = self.db.connection.execute(query, tuple(params)).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def list_by_material(self, material_id: str, include_archived: bool = True) -> List[MaterialImpactLink]:
+        query = "SELECT * FROM material_impact_links WHERE material_id = ?"
+        params: list[Any] = [material_id]
+        if not include_archived:
+            query += " AND status != ?"
+            params.append("archived")
+        query += " ORDER BY updated_at DESC, created_at DESC"
+        with self.db.lock:
+            rows = self.db.connection.execute(query, tuple(params)).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def update(self, impact_id: str, **changes: Any) -> Optional[MaterialImpactLink]:
+        field_map = {
+            "revision_id": "revision_id",
+            "status": "status",
+            "note": "note",
+            "metadata": "metadata_json",
+            "resolved_at": "resolved_at",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for key, column in field_map.items():
+            if key not in changes:
+                continue
+            value = changes[key]
+            if key == "metadata":
+                value = json.dumps(dict(value or {}), ensure_ascii=False, sort_keys=True)
+            updates.append(f"{column} = ?")
+            values.append(value)
+        if not updates:
+            return self.get(impact_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        values.append(now)
+        values.append(impact_id)
+        with self.db.lock:
+            self.db.connection.execute(
+                f"UPDATE material_impact_links SET {', '.join(updates)} WHERE impact_id = ?",
+                tuple(values),
+            )
+            self.db.connection.commit()
+        return self.get(impact_id)
 
 
 class BackgroundJobRepository:

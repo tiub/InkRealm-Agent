@@ -7,6 +7,7 @@ from typing import Iterable, Optional
 from agentflow import InfoPacket, PacketType, get_chain_packets
 
 from .config import AppConfig
+from .domain.channel_post_services import ChannelPostService
 from .domain.agent_services import AgentEvaluationService, AgentRegistryService
 from .domain.content_services import (
     ArtifactService,
@@ -33,10 +34,14 @@ from .storage.repositories import (
     ArtifactRepository,
     BackgroundJobRepository,
     CanonRepository,
+    ChannelPostRepository,
     ChapterRepository,
     CharacterProfileRepository,
     ForeshadowRepository,
+    MaterialImpactLinkRepository,
     ProjectRepository,
+    PublicMaterialRepository,
+    PublicMaterialRevisionRepository,
     RoomMemberRepository,
     RoomRepository,
     RollbackRequestRepository,
@@ -62,6 +67,10 @@ class AgentWorldBackend:
         room_member_repo = RoomMemberRepository(self.database)
         workflow_state_repo = WorkflowStateRepository(self.database)
         room_thread_repo = RoomThreadRepository(self.database)
+        channel_post_repo = ChannelPostRepository(self.database)
+        public_material_repo = PublicMaterialRepository(self.database)
+        public_material_revision_repo = PublicMaterialRevisionRepository(self.database)
+        material_impact_repo = MaterialImpactLinkRepository(self.database)
         acceptance_item_repo = AcceptanceItemRepository(self.database)
         acceptance_item_result_repo = AcceptanceItemResultRepository(self.database)
         background_job_repo = BackgroundJobRepository(self.database)
@@ -75,6 +84,14 @@ class AgentWorldBackend:
             acceptance_item_repo,
             acceptance_item_result_repo,
             room_service,
+        )
+        channel_post_service = ChannelPostService(
+            channel_post_repo,
+            public_material_repo,
+            public_material_revision_repo,
+            material_impact_repo,
+            room_service,
+            acceptance_checklist_service,
         )
 
         self.services = ServiceContainer(
@@ -90,6 +107,7 @@ class AgentWorldBackend:
             workflow_state_service=workflow_state_service,
             room_thread_service=room_thread_service,
             acceptance_checklist_service=acceptance_checklist_service,
+            channel_post_service=channel_post_service,
             background_job_service=BackgroundJobService(background_job_repo),
             rollback_request_service=RollbackRequestService(
                 rollback_request_repo,

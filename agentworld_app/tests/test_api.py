@@ -369,6 +369,451 @@ def create_project(client: TestClient) -> dict:
     return response.json()["snapshot"]
 
 
+def mark_channel_post_review_passed(client: TestClient, post_id: str, *, summary: str, content: str):
+    studio = client.app.state.studio
+    post = studio.backend.services.channel_post_service.get_post(post_id)
+    assert post is not None
+    assert post.acceptance_item_id
+    saved = studio.backend.services.acceptance_checklist_service.save_result(
+        item_id=post.acceptance_item_id,
+        result_type="proposal_summary",
+        title=post.title,
+        summary=summary,
+        content=content,
+        source_chain_id=post.current_chain_id,
+    )
+    reviewed = studio.backend.services.acceptance_checklist_service.review_result(
+        post.acceptance_item_id,
+        review_score=91,
+        review_passed=True,
+        review_reason="The post is ready to be published into public materials.",
+        review_gaps=[],
+    )
+    assert saved.result_id
+    assert reviewed.review_passed is True
+
+
+def create_channel_post_for_test(
+    client: TestClient,
+    project_id: str,
+    *,
+    room_stage: str = "stage1_world",
+    domain: str = "world_rule",
+    title: str = "World Rule Proposal",
+    motivation: str = "Clarify the upstream rule before downstream work continues.",
+    status: str = "discussing",
+) -> dict:
+    response = client.post(
+        f"/api/projects/{project_id}/channel-posts",
+        json={
+            "room_stage": room_stage,
+            "domain": domain,
+            "title": title,
+            "proposer_name": "user",
+            "motivation": motivation,
+            "impact_scope": "stage1_world, public_materials",
+            "alternatives": "Keep the current draft ambiguous.",
+            "risks": "Downstream rooms may make conflicting assumptions.",
+            "existing_coverage": "Not yet landed in canon.",
+            "status": status,
+        },
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def request_channel_post_review_for_test(client: TestClient, project_id: str, post_id: str) -> dict:
+    response = client.post(
+        f"/api/projects/{project_id}/channel-posts/{post_id}/review-request",
+        json={"note": "Route this post through the normal review flow."},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def publish_channel_post_for_test(
+    client: TestClient,
+    project_id: str,
+    post_id: str,
+    *,
+    material_title: str = "Public Material",
+    material_content: str = "This is the currently effective version of the material.",
+    impacts: list[dict] | None = None,
+) -> dict:
+    response = client.post(
+        f"/api/projects/{project_id}/channel-posts/{post_id}/publish",
+        json={
+            "material_title": material_title,
+            "material_content": material_content,
+            "impacts": impacts or [],
+        },
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def create_published_channel_post_for_test(
+    client: TestClient,
+    project_id: str,
+    *,
+    title: str = "World Rule Proposal",
+    material_title: str = "World Rule Material",
+    material_content: str = "Only the emperor can open the gate network.",
+    impacts: list[dict] | None = None,
+) -> dict:
+    created = create_channel_post_for_test(client, project_id, title=title)
+    post_id = created["post"]["post_id"]
+    request_channel_post_review_for_test(client, project_id, post_id)
+    mark_channel_post_review_passed(
+        client,
+        post_id,
+        summary="The proposed rule is stable enough for publication.",
+        content=material_content,
+    )
+    return publish_channel_post_for_test(
+        client,
+        project_id,
+        post_id,
+        material_title=material_title,
+        material_content=material_content,
+        impacts=impacts,
+    )
+
+
+def test_channel_post_snapshot_uses_independent_chain_and_does_not_mix_room_conversation(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        room_chain_id = snapshot["chain_id"]
+
+        created = create_channel_post_for_test(client, project_id, title="Post-specific discussion")
+        post = created["post"]
+        post_snapshot = created["snapshot"]
+
+        assert post_snapshot["current_post"]["post_id"] == post["post_id"]
+        assert post_snapshot["chain_id"] == post["current_chain_id"]
+        assert post_snapshot["chain_id"] != room_chain_id
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Keep this discussion inside the post thread only.",
+                "chain_id": post_snapshot["chain_id"],
+                "room_stage": "stage1_world",
+                "post_id": post["post_id"],
+            },
+        )
+        assert response.status_code == 200
+        post_chat_snapshot = response.json()["snapshot"]
+        post_conversation = "\n".join(item["content"] for item in post_chat_snapshot["conversation"])
+        assert "Keep this discussion inside the post thread only." in post_conversation
+        assert post_chat_snapshot["current_post"]["post_id"] == post["post_id"]
+
+        room_snapshot = client.get(f"/api/projects/{project_id}").json()["snapshot"]
+        room_conversation = "\n".join(item["content"] for item in room_snapshot["conversation"])
+        assert "Keep this discussion inside the post thread only." not in room_conversation
+        assert room_snapshot["current_post"] is None
+
+
+def test_channel_post_review_request_auto_creates_custom_acceptance_item(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = create_channel_post_for_test(client, project_id, title="Review me")
+        post_id = created["post"]["post_id"]
+
+        review_requested = request_channel_post_review_for_test(client, project_id, post_id)
+        post = review_requested["post"]
+        assert post["status"] == "review_pending"
+        assert post["acceptance_item_id"]
+
+        acceptance_items = review_requested["snapshot"]["acceptance_items_by_room"]["stage1_world"]
+        linked_item = next(item for item in acceptance_items if item["item_id"] == post["acceptance_item_id"])
+        assert linked_item["source_type"] == "custom"
+        assert linked_item["status"] == "pending"
+        assert review_requested["snapshot"]["current_post"]["acceptance_item_id"] == linked_item["item_id"]
+
+
+def test_channel_post_publish_requires_passing_review(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = create_channel_post_for_test(client, project_id, title="Needs review first")
+        post_id = created["post"]["post_id"]
+        request_channel_post_review_for_test(client, project_id, post_id)
+
+        response = client.post(
+            f"/api/projects/{project_id}/channel-posts/{post_id}/publish",
+            json={
+                "material_title": "Should fail",
+                "material_content": "This content should not publish yet.",
+                "impacts": [],
+            },
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] in {
+            "Linked acceptance item has no latest review result.",
+            "Channel post can only be published after review passed.",
+        }
+
+
+def test_channel_post_publish_creates_public_material_and_impacts(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = create_channel_post_for_test(client, project_id, title="Imperial Gate Rule")
+        post_id = created["post"]["post_id"]
+        request_channel_post_review_for_test(client, project_id, post_id)
+        mark_channel_post_review_passed(
+            client,
+            post_id,
+            summary="The imperial gate rule is stable enough for publication.",
+            content="Only the emperor can activate the gate network.",
+        )
+
+        published = publish_channel_post_for_test(
+            client,
+            project_id,
+            post_id,
+            material_title="Imperial Gate Rule",
+            material_content="Only the emperor can activate the gate network.",
+            impacts=[
+                {
+                    "target_type": "channel_post",
+                    "target_id": post_id,
+                    "impact_action": "review_needed",
+                    "note": "The original proposal thread should be reviewed for consistency notes.",
+                },
+                {
+                    "target_type": "chapter",
+                    "target_id": "chapter-1",
+                    "impact_action": "add_rationale_patch",
+                    "note": "A later chapter may need a rationale patch instead of a rewrite.",
+                },
+            ],
+        )
+
+        post = published["post"]
+        material = published["material"]
+        revision = published["revision"]
+        impacts = published["impacts"]
+        snapshot = published["snapshot"]
+
+        assert post["status"] == "published"
+        assert post["published_material_id"] == material["material_id"]
+        assert material["status"] == "active"
+        assert material["active_revision_id"] == revision["revision_id"]
+        assert material["current_version"] == 1
+        assert revision["status"] == "active"
+        assert len(impacts) == 2
+        assert {impact["status"] for impact in impacts} == {"open"}
+
+        material_snapshot = next(
+            item for item in snapshot["public_materials"] if item["material_id"] == material["material_id"]
+        )
+        assert material_snapshot["active_revision"]["revision_id"] == revision["revision_id"]
+        assert material_snapshot["impact_count"] == 2
+        assert material_snapshot["open_impact_count"] == 2
+
+        linked_item = next(
+            item
+            for item in snapshot["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == post["acceptance_item_id"]
+        )
+        assert linked_item["status"] == "completed"
+
+
+def test_resolving_material_impact_updates_material_snapshot(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        published = create_published_channel_post_for_test(
+            client,
+            project_id,
+            title="Resolve one impact",
+            impacts=[
+                {
+                    "target_type": "artifact",
+                    "target_id": "artifact-1",
+                    "impact_action": "rewrite_target",
+                    "note": "This artifact needs a rewrite once the rule is live.",
+                }
+            ],
+        )
+        material_id = published["material"]["material_id"]
+        impact_id = published["impacts"][0]["impact_id"]
+
+        resolved = client.post(
+            f"/api/projects/{project_id}/public-materials/{material_id}/impacts/{impact_id}/resolve",
+            json={"resolution_note": "The dependent artifact has already been updated."},
+        )
+        assert resolved.status_code == 200
+        payload = resolved.json()
+        assert payload["impact"]["status"] == "resolved"
+        assert payload["impact"]["resolved_at"]
+
+        material_snapshot = next(
+            item for item in payload["snapshot"]["public_materials"] if item["material_id"] == material_id
+        )
+        resolved_impact = next(item for item in material_snapshot["impacts"] if item["impact_id"] == impact_id)
+        assert resolved_impact["status"] == "resolved"
+        assert material_snapshot["open_impact_count"] == 0
+
+
+def test_channel_post_objection_publish_supersedes_previous_revision(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        initial = create_published_channel_post_for_test(
+            client,
+            project_id,
+            title="Old Rule",
+            material_title="Imperial Gate Rule",
+            material_content="Only the emperor can activate the gate network.",
+        )
+        original_post_id = initial["post"]["post_id"]
+        material_id = initial["material"]["material_id"]
+        original_revision_id = initial["revision"]["revision_id"]
+
+        objection = client.post(
+            f"/api/projects/{project_id}/channel-posts/{original_post_id}/objections",
+            json={
+                "proposer_name": "user",
+                "motivation": "The empress should also be able to activate the gate network.",
+                "impact_scope": "canon, chapter-1",
+                "alternatives": "Keep the emperor-only version.",
+                "risks": "This changes the power balance of the opening chapters.",
+                "existing_coverage": "Already hinted at in the opening outline.",
+            },
+        )
+        assert objection.status_code == 200
+        objection_post = objection.json()["post"]
+        objection_snapshot = objection.json()["snapshot"]
+
+        original_post_snapshot = next(
+            item
+            for item in objection_snapshot["channel_posts_by_room"]["stage1_world"]
+            if item["post_id"] == original_post_id
+        )
+        disputed_material = next(
+            item for item in objection_snapshot["public_materials"] if item["material_id"] == material_id
+        )
+        assert objection_post["relation_type"] == "objection"
+        assert objection_post["parent_post_id"] == original_post_id
+        assert objection_post["source_material_id"] == material_id
+        assert original_post_snapshot["status"] == "disputed"
+        assert disputed_material["status"] == "disputed"
+        assert disputed_material["active_revision"]["status"] == "disputed"
+
+        request_channel_post_review_for_test(client, project_id, objection_post["post_id"])
+        mark_channel_post_review_passed(
+            client,
+            objection_post["post_id"],
+            summary="The objection is valid and should replace the previous material version.",
+            content="Only the emperor and the empress can activate the gate network.",
+        )
+        updated = publish_channel_post_for_test(
+            client,
+            project_id,
+            objection_post["post_id"],
+            material_title="Imperial Gate Rule",
+            material_content="Only the emperor and the empress can activate the gate network.",
+        )
+
+        assert updated["material"]["material_id"] == material_id
+        assert updated["material"]["current_version"] == 2
+        assert updated["revision"]["version"] == 2
+        assert updated["revision"]["status"] == "active"
+
+        material_snapshot = next(
+            item for item in updated["snapshot"]["public_materials"] if item["material_id"] == material_id
+        )
+        revision_statuses = {item["revision_id"]: item["status"] for item in material_snapshot["revisions"]}
+        assert revision_statuses[original_revision_id] == "superseded"
+        assert revision_statuses[updated["revision"]["revision_id"]] == "active"
+
+
+def test_closing_objection_restores_original_material_and_archives_objection_review_item(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        initial = create_published_channel_post_for_test(
+            client,
+            project_id,
+            title="Closeable Rule",
+            material_title="Closeable Rule",
+            material_content="Only the emperor can activate the gate network.",
+        )
+        original_post_id = initial["post"]["post_id"]
+        material_id = initial["material"]["material_id"]
+        active_revision_id = initial["revision"]["revision_id"]
+
+        objection = client.post(
+            f"/api/projects/{project_id}/channel-posts/{original_post_id}/objections",
+            json={
+                "proposer_name": "user",
+                "motivation": "The objection turns out to be a local misunderstanding.",
+            },
+        )
+        assert objection.status_code == 200
+        objection_post_id = objection.json()["post"]["post_id"]
+
+        review_requested = request_channel_post_review_for_test(client, project_id, objection_post_id)
+        objection_item_id = review_requested["post"]["acceptance_item_id"]
+        assert objection_item_id
+
+        closed = client.post(
+            f"/api/projects/{project_id}/channel-posts/{objection_post_id}/close",
+            json={"resolution_note": "The original material is still correct after discussion."},
+        )
+        assert closed.status_code == 200
+        payload = closed.json()
+
+        assert payload["post"]["status"] == "closed"
+        assert payload["original_post"]["post_id"] == original_post_id
+        assert payload["original_post"]["status"] == "published"
+        assert payload["material"]["material_id"] == material_id
+        assert payload["material"]["status"] == "active"
+        assert payload["active_revision"]["revision_id"] == active_revision_id
+        assert payload["active_revision"]["status"] == "active"
+
+        current_post = payload["snapshot"]["current_post"]
+        assert current_post["post_id"] == objection_post_id
+        assert current_post["status"] == "closed"
+        restored_material = next(
+            item for item in payload["snapshot"]["public_materials"] if item["material_id"] == material_id
+        )
+        assert restored_material["status"] == "active"
+        assert restored_material["active_revision"]["status"] == "active"
+
+        objection_item = next(
+            item
+            for item in payload["snapshot"]["acceptance_items_by_room"]["stage1_world"]
+            if item["item_id"] == objection_item_id
+        )
+        assert objection_item["status"] == "archived"
+
+
 def test_health_is_error_without_runtime_provider_config(tmp_path: Path):
     app = create_app(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
     with TestClient(app) as client:

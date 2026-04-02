@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .acceptance_services import ACCEPTANCE_OPEN_STATUSES, ACCEPTANCE_PRIORITY, AcceptanceChecklistService
+from .channel_post_services import ChannelPostService
 from .agent_services import AgentEvaluationService, AgentRegistryService
 from .content_services import (
     ArtifactService,
@@ -48,6 +49,7 @@ class ServiceContainer:
     workflow_state_service: WorkflowStateService
     room_thread_service: RoomThreadService
     acceptance_checklist_service: AcceptanceChecklistService
+    channel_post_service: ChannelPostService
     background_job_service: BackgroundJobService
     rollback_request_service: RollbackRequestService
 

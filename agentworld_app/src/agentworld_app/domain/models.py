@@ -324,6 +324,164 @@ class RoomThread:
 
 
 @dataclass
+class ChannelPost:
+    post_id: str
+    project_id: str
+    room_id: str
+    room_stage: str
+    domain: str
+    title: str
+    proposer_name: str
+    motivation: str = ""
+    impact_scope: str = ""
+    alternatives: str = ""
+    risks: str = ""
+    existing_coverage: str = ""
+    status: str = "proposed"
+    acceptance_item_id: Optional[str] = None
+    published_material_id: Optional[str] = None
+    parent_post_id: Optional[str] = None
+    relation_type: str = "post"
+    source_material_id: Optional[str] = None
+    current_chain_id: str = ""
+    previous_chain_id: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "post_id": self.post_id,
+            "project_id": self.project_id,
+            "room_id": self.room_id,
+            "room_stage": self.room_stage,
+            "domain": self.domain,
+            "title": self.title,
+            "proposer_name": self.proposer_name,
+            "motivation": self.motivation,
+            "impact_scope": self.impact_scope,
+            "alternatives": self.alternatives,
+            "risks": self.risks,
+            "existing_coverage": self.existing_coverage,
+            "status": self.status,
+            "acceptance_item_id": self.acceptance_item_id,
+            "published_material_id": self.published_material_id,
+            "parent_post_id": self.parent_post_id,
+            "relation_type": self.relation_type,
+            "source_material_id": self.source_material_id,
+            "current_chain_id": self.current_chain_id,
+            "previous_chain_id": self.previous_chain_id,
+            "metadata": dict(self.metadata),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
+class PublicMaterial:
+    material_id: str
+    project_id: str
+    source_post_id: str
+    room_stage: str
+    domain: str
+    title: str
+    status: str
+    active_revision_id: Optional[str]
+    current_version: int
+    review_acceptance_item_id: Optional[str] = None
+    review_result_id: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "material_id": self.material_id,
+            "project_id": self.project_id,
+            "source_post_id": self.source_post_id,
+            "room_stage": self.room_stage,
+            "domain": self.domain,
+            "title": self.title,
+            "status": self.status,
+            "active_revision_id": self.active_revision_id,
+            "current_version": self.current_version,
+            "review_acceptance_item_id": self.review_acceptance_item_id,
+            "review_result_id": self.review_result_id,
+            "metadata": dict(self.metadata),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
+class PublicMaterialRevision:
+    revision_id: str
+    material_id: str
+    project_id: str
+    source_post_id: str
+    version: int
+    title: str
+    content: str
+    status: str
+    review_acceptance_item_id: Optional[str] = None
+    review_result_id: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "revision_id": self.revision_id,
+            "material_id": self.material_id,
+            "project_id": self.project_id,
+            "source_post_id": self.source_post_id,
+            "version": self.version,
+            "title": self.title,
+            "content": self.content,
+            "status": self.status,
+            "review_acceptance_item_id": self.review_acceptance_item_id,
+            "review_result_id": self.review_result_id,
+            "metadata": dict(self.metadata),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
+class MaterialImpactLink:
+    impact_id: str
+    project_id: str
+    material_id: str
+    revision_id: Optional[str]
+    target_type: str
+    target_id: str
+    impact_action: str
+    status: str
+    note: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+    resolved_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "impact_id": self.impact_id,
+            "project_id": self.project_id,
+            "material_id": self.material_id,
+            "revision_id": self.revision_id,
+            "target_type": self.target_type,
+            "target_id": self.target_id,
+            "impact_action": self.impact_action,
+            "status": self.status,
+            "note": self.note,
+            "metadata": dict(self.metadata),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "resolved_at": self.resolved_at.isoformat() if self.resolved_at is not None else None,
+        }
+
+
+@dataclass
 class AcceptanceItem:
     item_id: str
     project_id: str

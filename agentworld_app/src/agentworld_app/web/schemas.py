@@ -20,6 +20,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     chain_id: str | None = None
     room_stage: str | None = Field(default=None, max_length=120)
+    post_id: str | None = Field(default=None, max_length=120)
     acceptance_item_id: str | None = Field(default=None, max_length=120)
     timeout: float | None = Field(default=None, ge=1.0, le=300.0)
 
@@ -108,4 +109,54 @@ class CreateRollbackRequest(BaseModel):
 
 
 class ResolveRollbackRequest(BaseModel):
+    resolution_note: str = Field(default="", max_length=4000)
+
+
+class CreateChannelPostRequest(BaseModel):
+    room_stage: str = Field(min_length=1, max_length=120)
+    domain: str = Field(
+        pattern="^(world_rule|character|main_plot|chapter|foreshadow|constraint_message)$"
+    )
+    title: str = Field(min_length=1, max_length=200)
+    proposer_name: str = Field(default="user", max_length=120)
+    motivation: str = Field(default="", max_length=4000)
+    impact_scope: str = Field(default="", max_length=4000)
+    alternatives: str = Field(default="", max_length=4000)
+    risks: str = Field(default="", max_length=4000)
+    existing_coverage: str = Field(default="", max_length=4000)
+    status: str = Field(default="proposed", pattern="^(proposed|discussing)$")
+
+
+class ChannelPostReviewRequest(BaseModel):
+    note: str = Field(default="", max_length=4000)
+
+
+class MaterialImpactInput(BaseModel):
+    target_type: str = Field(pattern="^(canon|artifact|chapter|channel_post)$")
+    target_id: str = Field(min_length=1, max_length=120)
+    impact_action: str = Field(pattern="^(review_needed|rewrite_target|add_rationale_patch)$")
+    note: str = Field(default="", max_length=4000)
+
+
+class ChannelPostPublishRequest(BaseModel):
+    material_title: str = Field(min_length=1, max_length=200)
+    material_content: str = Field(min_length=1, max_length=12000)
+    impacts: list[MaterialImpactInput] = Field(default_factory=list)
+
+
+class CreateChannelPostObjectionRequest(BaseModel):
+    proposer_name: str = Field(default="user", max_length=120)
+    motivation: str = Field(min_length=1, max_length=4000)
+    title: str | None = Field(default=None, max_length=200)
+    impact_scope: str = Field(default="", max_length=4000)
+    alternatives: str = Field(default="", max_length=4000)
+    risks: str = Field(default="", max_length=4000)
+    existing_coverage: str = Field(default="", max_length=4000)
+
+
+class CloseChannelPostRequest(BaseModel):
+    resolution_note: str = Field(default="", max_length=4000)
+
+
+class ResolveMaterialImpactRequest(BaseModel):
     resolution_note: str = Field(default="", max_length=4000)

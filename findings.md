@@ -509,3 +509,30 @@
 - A runtime `base_prompt_supplement` layer gives the system a real apply target while preserving explicit human review and keeping the file-based prompts externally managed.
 - This also keeps the effective prompt order debuggable: `base prompt -> base_prompt_supplement -> experience packs -> project patch`.
 - With that seam in place, a later workflow can decide whether a reviewed supplement should stay app-local or be curated back into SDK / skill / prompt source assets.
+## 2026-04-02 Channel Post + Public Materials Findings
+
+### 1. Post-specific chain selection is the cleanest way to stop room-main-chain context bloat
+- Reusing the room chain for every setting debate would keep recreating the original context-growth problem.
+- Treating `post_id` as a first-class snapshot/chat selector lets the UI keep the room workflow visible while isolating long-running proposal threads into their own chains.
+
+### 2. Reusing the existing acceptance flow was the right review boundary
+- The new post/material layer did not need a second reviewer system.
+- A post can request review, auto-create a custom acceptance item when missing, and then publish only after that existing review loop passes.
+- This keeps reviewer behavior consistent with the rest of the app and avoids a parallel moderation stack.
+
+### 3. Publication and objection are both version-management problems, not just UI states
+- Publishing a post is really “create or replace the active public material revision.”
+- Objection acceptance is really “supersede the previous active revision with a new one.”
+- Objection dismissal is really “close the objection thread and restore the already-active revision.”
+- Framing the problem this way made the missing dismissal branch much easier to land cleanly.
+
+### 4. The objection-dismiss path needs to archive its review artifact too
+- Closing an objection without changing content is not only a post-status change.
+- If the linked custom acceptance item stays open, the review surface becomes misleading.
+- Archiving the objection-linked acceptance item on close keeps the review board aligned with the effective material state.
+
+### 5. Lightweight component tests are enough to protect the highest-risk frontend regressions here
+- The most valuable UI risks were:
+- post filtering/selection accidentally breaking the new workspace navigation
+- public-material filtering and impact-resolution actions drifting during later UI cleanup
+- Small focused tests against `ChannelPostWorkspace` and `PublicMaterialsView` provide meaningful protection without needing a heavier end-to-end browser harness yet.

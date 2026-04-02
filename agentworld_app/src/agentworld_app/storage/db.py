@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 class AgentWorldDatabase:
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -236,6 +236,117 @@ class AgentWorldDatabase:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_room_threads_project_stage
             ON room_threads(project_id, stage);
 
+            CREATE TABLE IF NOT EXISTS channel_posts (
+                post_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                room_stage TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                title TEXT NOT NULL,
+                proposer_name TEXT NOT NULL,
+                motivation TEXT NOT NULL DEFAULT '',
+                impact_scope TEXT NOT NULL DEFAULT '',
+                alternatives TEXT NOT NULL DEFAULT '',
+                risks TEXT NOT NULL DEFAULT '',
+                existing_coverage TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                acceptance_item_id TEXT,
+                published_material_id TEXT,
+                parent_post_id TEXT,
+                relation_type TEXT NOT NULL DEFAULT 'post',
+                source_material_id TEXT,
+                current_chain_id TEXT NOT NULL,
+                previous_chain_id TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
+                FOREIGN KEY(acceptance_item_id) REFERENCES acceptance_items(item_id),
+                FOREIGN KEY(parent_post_id) REFERENCES channel_posts(post_id),
+                FOREIGN KEY(source_material_id) REFERENCES public_materials(material_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_channel_posts_room
+            ON channel_posts(project_id, room_stage, status, updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_channel_posts_parent
+            ON channel_posts(project_id, parent_post_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS public_materials (
+                material_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                source_post_id TEXT NOT NULL,
+                room_stage TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                active_revision_id TEXT,
+                current_version INTEGER NOT NULL DEFAULT 0,
+                review_acceptance_item_id TEXT,
+                review_result_id TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(source_post_id) REFERENCES channel_posts(post_id) ON DELETE CASCADE,
+                FOREIGN KEY(review_acceptance_item_id) REFERENCES acceptance_items(item_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_public_materials_project_status
+            ON public_materials(project_id, status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS public_material_revisions (
+                revision_id TEXT PRIMARY KEY,
+                material_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                source_post_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                review_acceptance_item_id TEXT,
+                review_result_id TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(material_id) REFERENCES public_materials(material_id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(source_post_id) REFERENCES channel_posts(post_id) ON DELETE CASCADE,
+                FOREIGN KEY(review_acceptance_item_id) REFERENCES acceptance_items(item_id)
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_public_material_revisions_material_version
+            ON public_material_revisions(material_id, version);
+
+            CREATE INDEX IF NOT EXISTS idx_public_material_revisions_material_status
+            ON public_material_revisions(material_id, status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS material_impact_links (
+                impact_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                material_id TEXT NOT NULL,
+                revision_id TEXT,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                impact_action TEXT NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(material_id) REFERENCES public_materials(material_id) ON DELETE CASCADE,
+                FOREIGN KEY(revision_id) REFERENCES public_material_revisions(revision_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_material_impact_links_material_status
+            ON material_impact_links(material_id, status, updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_material_impact_links_target
+            ON material_impact_links(project_id, target_type, target_id, status, updated_at DESC);
+
             CREATE TABLE IF NOT EXISTS acceptance_items (
                 item_id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -343,6 +454,9 @@ class AgentWorldDatabase:
             version = 3
         if version < 4:
             self._migrate_to_v4()
+            version = 4
+        if version < 5:
+            self._migrate_to_v5()
 
     def _migrate_to_v2(self) -> None:
         self._ensure_column("rooms", "description", "TEXT NOT NULL DEFAULT ''")
@@ -358,6 +472,9 @@ class AgentWorldDatabase:
         self._create_base_schema()
 
     def _migrate_to_v4(self) -> None:
+        self._create_base_schema()
+
+    def _migrate_to_v5(self) -> None:
         self._create_base_schema()
 
     def _backfill_room_sort_order(self) -> None:

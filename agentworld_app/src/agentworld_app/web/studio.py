@@ -126,7 +126,23 @@ class AgentWorldStudio:
     def _rollback_focus_stage(self, project_id: str) -> str | None:
         return self.backend.services.rollback_request_service.focus_room_stage(project_id)
 
-    def _resolve_room_stage(self, project_id: str, room_stage: str | None = None) -> str:
+    def _get_post(self, project_id: str, post_id: str | None):
+        if not post_id:
+            return None
+        post = self.backend.services.channel_post_service.get_post(post_id)
+        if post is None or post.project_id != project_id:
+            raise ValueError(f"Unknown channel post for project: {post_id}")
+        return post
+
+    def _resolve_room_stage(
+        self,
+        project_id: str,
+        room_stage: str | None = None,
+        post_id: str | None = None,
+    ) -> str:
+        post = self._get_post(project_id, post_id)
+        if post is not None:
+            return post.room_stage
         if room_stage:
             return room_stage
         persisted = self.backend.services.workflow_state_service.get(project_id)
@@ -144,7 +160,26 @@ class AgentWorldStudio:
             raise RuntimeError(f"Room thread missing for stage: {stage}")
         return room, thread
 
-    def _resolve_chain(self, project_id: str, stage: str, chain_id: str | None = None) -> str:
+    def _resolve_chain(
+        self,
+        project_id: str,
+        stage: str,
+        chain_id: str | None = None,
+        post_id: str | None = None,
+    ) -> str:
+        post = self._get_post(project_id, post_id)
+        if post is not None:
+            if chain_id and chain_id != post.current_chain_id:
+                if chain_id == post.previous_chain_id:
+                    return post.current_chain_id
+                self.backend.services.channel_post_service.switch_post_chain(
+                    post.post_id,
+                    current_chain_id=chain_id,
+                    previous_chain_id=post.current_chain_id,
+                    metadata={"updated_by": "user"},
+                )
+                return chain_id
+            return post.current_chain_id
         room, thread = self._ensure_room_thread(project_id, stage)
         if chain_id and chain_id != thread.current_chain_id:
             if chain_id == thread.previous_chain_id:
@@ -167,7 +202,29 @@ class AgentWorldStudio:
             return chain_id
         return thread.current_chain_id
 
-    def _sync_rollover(self, project_id: str, stage: str, runtime: NovelRuntime, chain_id: str) -> str:
+    def _sync_rollover(
+        self,
+        project_id: str,
+        stage: str,
+        runtime: NovelRuntime,
+        chain_id: str,
+        post_id: str | None = None,
+    ) -> str:
+        post = self._get_post(project_id, post_id)
+        if post is not None:
+            next_chain_id = chain_id
+            for packet in get_chain_packets(runtime.workspace, chain_id):
+                rollover_to = packet.get_metadata("rollover_to_chain")
+                if rollover_to:
+                    next_chain_id = str(rollover_to)
+            if next_chain_id != post.current_chain_id:
+                self.backend.services.channel_post_service.switch_post_chain(
+                    post.post_id,
+                    current_chain_id=next_chain_id,
+                    previous_chain_id=post.current_chain_id,
+                    metadata={"updated_by": "rollover"},
+                )
+            return next_chain_id
         room, thread = self._ensure_room_thread(project_id, stage)
         next_chain_id = chain_id
         for packet in get_chain_packets(runtime.workspace, chain_id):
@@ -258,7 +315,13 @@ class AgentWorldStudio:
         owner = self.backend.services.agent_registry_service.get_agent(room.owner_agent_id)
         return owner.name if owner is not None else "world_spirit_agent"
 
-    def _resolve_acceptance_item(self, project_id: str, room_stage: str, acceptance_item_id: str | None = None) -> dict | None:
+    def _resolve_acceptance_item(
+        self,
+        project_id: str,
+        room_stage: str,
+        acceptance_item_id: str | None = None,
+        post_id: str | None = None,
+    ) -> dict | None:
         acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
         room_items = acceptance_state["items_by_room"].get(room_stage, [])
         if acceptance_item_id:
@@ -266,6 +329,16 @@ class AgentWorldStudio:
                 if item["item_id"] == acceptance_item_id:
                     return item
             raise ValueError(f"Unknown acceptance_item_id for room: {acceptance_item_id}")
+
+        if post_id:
+            post = self._get_post(project_id, post_id)
+            linked_item_id = post.acceptance_item_id if post is not None else None
+            if not linked_item_id:
+                return None
+            for item in room_items:
+                if item["item_id"] == linked_item_id:
+                    return item
+            return None
 
         current_item_id = acceptance_state["summary_by_room"].get(room_stage, {}).get("current_item_id")
         if not current_item_id:
@@ -281,13 +354,20 @@ class AgentWorldStudio:
         room_stage: str,
         user_message: str,
         acceptance_item_id: str | None = None,
+        post_id: str | None = None,
     ) -> str:
         project = self.backend.get_project(project_id)
         room = self.backend.services.room_service.get_room_by_stage(project_id, room_stage)
         workflow = self._workflow(project_id)
         room_title = room.title if room is not None else room_stage
         room_description = room.description if room is not None else ""
-        acceptance_item = self._resolve_acceptance_item(project_id, room_stage, acceptance_item_id=acceptance_item_id)
+        acceptance_item = self._resolve_acceptance_item(
+            project_id,
+            room_stage,
+            acceptance_item_id=acceptance_item_id,
+            post_id=post_id,
+        )
+        selected_post = self._get_post(project_id, post_id)
         acceptance_block = ""
         if acceptance_item is not None:
             criteria = acceptance_item.get("acceptance_criteria") or []
@@ -307,12 +387,47 @@ class AgentWorldStudio:
             if criteria_lines:
                 acceptance_block += f"acceptance_criteria=\n{criteria_lines}\n"
             acceptance_block += "<<END_ACCEPTANCE_ITEM>>"
+        public_materials = self.backend.services.channel_post_service.list_public_materials(project_id, include_archived=False)
+        public_material_lines = [
+            f"- [{material.domain}][{material.status}][v{material.current_version}] {material.title} / material_id={material.material_id}"
+            for material in public_materials[:12]
+            if material.status in {"active", "disputed"}
+        ]
+        room_posts = self.backend.services.channel_post_service.list_room_posts(project_id, room_stage, include_archived=False)
+        room_post_lines = [
+            f"- [{post.domain}][{post.status}] {post.title} / post_id={post.post_id}"
+            for post in room_posts[:12]
+        ]
+        post_block = ""
+        if selected_post is not None:
+            post_block = (
+                "\n<<CHANNEL_POST>>\n"
+                f"post_id={selected_post.post_id}\n"
+                f"domain={selected_post.domain}\n"
+                f"status={selected_post.status}\n"
+                f"title={selected_post.title}\n"
+                f"proposer={selected_post.proposer_name}\n"
+                f"motivation={selected_post.motivation}\n"
+                f"impact_scope={selected_post.impact_scope}\n"
+                f"alternatives={selected_post.alternatives}\n"
+                f"risks={selected_post.risks}\n"
+                f"existing_coverage={selected_post.existing_coverage}\n"
+                f"linked_acceptance_item_id={selected_post.acceptance_item_id or ''}\n"
+                f"linked_material_id={selected_post.published_material_id or selected_post.source_material_id or ''}\n"
+                "<<END_CHANNEL_POST>>"
+            )
+        materials_block = ""
+        if public_material_lines:
+            materials_block = "\n<<PUBLIC_MATERIALS>>\n" + "\n".join(public_material_lines) + "\n<<END_PUBLIC_MATERIALS>>"
+        posts_block = ""
+        if room_post_lines:
+            posts_block = "\n<<ROOM_POSTS>>\n" + "\n".join(room_post_lines) + "\n<<END_ROOM_POSTS>>"
         return (
             f"<<ROOM_CONTEXT>> project_title={project.title if project else ''} "
             f"project_genre={project.genre if project else ''} "
             f"project_premise={project.premise if project else ''} "
             f"room_stage={room_stage} room_title={room_title} room_description={room_description} "
-            f"workflow_stage={workflow.stage}{acceptance_block}\n\n"
+            f"workflow_stage={workflow.stage}{acceptance_block}{post_block}{materials_block}{posts_block}\n\n"
             f"{user_message.strip()}"
         )
 
@@ -484,12 +599,14 @@ class AgentWorldStudio:
         chain_id: str | None = None,
         timeout: float = 60.0,
         room_stage: str | None = None,
+        post_id: str | None = None,
         sender_id: str = "user",
         acceptance_item_id: str | None = None,
     ) -> dict:
         session = self._get_or_create_session(project_id)
-        stage = self._resolve_room_stage(project_id, room_stage)
-        active_chain_id = self._resolve_chain(project_id, stage, chain_id)
+        post = self._get_post(project_id, post_id)
+        stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
+        active_chain_id = self._resolve_chain(project_id, stage, chain_id, post_id=post_id)
         explicit_target, cleaned_message, display_message = self._resolve_target_mention(
             project_id,
             stage,
@@ -497,7 +614,12 @@ class AgentWorldStudio:
             allow_project_agents=True,
         )
         target_processor = explicit_target or self._owner_for_stage(project_id, stage)
-        resolved_acceptance_item = self._resolve_acceptance_item(project_id, stage, acceptance_item_id=acceptance_item_id)
+        resolved_acceptance_item = self._resolve_acceptance_item(
+            project_id,
+            stage,
+            acceptance_item_id=acceptance_item_id,
+            post_id=post_id,
+        )
         resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
@@ -506,6 +628,7 @@ class AgentWorldStudio:
             stage,
             cleaned_message or display_message,
             acceptance_item_id=resolved_acceptance_item_id,
+            post_id=post_id,
         )
         previous_count = count_normal_packets(session.runtime, active_chain_id, [target_processor])
         previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, active_chain_id)}
@@ -538,7 +661,7 @@ class AgentWorldStudio:
         )
         reply = str(reply_packet.content)
         session = self._get_or_create_session(project_id)
-        active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id)
+        active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id, post_id=post_id)
         stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
         active_room_override = self._extract_active_room_override(session.runtime, active_chain_id, previous_packet_ids)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
@@ -546,16 +669,23 @@ class AgentWorldStudio:
             next_stage = active_room_override
         workflow = self._workflow(project_id)
         self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=next_stage)
-        final_chain_id = self._resolve_chain(project_id, next_stage)
+        snapshot_stage = post.room_stage if post is not None else next_stage
+        final_chain_id = self._resolve_chain(
+            project_id,
+            snapshot_stage,
+            post_id=post_id,
+        )
         snapshot = self._snapshot_builder.build_snapshot(
             runtime=session.runtime,
             project_id=project_id,
             chain_id=final_chain_id,
-            current_room_stage=next_stage,
+            current_room_stage=snapshot_stage,
+            current_post_id=post_id,
         )
         return {
             "project_id": project_id,
             "chain_id": final_chain_id,
+            "post_id": post_id,
             "acceptance_item_id": resolved_acceptance_item_id,
             "reply": reply,
             "snapshot": snapshot,
@@ -1134,6 +1264,150 @@ class AgentWorldStudio:
 
     def list_project_rooms(self, project_id: str) -> list[dict]:
         return [self._snapshot_builder._serialize_room(project_id, room) for room in self.backend.services.room_service.list_rooms(project_id)]
+
+    def create_channel_post(
+        self,
+        *,
+        project_id: str,
+        room_stage: str,
+        domain: str,
+        title: str,
+        proposer_name: str,
+        motivation: str = "",
+        impact_scope: str = "",
+        alternatives: str = "",
+        risks: str = "",
+        existing_coverage: str = "",
+        status: str = "proposed",
+    ) -> dict:
+        post = self.backend.services.channel_post_service.create_post(
+            project_id=project_id,
+            room_stage=room_stage,
+            domain=domain,
+            title=title,
+            proposer_name=proposer_name,
+            motivation=motivation,
+            impact_scope=impact_scope,
+            alternatives=alternatives,
+            risks=risks,
+            existing_coverage=existing_coverage,
+            status=status,
+        )
+        snapshot = self.get_snapshot(project_id, room_stage=room_stage, post_id=post.post_id, persist_active_room=False)
+        return {"post": post.to_dict(), "snapshot": snapshot}
+
+    def request_channel_post_review(self, *, project_id: str, post_id: str, note: str = "") -> dict:
+        post = self.backend.services.channel_post_service.ensure_review_item(post_id, note=note)
+        if post.project_id != project_id:
+            raise ValueError(f"Unknown channel post for project: {post_id}")
+        snapshot = self.get_snapshot(project_id, room_stage=post.room_stage, post_id=post.post_id, persist_active_room=False)
+        return {"post": post.to_dict(), "snapshot": snapshot}
+
+    def publish_channel_post(
+        self,
+        *,
+        project_id: str,
+        post_id: str,
+        material_title: str,
+        material_content: str,
+        impacts: Optional[list[dict]] = None,
+    ) -> dict:
+        post, material, revision, impact_records = self.backend.services.channel_post_service.publish_post(
+            post_id=post_id,
+            material_title=material_title,
+            material_content=material_content,
+            impacts=impacts,
+        )
+        if post.project_id != project_id:
+            raise ValueError(f"Unknown channel post for project: {post_id}")
+        snapshot = self.get_snapshot(project_id, room_stage=post.room_stage, post_id=post.post_id, persist_active_room=False)
+        return {
+            "post": post.to_dict(),
+            "material": material.to_dict(),
+            "revision": revision.to_dict(),
+            "impacts": [impact.to_dict() for impact in impact_records],
+            "snapshot": snapshot,
+        }
+
+    def create_channel_post_objection(
+        self,
+        *,
+        project_id: str,
+        post_id: str,
+        proposer_name: str,
+        motivation: str,
+        title: str | None = None,
+        impact_scope: str = "",
+        alternatives: str = "",
+        risks: str = "",
+        existing_coverage: str = "",
+    ) -> dict:
+        objection = self.backend.services.channel_post_service.create_objection_post(
+            post_id=post_id,
+            proposer_name=proposer_name,
+            motivation=motivation,
+            title=title,
+            impact_scope=impact_scope,
+            alternatives=alternatives,
+            risks=risks,
+            existing_coverage=existing_coverage,
+        )
+        if objection.project_id != project_id:
+            raise ValueError(f"Unknown channel post for project: {post_id}")
+        snapshot = self.get_snapshot(
+            project_id,
+            room_stage=objection.room_stage,
+            post_id=objection.post_id,
+            persist_active_room=False,
+        )
+        return {"post": objection.to_dict(), "snapshot": snapshot}
+
+    def close_channel_post(
+        self,
+        *,
+        project_id: str,
+        post_id: str,
+        resolution_note: str = "",
+    ) -> dict:
+        post, original_post, material, active_revision = self.backend.services.channel_post_service.close_post(
+            post_id=post_id,
+            resolution_note=resolution_note,
+        )
+        if post.project_id != project_id:
+            raise ValueError(f"Unknown channel post for project: {post_id}")
+        snapshot = self.get_snapshot(
+            project_id,
+            room_stage=post.room_stage,
+            post_id=post.post_id,
+            persist_active_room=False,
+        )
+        return {
+            "post": post.to_dict(),
+            "original_post": original_post.to_dict() if original_post is not None else None,
+            "material": material.to_dict() if material is not None else None,
+            "active_revision": active_revision.to_dict() if active_revision is not None else None,
+            "snapshot": snapshot,
+        }
+
+    def resolve_material_impact(
+        self,
+        *,
+        project_id: str,
+        material_id: str,
+        impact_id: str,
+        resolution_note: str = "",
+    ) -> dict:
+        impact = self.backend.services.channel_post_service.resolve_material_impact(
+            material_id=material_id,
+            impact_id=impact_id,
+            resolution_note=resolution_note,
+        )
+        if impact.project_id != project_id:
+            raise ValueError(f"Unknown material impact for project: {impact_id}")
+        material = self.backend.services.channel_post_service.get_public_material(material_id)
+        room_stage = material.room_stage if material is not None else self._resolve_room_stage(project_id)
+        snapshot = self.get_snapshot(project_id, room_stage=room_stage, persist_active_room=False)
+        return {"impact": impact.to_dict(), "snapshot": snapshot}
 
     def list_project_chapters(self, project_id: str) -> list[dict]:
         return [chapter.to_dict() for chapter in self.backend.services.chapter_sequence_service.list_project_chapters(project_id)]
@@ -1720,6 +1994,7 @@ class AgentWorldStudio:
         chain_id: str | None = None,
         timeout: float = 60.0,
         room_stage: str | None = None,
+        post_id: str | None = None,
         acceptance_item_id: str | None = None,
     ) -> dict:
         return self._send_message_sync(
@@ -1728,6 +2003,7 @@ class AgentWorldStudio:
             chain_id=chain_id,
             timeout=timeout,
             room_stage=room_stage,
+            post_id=post_id,
             acceptance_item_id=acceptance_item_id,
         )
 
@@ -1738,10 +2014,11 @@ class AgentWorldStudio:
         chain_id: str | None = None,
         timeout: float = 60.0,
         room_stage: str | None = None,
+        post_id: str | None = None,
         acceptance_item_id: str | None = None,
     ) -> dict:
-        stage = self._resolve_room_stage(project_id, room_stage)
-        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id)
+        stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
+        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id, post_id=post_id)
         job_id = f"job-{uuid.uuid4().hex[:12]}"
         self.backend.services.background_job_service.upsert(
             job_id=job_id,
@@ -1753,6 +2030,7 @@ class AgentWorldStudio:
                 "message": message,
                 "timeout": timeout,
                 "room_stage": room_stage,
+                "post_id": post_id,
                 "acceptance_item_id": acceptance_item_id,
             },
             steps=[],
@@ -1775,6 +2053,7 @@ class AgentWorldStudio:
                     chain_id=resolved_chain_id,
                     timeout=timeout,
                     room_stage=room_stage,
+                    post_id=post_id,
                     acceptance_item_id=acceptance_item_id,
                 )
                 self.backend.services.background_job_service.upsert(
@@ -1787,6 +2066,7 @@ class AgentWorldStudio:
                         "message": message,
                         "timeout": timeout,
                         "room_stage": room_stage,
+                        "post_id": post_id,
                         "acceptance_item_id": acceptance_item_id,
                     },
                     result=result,
@@ -1803,6 +2083,7 @@ class AgentWorldStudio:
                         "message": message,
                         "timeout": timeout,
                         "room_stage": room_stage,
+                        "post_id": post_id,
                         "acceptance_item_id": acceptance_item_id,
                     },
                     steps=[],
@@ -1819,7 +2100,13 @@ class AgentWorldStudio:
         if job is None or job.kind != "chat":
             raise ValueError(f"Unknown job_id: {job_id}")
         payload = self._mark_stale_job_if_needed(job.to_dict(), stale_after_seconds=max(90.0, float(job.payload.get("timeout", 60.0)) + 20.0))
-        payload["snapshot"] = self.get_snapshot(payload["project_id"], chain_id=payload["chain_id"])
+        payload["snapshot"] = self.get_snapshot(
+            payload["project_id"],
+            chain_id=payload["chain_id"],
+            room_stage=payload["payload"].get("room_stage"),
+            post_id=payload["payload"].get("post_id"),
+            persist_active_room=not bool(payload["payload"].get("post_id")),
+        )
         payload["activity"] = payload["snapshot"]["activity"]
         payload["message"] = payload["payload"].get("message", "")
         return payload
@@ -1828,6 +2115,7 @@ class AgentWorldStudio:
         return {
             "project": snapshot["project"],
             "chain_id": snapshot["chain_id"],
+            "current_post": snapshot.get("current_post"),
             "provider": snapshot["provider"],
             "model": snapshot["model"],
             "provider_source": snapshot["provider_source"],
@@ -1838,6 +2126,9 @@ class AgentWorldStudio:
             "room_workflows": snapshot.get("room_workflows"),
             "rooms": snapshot.get("rooms", []),
             "current_room": snapshot["current_room"],
+            "channel_posts_by_room": snapshot.get("channel_posts_by_room", {}),
+            "public_materials": snapshot.get("public_materials", []),
+            "material_impacts": snapshot.get("material_impacts", []),
             "acceptance_items_by_room": snapshot.get("acceptance_items_by_room", {}),
             "acceptance_summary_by_room": snapshot.get("acceptance_summary_by_room", {}),
             "project_acceptance_summary": snapshot.get("project_acceptance_summary"),
@@ -1858,18 +2149,20 @@ class AgentWorldStudio:
         project_id: str,
         chain_id: str | None = None,
         room_stage: str | None = None,
+        post_id: str | None = None,
         persist_active_room: bool = True,
     ) -> dict:
         session = self._get_or_create_session(project_id)
-        stage = self._resolve_room_stage(project_id, room_stage)
-        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id)
-        resolved_chain_id = self._sync_rollover(project_id, stage, session.runtime, resolved_chain_id)
+        stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
+        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id, post_id=post_id)
+        resolved_chain_id = self._sync_rollover(project_id, stage, session.runtime, resolved_chain_id, post_id=post_id)
         workflow = self._workflow(project_id)
-        if persist_active_room:
+        if persist_active_room and not post_id:
             self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=stage)
         return self._snapshot_builder.build_snapshot(
             runtime=session.runtime,
             project_id=project_id,
             chain_id=resolved_chain_id,
             current_room_stage=stage,
+            current_post_id=post_id,
         )

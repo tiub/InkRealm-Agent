@@ -509,6 +509,90 @@ export interface RollbackSummary {
   blocking_target_room_stage?: string | null;
 }
 
+export interface ChannelPost {
+  post_id: string;
+  project_id: string;
+  room_id: string;
+  room_stage: string;
+  domain: "world_rule" | "character" | "main_plot" | "chapter" | "foreshadow" | "constraint_message";
+  title: string;
+  proposer_name: string;
+  motivation: string;
+  impact_scope: string;
+  alternatives: string;
+  risks: string;
+  existing_coverage: string;
+  status: "proposed" | "discussing" | "review_pending" | "published" | "disputed" | "closed" | "archived";
+  acceptance_item_id?: string | null;
+  published_material_id?: string | null;
+  parent_post_id?: string | null;
+  relation_type: string;
+  source_material_id?: string | null;
+  current_chain_id: string;
+  previous_chain_id?: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  chain_id?: string;
+  chain_aliases?: string[];
+  latest_activity_at?: string | null;
+  latest_activity_preview?: string | null;
+}
+
+export interface PublicMaterialRevision {
+  revision_id: string;
+  material_id: string;
+  project_id: string;
+  source_post_id: string;
+  version: number;
+  title: string;
+  content: string;
+  status: "active" | "disputed" | "superseded" | "archived";
+  review_acceptance_item_id?: string | null;
+  review_result_id?: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MaterialImpactLink {
+  impact_id: string;
+  project_id: string;
+  material_id: string;
+  revision_id?: string | null;
+  target_type: "canon" | "artifact" | "chapter" | "channel_post";
+  target_id: string;
+  impact_action: "review_needed" | "rewrite_target" | "add_rationale_patch";
+  status: "open" | "resolved" | "archived";
+  note: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string | null;
+}
+
+export interface PublicMaterial {
+  material_id: string;
+  project_id: string;
+  source_post_id: string;
+  room_stage: string;
+  domain: "world_rule" | "character" | "main_plot" | "chapter" | "foreshadow" | "constraint_message";
+  title: string;
+  status: "active" | "disputed" | "superseded" | "archived";
+  active_revision_id?: string | null;
+  current_version: number;
+  review_acceptance_item_id?: string | null;
+  review_result_id?: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  revisions?: PublicMaterialRevision[];
+  active_revision?: PublicMaterialRevision | null;
+  impacts?: MaterialImpactLink[];
+  impact_count?: number;
+  open_impact_count?: number;
+}
+
 export interface AvailableAgent {
   name: string;
   agent_id: string;
@@ -560,6 +644,7 @@ export interface SummarySnapshot {
 export interface ProjectSnapshot {
   project: NovelProject;
   chain_id: string;
+  current_post?: ChannelPost | null;
   provider: string;
   model: string;
   provider_source: string;
@@ -572,6 +657,9 @@ export interface ProjectSnapshot {
   project_acceptance_summary: ProjectAcceptanceSummary;
   rollback_requests: RollbackRequest[];
   rollback_summary: RollbackSummary;
+  channel_posts_by_room?: Record<string, ChannelPost[]>;
+  public_materials?: PublicMaterial[];
+  material_impacts?: MaterialImpactLink[];
   activity: ActivityItem[];
   stream_preview: StreamPreviewItem[];
   current_room: Room | null;
@@ -682,6 +770,7 @@ export interface ChatJobResponse {
 export interface ChatJobPreview {
   project: NovelProject;
   chain_id: string;
+  current_post?: ChannelPost | null;
   provider: string;
   model: string;
   provider_source: string;
@@ -692,6 +781,9 @@ export interface ChatJobPreview {
   room_workflows?: Record<string, WorkflowState>;
   rooms: Room[];
   current_room: Room | null;
+  channel_posts_by_room?: Record<string, ChannelPost[]>;
+  public_materials?: PublicMaterial[];
+  material_impacts?: MaterialImpactLink[];
   acceptance_items_by_room: Record<string, AcceptanceItem[]>;
   acceptance_summary_by_room: Record<string, AcceptanceRoomSummary>;
   project_acceptance_summary?: ProjectAcceptanceSummary;
@@ -724,6 +816,7 @@ export interface ChatInput {
   message: string;
   chain_id?: string | null;
   room_stage?: string | null;
+  post_id?: string | null;
   acceptance_item_id?: string | null;
   timeout?: number;
 }
@@ -743,4 +836,42 @@ export interface UpdateAcceptanceItemInput {
   expected_result?: string;
   discussion_direction?: string;
   acceptance_criteria?: string[];
+}
+
+export interface CreateChannelPostInput {
+  room_stage: string;
+  domain: ChannelPost["domain"];
+  title: string;
+  proposer_name?: string;
+  motivation?: string;
+  impact_scope?: string;
+  alternatives?: string;
+  risks?: string;
+  existing_coverage?: string;
+  status?: "proposed" | "discussing";
+}
+
+export interface PublishChannelPostInput {
+  material_title: string;
+  material_content: string;
+  impacts?: Array<{
+    target_type: MaterialImpactLink["target_type"];
+    target_id: string;
+    impact_action: MaterialImpactLink["impact_action"];
+    note?: string;
+  }>;
+}
+
+export interface CreateChannelPostObjectionInput {
+  proposer_name?: string;
+  motivation: string;
+  title?: string | null;
+  impact_scope?: string;
+  alternatives?: string;
+  risks?: string;
+  existing_coverage?: string;
+}
+
+export interface CloseChannelPostInput {
+  resolution_note?: string;
 }

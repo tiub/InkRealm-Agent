@@ -72,7 +72,6 @@
 - [x] 阻塞级别
 - [x] 期望补齐结果
 - [x] 关联链路 / packet
-- [ ] 区分硬打回与软回补：
 - [x] 区分硬打回与软回补：
 - [x] 硬打回会阻塞当前频道完结或阶段推进
 - [x] 软回补只生成追踪项，不阻塞当前讨论
@@ -373,3 +372,19 @@
 - Remaining likely next steps:
 - decide whether approved `base_prompt_supplement` content should stay app-local long-term or later sync back into prompt source / SDK / skill assets
 - decide whether repeated prompt-family proposals need cooldown or dedupe against the same historical evaluation window after a supplement has already been applied
+## 2026-04-02 Addendum: Channel Post + Public Materials Dual-Layer Workspace
+- This implementation slice is now functionally landed on top of the existing workflow workspace rather than replacing it.
+- Completed in this slice:
+- added first-class `ChannelPost`, `PublicMaterial`, `PublicMaterialRevision`, and `MaterialImpactLink` domain support across models, storage, services, snapshot building, web API, and the React workspace
+- split channel discussion into room-chain view plus post-specific chain view, keyed by `post_id`, so long proposal discussions no longer have to accumulate in the room main chain
+- added the top-level `公共资料` view and the `频道讨论` post workspace in the React app
+- reused the existing acceptance/reviewer flow for post review and publication, including automatic custom acceptance-item creation on review request
+- added the missing objection-dismiss branch through `POST /api/projects/{project_id}/channel-posts/{post_id}/close`, so a disputed material can be restored to `active` when an objection concludes with no content change
+- added dedicated backend regression coverage for post creation, independent post chains, review gating, publication, impact resolution, objection supersede flow, and objection close/restore flow
+- added lightweight frontend regression coverage for post filtering/selection and public-material filter + source-jump + impact-resolution interactions
+- Current follow-up posture:
+- the dual-layer workspace should be treated as `v1 complete` for the scoped plan above
+- the remaining likely follow-ups are UX depth rather than missing core structure:
+- decide whether the new post workspace should absorb more of the older `ChannelDiscussion` power-user affordances over time
+- decide whether public-material impact targets should gain richer object-detail jump surfaces for `canon`, `artifact`, and `chapter` beyond the current structured links
+- decide whether objection close / restore should later gain a dedicated reviewer-driven path rather than staying a direct operator action

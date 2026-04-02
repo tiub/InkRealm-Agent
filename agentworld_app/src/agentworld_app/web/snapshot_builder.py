@@ -6,7 +6,7 @@ import re
 from agentflow import PacketType, format_chain_trace, get_chain_packets
 
 from ..domain.base_prompt_review import extract_base_prompt_reviews
-from ..domain.models import AgentProfile, Room
+from ..domain.models import AgentProfile, ChannelPost, Room
 from ..domain.services import ServiceContainer
 from ..domain.workflow import WorkflowState, room_gate_summary
 from ..runtime.agents import describe_agent_permissions, resolve_agent_prompt
@@ -190,13 +190,36 @@ class SnapshotBuilder:
         self._append_unique_chain(ids, fallback_chain_id)
         return ids
 
+    def _post_chain_ids(
+        self,
+        post: ChannelPost,
+        runtime: NovelRuntime | None = None,
+        fallback_chain_id: str | None = None,
+    ) -> list[str]:
+        ids: list[str] = []
+        if runtime is not None and post.current_chain_id:
+            ancestors = self._rollover_ancestors(runtime, post.current_chain_id)
+            for chain_id in reversed(ancestors):
+                self._append_unique_chain(ids, chain_id)
+        self._append_unique_chain(ids, post.previous_chain_id)
+        self._append_unique_chain(ids, post.current_chain_id)
+        self._append_unique_chain(ids, fallback_chain_id)
+        return ids
+
     def _snapshot_chain_ids(
         self,
         runtime: NovelRuntime,
         project_id: str,
         current_room_stage: str,
         chain_id: str,
+        current_post_id: str | None = None,
     ) -> list[str]:
+        if current_post_id:
+            post = self.services.channel_post_service.get_post(current_post_id)
+            if post is not None and post.project_id == project_id:
+                ids = self._post_chain_ids(post, runtime=runtime, fallback_chain_id=chain_id)
+                self._append_unique_chain(ids, chain_id)
+                return ids
         ids = self._room_chain_ids(
             project_id,
             current_room_stage,
@@ -605,6 +628,67 @@ class SnapshotBuilder:
         payload["latest_activity_preview"] = latest["content"] if latest else None
         return payload
 
+    def _serialize_channel_post(self, post: ChannelPost, runtime: NovelRuntime | None = None) -> dict:
+        chain_aliases = self._post_chain_ids(post, runtime=runtime, fallback_chain_id=post.current_chain_id)
+        latest = None
+        if runtime is not None and post.current_chain_id:
+            activity = self._activity(runtime, post.project_id, chain_aliases, limit=1)
+            latest = activity[-1] if activity else None
+        payload = post.to_dict()
+        payload["chain_id"] = post.current_chain_id
+        payload["chain_aliases"] = chain_aliases
+        payload["latest_activity_at"] = latest["timestamp"] if latest else None
+        payload["latest_activity_preview"] = latest["content"] if latest else None
+        return payload
+
+    def _channel_posts_snapshot(
+        self,
+        runtime: NovelRuntime,
+        project_id: str,
+        current_post_id: str | None = None,
+    ) -> tuple[dict[str, list[dict]], dict | None]:
+        posts = self.services.channel_post_service.list_project_posts(project_id, include_archived=False)
+        by_room: dict[str, list[dict]] = {}
+        current_post = None
+        for post in posts:
+            payload = self._serialize_channel_post(post, runtime=runtime)
+            by_room.setdefault(post.room_stage, []).append(payload)
+            if current_post_id and post.post_id == current_post_id:
+                current_post = payload
+        for values in by_room.values():
+            values.sort(key=lambda item: (item.get("updated_at") or "", item.get("created_at") or ""), reverse=True)
+        return by_room, current_post
+
+    def _public_materials_snapshot(self, project_id: str) -> tuple[list[dict], list[dict]]:
+        materials = self.services.channel_post_service.list_public_materials(project_id, include_archived=False)
+        impacts = self.services.channel_post_service.list_project_impacts(project_id, include_archived=False)
+        impacts_by_material: dict[str, list[dict]] = {}
+        for impact in impacts:
+            impacts_by_material.setdefault(impact.material_id, []).append(impact.to_dict())
+
+        payloads: list[dict] = []
+        for material in materials:
+            revisions = [
+                revision.to_dict()
+                for revision in self.services.channel_post_service.list_material_revisions(material.material_id)
+            ]
+            payload = material.to_dict()
+            payload["revisions"] = revisions
+            payload["active_revision"] = next(
+                (revision for revision in revisions if revision["revision_id"] == material.active_revision_id),
+                revisions[0] if revisions else None,
+            )
+            payload["impacts"] = impacts_by_material.get(material.material_id, [])
+            payload["impact_count"] = len(payload["impacts"])
+            payload["open_impact_count"] = len(
+                [impact for impact in payload["impacts"] if impact.get("status") == "open"]
+            )
+            payloads.append(payload)
+
+        payloads.sort(key=lambda item: (item.get("updated_at") or "", item.get("created_at") or ""), reverse=True)
+        impact_payloads = [impact.to_dict() for impact in impacts]
+        return payloads, impact_payloads
+
     def _current_room_snapshot(
         self,
         runtime: NovelRuntime,
@@ -653,6 +737,7 @@ class SnapshotBuilder:
         project_id: str,
         chain_id: str,
         current_room_stage: str,
+        current_post_id: str | None = None,
     ) -> dict:
         project = self.services.project_service.get_project(project_id)
         if project is None:
@@ -673,6 +758,12 @@ class SnapshotBuilder:
             for request in self.services.rollback_request_service.list_project_requests(project_id, include_archived=False)
         ]
         rollback_summary = self.services.rollback_request_service.summarize_project_requests(project_id)
+        channel_posts_by_room, current_post = self._channel_posts_snapshot(
+            runtime,
+            project_id,
+            current_post_id=current_post_id,
+        )
+        public_materials, material_impacts = self._public_materials_snapshot(project_id)
         workflow_payload = workflow.to_dict()
         workflow_payload["room_gate_summary"] = gate_summary
         workflow_payload["blocking_room_stages"] = list(acceptance_state["project_summary"]["pending_room_stages"])
@@ -690,11 +781,18 @@ class SnapshotBuilder:
             workflow,
             current_room_stage,
         )
-        chain_ids = self._snapshot_chain_ids(runtime, project_id, current_room_stage, chain_id)
+        chain_ids = self._snapshot_chain_ids(
+            runtime,
+            project_id,
+            current_room_stage,
+            chain_id,
+            current_post_id=current_post_id,
+        )
 
         return {
             "project": project.to_dict(),
             "chain_id": chain_id,
+            "current_post": current_post,
             "provider": runtime.provider,
             "model": runtime.model,
             "provider_source": runtime.provider_source,
@@ -707,6 +805,9 @@ class SnapshotBuilder:
             "project_acceptance_summary": acceptance_state["project_summary"],
             "rollback_requests": rollback_requests,
             "rollback_summary": rollback_summary,
+            "channel_posts_by_room": channel_posts_by_room,
+            "public_materials": public_materials,
+            "material_impacts": material_impacts,
             "activity": self._activity(runtime, project_id, chain_ids),
             "stream_preview": self._stream_preview(runtime, project_id, chain_id),
             "current_room": current_room,

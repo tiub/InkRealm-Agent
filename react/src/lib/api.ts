@@ -4,12 +4,16 @@ import type {
   AutoRunJobResponse,
   ChatInput,
   ChatJobResponse,
+  CloseChannelPostInput,
+  CreateChannelPostInput,
+  CreateChannelPostObjectionInput,
   CreateAcceptanceItemInput,
   CreateAgentInput,
   CreateProjectInput,
   CreateRoomInput,
   HealthStatus,
   NovelProject,
+  PublishChannelPostInput,
   ProjectSnapshot,
   StoryReviewResponse,
   UpdateAcceptanceItemInput,
@@ -75,8 +79,19 @@ export async function deleteProject(projectId: string): Promise<{ project_id: st
   });
 }
 
-export async function fetchProjectSnapshot(projectId: string, roomStage?: string | null): Promise<ProjectSnapshot> {
-  const query = roomStage ? `?room_stage=${encodeURIComponent(roomStage)}` : "";
+export async function fetchProjectSnapshot(
+  projectId: string,
+  roomStage?: string | null,
+  postId?: string | null
+): Promise<ProjectSnapshot> {
+  const params = new URLSearchParams();
+  if (roomStage) {
+    params.set("room_stage", roomStage);
+  }
+  if (postId) {
+    params.set("post_id", postId);
+  }
+  const query = params.size ? `?${params.toString()}` : "";
   const response = await request<{ snapshot: ProjectSnapshot }>(`/api/projects/${projectId}${query}`);
   return response.snapshot;
 }
@@ -132,6 +147,114 @@ export async function createAgent(projectId: string, input: CreateAgentInput): P
     {
       method: "POST",
       body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function createChannelPost(projectId: string, input: CreateChannelPostInput): Promise<ProjectSnapshot> {
+  const response = await request<{ post: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/channel-posts`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        room_stage: input.room_stage,
+        domain: input.domain,
+        title: input.title,
+        proposer_name: input.proposer_name ?? "user",
+        motivation: input.motivation ?? "",
+        impact_scope: input.impact_scope ?? "",
+        alternatives: input.alternatives ?? "",
+        risks: input.risks ?? "",
+        existing_coverage: input.existing_coverage ?? "",
+        status: input.status ?? "proposed",
+      }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function requestChannelPostReview(projectId: string, postId: string, note = ""): Promise<ProjectSnapshot> {
+  const response = await request<{ post: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/channel-posts/${postId}/review-request`,
+    {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function publishChannelPost(
+  projectId: string,
+  postId: string,
+  input: PublishChannelPostInput
+): Promise<ProjectSnapshot> {
+  const response = await request<{ post: unknown; material: unknown; revision: unknown; impacts: unknown[]; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/channel-posts/${postId}/publish`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        material_title: input.material_title,
+        material_content: input.material_content,
+        impacts: input.impacts ?? [],
+      }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function createChannelPostObjection(
+  projectId: string,
+  postId: string,
+  input: CreateChannelPostObjectionInput
+): Promise<ProjectSnapshot> {
+  const response = await request<{ post: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/channel-posts/${postId}/objections`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        proposer_name: input.proposer_name ?? "user",
+        motivation: input.motivation,
+        title: input.title ?? null,
+        impact_scope: input.impact_scope ?? "",
+        alternatives: input.alternatives ?? "",
+        risks: input.risks ?? "",
+        existing_coverage: input.existing_coverage ?? "",
+      }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function closeChannelPost(
+  projectId: string,
+  postId: string,
+  input?: CloseChannelPostInput
+): Promise<ProjectSnapshot> {
+  const response = await request<{ post: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/channel-posts/${postId}/close`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        resolution_note: input?.resolution_note ?? "",
+      }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function resolveMaterialImpact(
+  projectId: string,
+  materialId: string,
+  impactId: string,
+  resolutionNote = ""
+): Promise<ProjectSnapshot> {
+  const response = await request<{ impact: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/public-materials/${materialId}/impacts/${impactId}/resolve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ resolution_note: resolutionNote }),
     }
   );
   return response.snapshot;
