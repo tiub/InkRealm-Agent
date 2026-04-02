@@ -173,6 +173,10 @@ def test_review_and_optimize_processors_capture_owner_governance_signals(tmp_pat
         assert optimized_agent["metadata"][OPTIMIZER_REPORT_SOURCE_METADATA_KEY] == "agent_optimizer_layer"
         prompt_patch = optimized_agent["metadata"][PROMPT_PATCH_METADATA_KEY]
         optimizer_report = optimized_agent["metadata"][OPTIMIZER_REPORT_METADATA_KEY]
+        layer_proposals = optimizer_report["layer_proposals"]
+        project_patch_proposal = next(item for item in layer_proposals if item["layer"] == "project_patch")
+        code_proposal = next(item for item in layer_proposals if item["layer"] == "code")
+        human_proposal = next(item for item in layer_proposals if item["layer"] == "human")
         assert "[Project Prompt Patch]" in prompt_patch
         assert "Active agent optimization rules:" in prompt_patch
         assert "Keep staffing decisions explicit in the room conversation." in prompt_patch
@@ -182,6 +186,11 @@ def test_review_and_optimize_processors_capture_owner_governance_signals(tmp_pat
         assert optimizer_report["recommendations_by_target"]["code"]
         assert optimizer_report["recommendations_by_target"]["human"]
         assert optimizer_report["issue_families"][0]["repeat_count"] >= 2
+        assert optimizer_report["execution_summary"]["executor_type"] == "selective_auto_apply_v1"
+        assert optimizer_report["execution_summary"]["applied_layers"] == ["project_patch"]
+        assert project_patch_proposal["status"] == "applied"
+        assert code_proposal["status"] == "review_required"
+        assert human_proposal["status"] == "review_required"
 
         refreshed_owner = backend.services.agent_registry_service.get_agent(owner.agent_id)
         assert refreshed_owner is not None
@@ -189,5 +198,95 @@ def test_review_and_optimize_processors_capture_owner_governance_signals(tmp_pat
         assert "approve_canon" in resolved_prompt
         assert "[Project Prompt Patch]" in resolved_prompt
         assert "Keep staffing decisions explicit in the room conversation." in resolved_prompt
+    finally:
+        backend.close()
+
+
+def test_optimize_agent_routes_prompt_family_to_base_prompt_review(tmp_path: Path) -> None:
+    backend = AgentWorldBackend(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
+    try:
+        project = backend.create_project(
+            title="Prompt Routing Check",
+            genre="Test",
+            premise="Verify that repeated prompt issues are routed to the base prompt review layer.",
+        )
+        owner = backend.services.agent_registry_service.get_agent_by_name(project.project_id, "world_spirit_agent")
+        assert owner is not None
+
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=74,
+            strengths="Keeps the room active.",
+            weaknesses="The current prompt still blurs role boundaries.",
+            recommendations="Review the system prompt and tighten the stable instruction order.",
+        )
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=70,
+            strengths="Still keeps the room active.",
+            weaknesses="The prompt wording still lets the owner drift across role boundaries.",
+            recommendations="Audit the base prompt instead of only appending more temporary instructions.",
+        )
+
+        optimized = backend.services.agent_evaluation_service.optimize_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+        )
+        assert optimized is not None
+
+        optimizer_report = optimized.metadata[OPTIMIZER_REPORT_METADATA_KEY]
+        base_prompt_proposal = next(
+            item for item in optimizer_report["layer_proposals"] if item["layer"] == "base_prompt_review"
+        )
+        assert base_prompt_proposal["status"] == "review_required"
+        assert base_prompt_proposal["mode"] == "review_required"
+        assert optimizer_report["execution_summary"]["applied_layers"] == ["project_patch"]
+    finally:
+        backend.close()
+
+
+def test_optimize_agent_routes_knowledge_family_to_experience_pack(tmp_path: Path) -> None:
+    backend = AgentWorldBackend(AppConfig.from_data_dir(tmp_path / "agentworld-data"))
+    try:
+        project = backend.create_project(
+            title="Knowledge Routing Check",
+            genre="Test",
+            premise="Verify that repeated methodology gaps are routed to the experience-pack layer.",
+        )
+        owner = backend.services.agent_registry_service.get_agent_by_name(project.project_id, "world_spirit_agent")
+        assert owner is not None
+
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=73,
+            strengths="Keeps the room aligned.",
+            weaknesses="Still lacks a clear methodology checklist for these tasks.",
+            recommendations="Add reusable knowledge and checklist guidance before the next run.",
+        )
+        backend.services.agent_evaluation_service.review_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+            score=69,
+            strengths="Still keeps the room aligned.",
+            weaknesses="The task still misses reusable experience and method prompts.",
+            recommendations="Extract the repeated heuristic into a durable knowledge pack instead of another one-off note.",
+        )
+
+        optimized = backend.services.agent_evaluation_service.optimize_agent(
+            project_id=project.project_id,
+            agent_id=owner.agent_id,
+        )
+        assert optimized is not None
+
+        optimizer_report = optimized.metadata[OPTIMIZER_REPORT_METADATA_KEY]
+        experience_proposal = next(
+            item for item in optimizer_report["layer_proposals"] if item["layer"] == "experience_pack"
+        )
+        assert experience_proposal["status"] == "review_required"
+        assert experience_proposal["mode"] == "review_required"
+        assert optimizer_report["execution_summary"]["applied_layers"] == ["project_patch"]
     finally:
         backend.close()

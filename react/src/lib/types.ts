@@ -179,6 +179,9 @@ export interface AgentProfile {
   prompt_patch?: string | null;
   prompt_patch_source?: string | null;
   prompt_patch_updated_at?: string | null;
+  experience_packs?: AgentExperiencePack[] | null;
+  experience_pack_source?: string | null;
+  experience_pack_updated_at?: string | null;
   optimizer_report?: AgentOptimizerReport | null;
   optimizer_report_source?: string | null;
   optimizer_report_updated_at?: string | null;
@@ -198,6 +201,14 @@ export interface AgentGovernanceSignals {
   relevant_packet_count?: number;
   tool_calls?: Record<string, number>;
   negative_outcomes?: Record<string, number>;
+}
+
+export interface AgentExperiencePack {
+  name: string;
+  title: string;
+  description?: string;
+  content?: string;
+  source?: string;
 }
 
 export interface AgentOptimizerRecommendation {
@@ -228,6 +239,30 @@ export interface AgentOptimizerIssueFamily {
   severity?: string;
   evidence?: AgentOptimizerEvidence[];
   recommendations?: AgentOptimizerRecommendation[];
+}
+
+export interface AgentOptimizerLayerProposal {
+  layer: string;
+  mode?: string;
+  status?: string;
+  summary: string;
+  reason?: string;
+  source_families?: string[];
+  source_family_labels?: string[];
+  recommendation_summaries?: string[];
+  candidate_prompt_lines?: string[];
+  extra_guidance?: string | null;
+  hold_reason?: string;
+  applied_at?: string;
+  applied_artifact?: string;
+}
+
+export interface AgentOptimizerExecutionSummary {
+  executor_type?: string;
+  auto_apply_layers_supported?: string[];
+  applied_layers?: string[];
+  held_layers?: string[];
+  review_required_layers?: string[];
 }
 
 export interface AgentOptimizerReport {
@@ -266,6 +301,8 @@ export interface AgentOptimizerReport {
     code?: AgentOptimizerRecommendation[];
     human?: AgentOptimizerRecommendation[];
   };
+  layer_proposals?: AgentOptimizerLayerProposal[];
+  execution_summary?: AgentOptimizerExecutionSummary;
   selected_prompt_lines?: string[];
   extra_guidance?: string | null;
 }

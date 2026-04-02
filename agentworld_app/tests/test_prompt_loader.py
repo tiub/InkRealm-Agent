@@ -13,6 +13,10 @@ from agentworld_app.app import AgentWorldBackend
 from agentworld_app.config import AppConfig
 from agentworld_app.domain.models import AgentProfile
 from agentworld_app.runtime.agents import resolve_agent_prompt, resolve_agent_runtime_config
+from agentworld_app.runtime.experience_packs import (
+    EXPERIENCE_PACK_REFS_METADATA_KEY,
+    list_available_experience_packs,
+)
 from agentworld_app.runtime.prompt_patches import PROMPT_PATCH_METADATA_KEY
 from agentworld_app.runtime.prompt_loader import configure_prompt_dir_override, load_prompt_text, resolve_builtin_prompt
 
@@ -49,7 +53,7 @@ def _build_profile(
 def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> None:
     explicit_profile = _build_profile(
         name="world_spirit_agent",
-        label="显式提示词",
+        label="Explicit Prompt",
         kind="owner",
         system_prompt="CUSTOM PROMPT",
     )
@@ -57,7 +61,7 @@ def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> N
 
     builtin_profile = _build_profile(
         name="world_spirit_agent",
-        label="世界观主持",
+        label="World Owner",
         kind="owner",
     )
     builtin_prompt = resolve_agent_prompt(builtin_profile)
@@ -68,21 +72,21 @@ def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> N
 
     fallback_owner = _build_profile(
         name="research_owner",
-        label="资料频道主持",
+        label="Research Owner",
         kind="owner",
     )
     owner_prompt = resolve_agent_prompt(fallback_owner)
-    assert "资料频道主持" in owner_prompt
+    assert "Research Owner" in owner_prompt
     assert "create_project_agent" in owner_prompt
     assert "{profile_label}" not in owner_prompt
 
     fallback_specialist = _build_profile(
         name="history_specialist",
-        label="历史顾问",
+        label="History Specialist",
         kind="specialist",
     )
     specialist_prompt = resolve_agent_prompt(fallback_specialist)
-    assert "历史顾问" in specialist_prompt
+    assert "History Specialist" in specialist_prompt
     assert "canon" in specialist_prompt
     assert "artifact" in specialist_prompt
 
@@ -90,7 +94,7 @@ def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> N
 def test_resolve_agent_prompt_appends_project_patch_after_base_prompt() -> None:
     profile = _build_profile(
         name="world_spirit_agent",
-        label="世界观主持",
+        label="World Owner",
         kind="owner",
         metadata={PROMPT_PATCH_METADATA_KEY: "[Project Prompt Patch]\nCall ensure_specialist_agent earlier."},
     )
@@ -101,6 +105,39 @@ def test_resolve_agent_prompt_appends_project_patch_after_base_prompt() -> None:
     assert "[Project Prompt Patch]" in prompt
     assert "Call ensure_specialist_agent earlier." in prompt
     assert prompt.index("approve_canon") < prompt.index("[Project Prompt Patch]")
+
+
+def test_resolve_agent_prompt_includes_experience_packs_before_project_patch() -> None:
+    profile = _build_profile(
+        name="world_spirit_agent",
+        label="World Owner",
+        kind="owner",
+        metadata={
+            EXPERIENCE_PACK_REFS_METADATA_KEY: ["owner_collaboration_first", "structured_methodology_checklist"],
+            PROMPT_PATCH_METADATA_KEY: "[Project Prompt Patch]\nKeep staffing visible.",
+        },
+    )
+
+    prompt = resolve_agent_prompt(profile)
+
+    assert "approve_canon" in prompt
+    assert "[Experience Packs]" in prompt
+    assert "Collaboration First" in prompt
+    assert "Structured Methodology Checklist" in prompt
+    assert "[Project Prompt Patch]" in prompt
+    assert prompt.index("[Experience Packs]") < prompt.index("[Project Prompt Patch]")
+
+
+def test_list_available_experience_packs_exposes_builtin_library() -> None:
+    packs = list_available_experience_packs()
+
+    names = {item["name"] for item in packs}
+    assert "owner_collaboration_first" in names
+    assert "acceptance_evidence_gate" in names
+    assert "structured_methodology_checklist" in names
+    collaboration_pack = next(item for item in packs if item["name"] == "owner_collaboration_first")
+    assert collaboration_pack["title"] == "Collaboration First"
+    assert collaboration_pack["source"] == "builtin"
 
 
 def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Path) -> None:
@@ -142,19 +179,19 @@ def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Pa
     owner_prompt = resolve_agent_prompt(
         _build_profile(
             name="custom_owner",
-            label="自定义房间主持",
+            label="Custom Owner",
             kind="owner",
         )
     )
     specialist_prompt = resolve_agent_prompt(
         _build_profile(
             name="custom_specialist",
-            label="自定义专家",
+            label="Custom Specialist",
             kind="specialist",
         )
     )
-    assert owner_prompt == "Owner fallback :: 自定义房间主持 :: COORDINATION"
-    assert specialist_prompt == "Specialist fallback :: 自定义专家"
+    assert owner_prompt == "Owner fallback :: Custom Owner :: COORDINATION"
+    assert specialist_prompt == "Specialist fallback :: Custom Specialist"
 
 
 def test_load_prompt_text_falls_back_to_builtin_dir_when_override_file_is_missing(tmp_path: Path) -> None:

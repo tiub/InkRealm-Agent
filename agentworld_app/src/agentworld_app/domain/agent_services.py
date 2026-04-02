@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
+from .agent_optimization_execution import AgentOptimizationExecutor
 from .agent_optimizer import IndependentAgentOptimizer
 from .models import AgentEvaluation, AgentProfile, NovelProject
 from .presets import (
@@ -13,17 +14,19 @@ from .presets import (
     scoped_agent_id,
 )
 from ..runtime.agents import resolve_agent_prompt
+from ..runtime.experience_packs import (
+    EXPERIENCE_PACK_REFS_METADATA_KEY,
+    EXPERIENCE_PACK_SOURCE_METADATA_KEY,
+    EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY,
+    extract_experience_pack_refs,
+    resolve_experience_pack_descriptors,
+)
 from ..runtime.optimizer_reports import (
     OPTIMIZER_REPORT_METADATA_KEY,
     OPTIMIZER_REPORT_SOURCE_METADATA_KEY,
     OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY,
 )
-from ..runtime.prompt_loader import load_prompt_text, render_prompt_template
-from ..runtime.prompt_patches import (
-    PROMPT_PATCH_METADATA_KEY,
-    PROMPT_PATCH_SOURCE_METADATA_KEY,
-    PROMPT_PATCH_UPDATED_AT_METADATA_KEY,
-)
+from ..runtime.prompt_loader import load_prompt_text
 from ..storage.repositories import AgentEvaluationRepository, AgentProfileRepository
 
 if TYPE_CHECKING:
@@ -34,78 +37,6 @@ def _merge_score(previous_score: float, new_score: int, evaluation_count: int) -
     if evaluation_count <= 0:
         return float(new_score)
     return round(((previous_score * evaluation_count) + new_score) / (evaluation_count + 1), 2)
-
-
-def _format_governance_signal_lines(governance_signals: Optional[dict]) -> list[str]:
-    if not governance_signals:
-        return []
-
-    lines: list[str] = []
-    target_room_stages = governance_signals.get("target_room_stages") or []
-    if target_room_stages:
-        room_stage_text = ", ".join(str(stage) for stage in target_room_stages if str(stage).strip())
-        if room_stage_text:
-            lines.append(f"Owner rooms: {room_stage_text}")
-
-    tool_calls = governance_signals.get("tool_calls") or {}
-    for tool_name in (
-        "list_project_agents",
-        "ensure_specialist_agent",
-        "create_project_agent",
-        "invite_agent_to_room",
-    ):
-        count = int(tool_calls.get(tool_name) or 0)
-        if count > 0:
-            lines.append(f"{tool_name}: {count}")
-
-    negative_outcomes = governance_signals.get("negative_outcomes") or {}
-    for label, key in (
-        ("review rejections", "review_rejected"),
-        ("blocked stage advances", "stage_advance_blocked"),
-        ("rollback requests received", "rollback_received_total"),
-        ("open rollback requests", "rollback_received_open"),
-    ):
-        count = int(negative_outcomes.get(key) or 0)
-        if count > 0:
-            lines.append(f"{label}: {count}")
-
-    return lines
-
-
-def _build_prompt_patch(
-    latest: AgentEvaluation,
-    *,
-    selected_prompt_lines: list[str],
-    extra_guidance: str = "",
-    governance_signals: Optional[dict] = None,
-) -> str:
-    strength_line = latest.strengths.strip() or "Keep the currently working stable behaviors."
-    agent_guidance_lines = [line.strip() for line in selected_prompt_lines if line and line.strip()]
-    agent_guidance_section = ""
-    if agent_guidance_lines:
-        agent_guidance_section = "Active agent optimization rules:\n"
-        agent_guidance_section += "\n".join(f"- {line}" for line in agent_guidance_lines)
-        agent_guidance_section += "\n"
-
-    signal_lines = _format_governance_signal_lines(governance_signals)
-    governance_section = ""
-    if signal_lines:
-        governance_section = "Observed collaboration governance signals:\n"
-        governance_section += "\n".join(f"- {line}" for line in signal_lines)
-        governance_section += "\n"
-
-    extra_guidance_section = ""
-    normalized_guidance = extra_guidance.strip()
-    if normalized_guidance:
-        extra_guidance_section = f"Extra guidance: {normalized_guidance}\n"
-
-    return render_prompt_template(
-        "project_prompt_patch.md",
-        strengths_line=strength_line,
-        agent_guidance_section=agent_guidance_section,
-        governance_section=governance_section,
-        extra_guidance_section=extra_guidance_section,
-    )
 
 
 class AgentRegistryService:
@@ -252,10 +183,12 @@ class AgentEvaluationService:
         evaluations: AgentEvaluationRepository,
         agents: AgentRegistryService,
         optimizer: Optional[IndependentAgentOptimizer] = None,
+        executor: Optional[AgentOptimizationExecutor] = None,
     ):
         self.evaluations = evaluations
         self.agents = agents
         self.optimizer = optimizer or IndependentAgentOptimizer()
+        self.executor = executor or AgentOptimizationExecutor()
 
     def review_agent(
         self,
@@ -308,6 +241,35 @@ class AgentEvaluationService:
     def list_for_agent(self, project_id: str, agent_id: str, limit: int = 20) -> list[AgentEvaluation]:
         return self.evaluations.list_by_agent(project_id, agent_id, limit=limit)
 
+    def set_experience_packs(
+        self,
+        project_id: str,
+        agent_id: str,
+        *,
+        pack_names: list[str],
+        replace: bool = False,
+        source: str = "manual_curator",
+    ) -> Optional[AgentProfile]:
+        profile = self.agents.get_agent(agent_id)
+        if profile is None or profile.project_id != project_id:
+            return None
+
+        try:
+            validated = [item["name"] for item in resolve_experience_pack_descriptors(pack_names)]
+        except FileNotFoundError as exc:
+            raise ValueError(str(exc)) from exc
+        existing = extract_experience_pack_refs(profile.metadata)
+        merged_refs = validated if replace else list(dict.fromkeys([*existing, *validated]))
+        curated_at = datetime.now().isoformat()
+        return self.agents.update_agent(
+            agent_id,
+            metadata={
+                EXPERIENCE_PACK_REFS_METADATA_KEY: merged_refs,
+                EXPERIENCE_PACK_SOURCE_METADATA_KEY: source.strip() or "manual_curator",
+                EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY: curated_at,
+            },
+        )
+
     def optimize_agent(
         self,
         project_id: str,
@@ -336,25 +298,23 @@ class AgentEvaluationService:
             governance_signals=effective_governance_signals,
             optimized_at=optimized_at,
         )
+        execution = self.executor.execute(
+            latest_evaluation=latest,
+            optimizer_report=optimizer_report,
+            optimized_at=optimized_at,
+            metadata_source=self.optimizer.source_name,
+            extra_guidance=extra_guidance,
+            governance_signals=effective_governance_signals,
+        )
         metadata_updates = {
-            OPTIMIZER_REPORT_METADATA_KEY: optimizer_report,
+            OPTIMIZER_REPORT_METADATA_KEY: execution.report,
             OPTIMIZER_REPORT_UPDATED_AT_METADATA_KEY: optimized_at,
             OPTIMIZER_REPORT_SOURCE_METADATA_KEY: self.optimizer.source_name,
             "optimized_at": optimized_at,
             "optimized_from_evaluation": latest.evaluation_id,
             "optimizer_agent": self.optimizer.source_name,
         }
-        selected_prompt_lines = optimizer_report.get("selected_prompt_lines") or []
-        if isinstance(selected_prompt_lines, list) and (selected_prompt_lines or extra_guidance.strip()):
-            optimization_block = _build_prompt_patch(
-                latest,
-                selected_prompt_lines=[str(line) for line in selected_prompt_lines],
-                extra_guidance=extra_guidance,
-                governance_signals=effective_governance_signals,
-            )
-            metadata_updates[PROMPT_PATCH_METADATA_KEY] = optimization_block
-            metadata_updates[PROMPT_PATCH_UPDATED_AT_METADATA_KEY] = optimized_at
-            metadata_updates[PROMPT_PATCH_SOURCE_METADATA_KEY] = self.optimizer.source_name
+        metadata_updates.update(execution.metadata_updates)
         if effective_governance_signals:
             metadata_updates["last_governance_signals"] = effective_governance_signals
         return self.agents.update_agent(

@@ -43,11 +43,13 @@ import {
   fetchProjectSnapshot,
   generateNextChapter,
   inviteAgentToRoom,
+  listExperiencePacks,
   reorderAcceptanceItems,
   reorderRooms,
   reopenAcceptanceItem,
   restoreAcceptanceItem,
   streamChat,
+  updateAgentExperiencePacks,
   updateAcceptanceItem,
 } from "@/lib/api";
 import {
@@ -60,8 +62,11 @@ import {
 } from "@/lib/rollback-ui";
 import { artifactDisplayName, formatDate } from "@/lib/story";
 import type {
+  AgentExperiencePack,
   AgentGovernanceSignals,
+  AgentOptimizerExecutionSummary,
   AgentOptimizerIssueFamily,
+  AgentOptimizerLayerProposal,
   AgentOptimizerRecommendation,
   AgentOptimizerReport,
   AgentPermissionProfile,
@@ -632,6 +637,78 @@ function normalizeOptimizerIssueFamilies(value: unknown): AgentOptimizerIssueFam
   });
 }
 
+function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+function sameStringList(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function normalizeOptimizerLayerProposals(value: unknown): AgentOptimizerLayerProposal[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.layer !== "string" || typeof item.summary !== "string") {
+      return [];
+    }
+    return [
+      {
+        layer: item.layer,
+        mode: typeof item.mode === "string" ? item.mode : undefined,
+        status: typeof item.status === "string" ? item.status : undefined,
+        summary: item.summary,
+        reason: typeof item.reason === "string" ? item.reason : undefined,
+        source_families: normalizeStringArray(item.source_families),
+        source_family_labels: normalizeStringArray(item.source_family_labels),
+        recommendation_summaries: normalizeStringArray(item.recommendation_summaries),
+        candidate_prompt_lines: normalizeStringArray(item.candidate_prompt_lines),
+        extra_guidance: typeof item.extra_guidance === "string" ? item.extra_guidance : undefined,
+        hold_reason: typeof item.hold_reason === "string" ? item.hold_reason : undefined,
+        applied_at: typeof item.applied_at === "string" ? item.applied_at : undefined,
+        applied_artifact: typeof item.applied_artifact === "string" ? item.applied_artifact : undefined,
+      },
+    ];
+  });
+}
+
+function normalizeOptimizerExecutionSummary(value: unknown): AgentOptimizerExecutionSummary | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  return {
+    executor_type: typeof value.executor_type === "string" ? value.executor_type : undefined,
+    auto_apply_layers_supported: normalizeStringArray(value.auto_apply_layers_supported),
+    applied_layers: normalizeStringArray(value.applied_layers),
+    held_layers: normalizeStringArray(value.held_layers),
+    review_required_layers: normalizeStringArray(value.review_required_layers),
+  };
+}
+
+function normalizeAgentExperiencePacks(value: unknown): AgentExperiencePack[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.title !== "string") {
+      return [];
+    }
+    return [
+      {
+        name: item.name,
+        title: item.title,
+        description: typeof item.description === "string" ? item.description : undefined,
+        content: typeof item.content === "string" ? item.content : undefined,
+        source: typeof item.source === "string" ? item.source : undefined,
+      },
+    ];
+  });
+}
+
 function resolveAgentPromptPatch(agent: AgentProfile | null): {
   text: string | null;
   source: string | null;
@@ -656,6 +733,30 @@ function resolveAgentPromptPatch(agent: AgentProfile | null): {
     updatedAt:
       typeof agent?.prompt_patch_updated_at === "string"
         ? agent.prompt_patch_updated_at
+        : typeof metadataUpdatedAt === "string"
+          ? metadataUpdatedAt
+          : null,
+  };
+}
+
+function resolveAgentExperiencePacks(agent: AgentProfile | null): {
+  packs: AgentExperiencePack[];
+  source: string | null;
+  updatedAt: string | null;
+} {
+  const metadataSource = readAgentMetadataValue(agent, "experience_pack_source");
+  const metadataUpdatedAt = readAgentMetadataValue(agent, "experience_pack_updated_at");
+  return {
+    packs: normalizeAgentExperiencePacks(agent?.experience_packs),
+    source:
+      typeof agent?.experience_pack_source === "string"
+        ? agent.experience_pack_source
+        : typeof metadataSource === "string"
+          ? metadataSource
+          : null,
+    updatedAt:
+      typeof agent?.experience_pack_updated_at === "string"
+        ? agent.experience_pack_updated_at
         : typeof metadataUpdatedAt === "string"
           ? metadataUpdatedAt
           : null,
@@ -695,6 +796,7 @@ function resolveAgentOptimizerReport(agent: AgentProfile | null): {
   const lowScoreSummary = isRecord(rawReport.low_score_summary) ? rawReport.low_score_summary : null;
   const latestEvaluation = isRecord(rawReport.latest_evaluation) ? rawReport.latest_evaluation : null;
   const recommendationTargets = isRecord(rawReport.recommendations_by_target) ? rawReport.recommendations_by_target : null;
+  const executionSummary = normalizeOptimizerExecutionSummary(rawReport.execution_summary);
   return {
     source,
     updatedAt,
@@ -775,6 +877,8 @@ function resolveAgentOptimizerReport(agent: AgentProfile | null): {
         code: normalizeOptimizerRecommendations(recommendationTargets?.code),
         human: normalizeOptimizerRecommendations(recommendationTargets?.human),
       },
+      layer_proposals: normalizeOptimizerLayerProposals(rawReport.layer_proposals),
+      execution_summary: executionSummary,
       selected_prompt_lines: Array.isArray(rawReport.selected_prompt_lines)
         ? rawReport.selected_prompt_lines.filter((item): item is string => typeof item === "string")
         : [],
@@ -820,6 +924,26 @@ const OPTIMIZER_TARGET_LABELS: Record<AgentOptimizerRecommendation["target"], st
   agent: "建议推 Agent 优化",
   code: "建议推代码优化",
   human: "建议推人来优化",
+};
+
+const OPTIMIZER_LAYER_LABELS: Record<string, string> = {
+  project_patch: "项目 Patch",
+  experience_pack: "经验包 / 方法论",
+  base_prompt_review: "基础 Prompt 复核",
+  code: "代码改造",
+  human: "人工处理",
+};
+
+const OPTIMIZER_LAYER_MODE_LABELS: Record<string, string> = {
+  auto_apply: "自动执行候选",
+  review_required: "需要复核",
+};
+
+const OPTIMIZER_LAYER_STATUS_LABELS: Record<string, string> = {
+  applied: "已执行",
+  held: "暂缓",
+  review_required: "待复核",
+  pending: "待处理",
 };
 
 type DetailItem =
@@ -1437,6 +1561,11 @@ const ChannelDiscussion = ({
   const [agentProfileOpen, setAgentProfileOpen] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<AgentProfile | null>(null);
   const [selectedAgentResource, setSelectedAgentResource] = useState<AgentPermissionResource | null>(null);
+  const [availableExperiencePacks, setAvailableExperiencePacks] = useState<AgentExperiencePack[]>([]);
+  const [selectedExperiencePackNames, setSelectedExperiencePackNames] = useState<string[]>([]);
+  const [isExperiencePackLoading, setIsExperiencePackLoading] = useState(false);
+  const [isExperiencePackSaving, setIsExperiencePackSaving] = useState(false);
+  const [experiencePackLoadError, setExperiencePackLoadError] = useState<string | null>(null);
   const [detailDialogOpen, setDetailDialogOpen] = useState(false);
   const [selectedDetail, setSelectedDetail] = useState<DetailItem | null>(null);
   const [acceptanceEditorOpen, setAcceptanceEditorOpen] = useState(false);
@@ -1716,12 +1845,21 @@ const ChannelDiscussion = ({
   const selectedAgentPromptPatch = selectedAgent
     ? resolveAgentPromptPatch(selectedAgent)
     : { text: null, source: null, updatedAt: null };
+  const selectedAgentExperience = selectedAgent
+    ? resolveAgentExperiencePacks(selectedAgent)
+    : { packs: [], source: null, updatedAt: null };
+  const selectedAgentExperienceNames = selectedAgentExperience.packs.map((pack) => pack.name);
+  const hasPendingExperiencePackChanges = !sameStringList(
+    selectedExperiencePackNames,
+    selectedAgentExperienceNames
+  );
   const selectedAgentOptimizer = selectedAgent
     ? resolveAgentOptimizerReport(selectedAgent)
     : { report: null, source: null, updatedAt: null };
   const selectedAgentOptimizerAgentItems = selectedAgentOptimizer.report?.recommendations_by_target?.agent ?? [];
   const selectedAgentOptimizerCodeItems = selectedAgentOptimizer.report?.recommendations_by_target?.code ?? [];
   const selectedAgentOptimizerHumanItems = selectedAgentOptimizer.report?.recommendations_by_target?.human ?? [];
+  const selectedAgentOptimizerLayerProposals = selectedAgentOptimizer.report?.layer_proposals ?? [];
   const selectedAgentOptimizerIssueFamilies = selectedAgentOptimizer.report?.issue_families ?? [];
   const selectedAgentGovernanceSignals = selectedAgent ? resolveAgentGovernanceSignals(selectedAgent) : null;
   const selectedAgentGovernanceUpdatedAt =
@@ -1860,6 +1998,21 @@ const ChannelDiscussion = ({
 
   useEffect(() => {
     if (!agentProfileOpen || !selectedAgent) {
+      return;
+    }
+    const nextSelectedAgent =
+      incomingSnapshot.room_members.find((agent) => agent.agent_id === selectedAgent.agent_id) ?? null;
+    if (!nextSelectedAgent) {
+      setSelectedAgent(null);
+      return;
+    }
+    if (nextSelectedAgent !== selectedAgent) {
+      setSelectedAgent(nextSelectedAgent);
+    }
+  }, [agentProfileOpen, incomingSnapshot.room_members, selectedAgent]);
+
+  useEffect(() => {
+    if (!agentProfileOpen || !selectedAgent) {
       setSelectedAgentResource(null);
       return;
     }
@@ -1871,6 +2024,48 @@ const ChannelDiscussion = ({
       }
       return allResources.find((resource) => resource.supports_detail) ?? allResources[0] ?? null;
     });
+  }, [agentProfileOpen, selectedAgent]);
+
+  useEffect(() => {
+    if (!agentProfileOpen || !selectedAgent) {
+      setSelectedExperiencePackNames([]);
+      return;
+    }
+    setSelectedExperiencePackNames(resolveAgentExperiencePacks(selectedAgent).packs.map((pack) => pack.name));
+  }, [agentProfileOpen, selectedAgent]);
+
+  useEffect(() => {
+    if (!agentProfileOpen || !selectedAgent) {
+      setAvailableExperiencePacks([]);
+      setExperiencePackLoadError(null);
+      setIsExperiencePackLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setIsExperiencePackLoading(true);
+    setExperiencePackLoadError(null);
+    void (async () => {
+      try {
+        const packs = await listExperiencePacks();
+        if (cancelled) {
+          return;
+        }
+        setAvailableExperiencePacks(Array.isArray(packs) ? packs : []);
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        setAvailableExperiencePacks([]);
+        setExperiencePackLoadError(error instanceof Error ? error.message : "加载经验包失败。");
+      } finally {
+        if (!cancelled) {
+          setIsExperiencePackLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [agentProfileOpen, selectedAgent]);
 
   const feed = useMemo<FeedItem[]>(() => {
@@ -2199,6 +2394,32 @@ const ChannelDiscussion = ({
   function handleOpenAgentProfile(agent: AgentProfile) {
     setSelectedAgent(agent);
     setAgentProfileOpen(true);
+  }
+
+  function handleToggleExperiencePack(packName: string) {
+    setSelectedExperiencePackNames((current) =>
+      current.includes(packName) ? current.filter((item) => item !== packName) : [...current, packName]
+    );
+  }
+
+  async function handleSaveExperiencePacks() {
+    if (!selectedAgent) {
+      return;
+    }
+    setIsExperiencePackSaving(true);
+    try {
+      const nextSnapshot = await updateAgentExperiencePacks(projectId, selectedAgent.agent_id, {
+        packNames: selectedExperiencePackNames,
+        replace: true,
+        source: "manual_curator",
+      });
+      onSnapshotChange(nextSnapshot);
+      toast.success(selectedExperiencePackNames.length ? "经验包已更新。" : "经验包已清空。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存经验包失败。");
+    } finally {
+      setIsExperiencePackSaving(false);
+    }
   }
 
   function renderPermissionResourceCard(resource: AgentPermissionResource, tone: "read" | "write") {
@@ -4444,6 +4665,130 @@ const ChannelDiscussion = ({
                     </div>
                   </div>
 
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">经验包 / 方法论</div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentExperience.source ? (
+                          <Badge variant="outline">{selectedAgentExperience.source}</Badge>
+                        ) : null}
+                        {selectedAgentExperience.updatedAt ? (
+                          <Badge variant="outline">{formatDate(selectedAgentExperience.updatedAt)}</Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="mt-3 rounded-2xl border border-dashed border-border bg-white p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-sm font-medium text-foreground">人工挂载</div>
+                          <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                            选择需要启用的经验包。保存时会覆盖当前挂载集合，便于后续人工策展和治理。
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {hasPendingExperiencePackChanges ? <Badge variant="outline">未保存选择</Badge> : null}
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="h-8 rounded-full px-3 text-xs"
+                            disabled={!selectedExperiencePackNames.length || isExperiencePackSaving}
+                            onClick={() => setSelectedExperiencePackNames([])}
+                          >
+                            清空
+                          </Button>
+                          <Button
+                            type="button"
+                            className="h-8 rounded-full px-3 text-xs"
+                            disabled={
+                              isExperiencePackLoading ||
+                              isExperiencePackSaving ||
+                              !selectedAgent ||
+                              !hasPendingExperiencePackChanges
+                            }
+                            onClick={() => {
+                              void handleSaveExperiencePacks();
+                            }}
+                          >
+                            {isExperiencePackSaving ? "保存中..." : "保存到 Agent"}
+                          </Button>
+                        </div>
+                      </div>
+                      {isExperiencePackLoading ? (
+                        <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                          正在加载可用经验包...
+                        </div>
+                      ) : experiencePackLoadError ? (
+                        <div className="mt-3 rounded-2xl border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm leading-6 text-destructive">
+                          {experiencePackLoadError}
+                        </div>
+                      ) : availableExperiencePacks.length ? (
+                        <div className="mt-3 grid gap-2 md:grid-cols-2">
+                          {availableExperiencePacks.map((pack) => {
+                            const isSelected = selectedExperiencePackNames.includes(pack.name);
+                            return (
+                              <button
+                                key={pack.name}
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => handleToggleExperiencePack(pack.name)}
+                                className={cn(
+                                  "rounded-2xl border px-3 py-3 text-left transition",
+                                  isSelected
+                                    ? "border-primary bg-primary/5 shadow-sm"
+                                    : "border-border bg-accent/10 hover:border-primary/35"
+                                )}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-medium text-foreground">{pack.title}</div>
+                                    <div className="mt-1 text-[11px] leading-5 text-muted-foreground">{pack.name}</div>
+                                  </div>
+                                  <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+                                    <Badge variant="outline">{isSelected ? "已启用" : "可启用"}</Badge>
+                                    {pack.source ? <Badge variant="outline">{pack.source}</Badge> : null}
+                                  </div>
+                                </div>
+                                {pack.description ? (
+                                  <div className="mt-2 text-xs leading-5 text-muted-foreground">{pack.description}</div>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                          当前运行时还没有可用经验包。
+                        </div>
+                      )}
+                    </div>
+                    {selectedAgentExperience.packs.length ? (
+                      <div className="mt-3 space-y-3">
+                        <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">当前生效内容</div>
+                        {selectedAgentExperience.packs.map((pack) => (
+                          <div key={pack.name} className="rounded-2xl border border-border bg-accent/15 p-3">
+                            <div className="flex flex-wrap gap-2">
+                              <Badge variant="outline">{pack.title}</Badge>
+                              <Badge variant="outline">{pack.name}</Badge>
+                              {pack.source ? <Badge variant="outline">{pack.source}</Badge> : null}
+                            </div>
+                            {pack.description ? (
+                              <div className="mt-2 text-sm leading-6 text-muted-foreground">{pack.description}</div>
+                            ) : null}
+                            {pack.content?.trim() ? (
+                              <div className="mt-2 max-h-[18vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-white p-3 text-sm leading-6 text-foreground">
+                                {pack.content}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-4 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                        当前还没有启用经验包。后续这层适合承载可复用的方法论、checklist 和 few-shot 经验。
+                      </div>
+                    )}
+                  </div>
+
                   <div className="grid gap-4 md:grid-cols-2">
                     <div className="rounded-[22px] border border-border bg-white p-4">
                       <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">可访问资料</div>
@@ -4524,6 +4869,68 @@ const ChannelDiscussion = ({
                             {selectedAgentOptimizer.report.hold_reason}
                           </div>
                         ) : null}
+
+                        <div className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                          <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                            建议改动层级
+                          </div>
+                          {selectedAgentOptimizerLayerProposals.length ? (
+                            <div className="space-y-2">
+                              {selectedAgentOptimizerLayerProposals.map((proposal, index) => (
+                                <div
+                                  key={`${proposal.layer}-${index}`}
+                                  className="rounded-2xl border border-border bg-white px-3 py-3"
+                                >
+                                  <div className="flex flex-wrap gap-2">
+                                    <Badge variant="outline">
+                                      {OPTIMIZER_LAYER_LABELS[proposal.layer] ?? proposal.layer}
+                                    </Badge>
+                                    {proposal.status ? (
+                                      <Badge variant="outline">
+                                        {OPTIMIZER_LAYER_STATUS_LABELS[proposal.status] ?? proposal.status}
+                                      </Badge>
+                                    ) : null}
+                                    {proposal.mode ? (
+                                      <Badge variant="outline">
+                                        {OPTIMIZER_LAYER_MODE_LABELS[proposal.mode] ?? proposal.mode}
+                                      </Badge>
+                                    ) : null}
+                                    {proposal.applied_at ? (
+                                      <Badge variant="outline">{formatDate(proposal.applied_at)}</Badge>
+                                    ) : null}
+                                  </div>
+                                  <div className="mt-2 text-sm leading-6 text-foreground">{proposal.summary}</div>
+                                  {proposal.reason ? (
+                                    <div className="mt-2 text-xs leading-5 text-muted-foreground">{proposal.reason}</div>
+                                  ) : null}
+                                  {proposal.hold_reason ? (
+                                    <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                                      {proposal.hold_reason}
+                                    </div>
+                                  ) : null}
+                                  {proposal.source_family_labels?.length ? (
+                                    <div className="mt-2 flex flex-wrap gap-2">
+                                      {proposal.source_family_labels.map((label) => (
+                                        <Badge key={label} variant="outline">
+                                          {label}
+                                        </Badge>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                  {proposal.recommendation_summaries?.length ? (
+                                    <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+                                      {proposal.recommendation_summaries.map((summary) => (
+                                        <div key={summary}>- {summary}</div>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">当前还没有明确的层级路由建议。</span>
+                          )}
+                        </div>
 
                         {([
                           ["agent", selectedAgentOptimizerAgentItems],

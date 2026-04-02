@@ -43,6 +43,12 @@ class OptimizeAgentRequest(BaseModel):
     extra_guidance: str = Field(default="", max_length=4000)
 
 
+class UpdateAgentExperiencePacksRequest(BaseModel):
+    pack_names: list[str] = Field(default_factory=list)
+    replace: bool = False
+    source: str = Field(default="manual_curator", max_length=120)
+
+
 class AutoRunRequest(BaseModel):
     max_steps: int = Field(default=4, ge=1, le=12)
     stop_stage: str = Field(default="draft_available", max_length=120)

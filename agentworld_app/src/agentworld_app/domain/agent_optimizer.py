@@ -390,6 +390,169 @@ class IndependentAgentOptimizer:
                 break
         return selected
 
+    def _recommendation_summaries(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        limit: int = 3,
+    ) -> list[str]:
+        summaries: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            summary = _clean_text(str(item.get("summary") or ""))
+            summary_key = _compact_key(summary)
+            if not summary_key or summary_key in seen:
+                continue
+            summaries.append(summary)
+            seen.add(summary_key)
+            if len(summaries) >= limit:
+                break
+        return summaries
+
+    def _recommendation_family_names(
+        self,
+        items: Sequence[dict[str, Any]],
+        family_payloads: dict[str, dict[str, Any]],
+        *,
+        known_only: bool = False,
+    ) -> list[str]:
+        families = [
+            family
+            for family in dict.fromkeys(
+                str(item.get("family") or "").strip()
+                for item in items
+                if str(item.get("family") or "").strip()
+            )
+        ]
+        if known_only:
+            families = [family for family in families if family in family_payloads]
+        return families
+
+    def _layer_proposals(
+        self,
+        *,
+        promoted_families: Sequence[dict[str, Any]],
+        recommendations_by_target: dict[str, list[dict[str, Any]]],
+        selected_prompt_lines: Sequence[str],
+        extra_guidance: str,
+        hold_reason: str | None,
+    ) -> list[dict[str, Any]]:
+        proposals: list[dict[str, Any]] = []
+        normalized_guidance = _clean_text(extra_guidance)
+        family_payloads = {
+            str(item.get("family")): item
+            for item in promoted_families
+            if isinstance(item, dict) and _clean_text(str(item.get("family") or ""))
+        }
+
+        agent_items = recommendations_by_target.get("agent", [])
+        agent_family_names = self._recommendation_family_names(agent_items, family_payloads, known_only=True)
+        if agent_items or list(selected_prompt_lines) or normalized_guidance:
+            proposal_summary = "Promote repeated agent-level rules into the project prompt patch."
+            if normalized_guidance and not selected_prompt_lines:
+                proposal_summary = "Apply the explicit extra guidance through the project prompt patch."
+            elif not selected_prompt_lines and not normalized_guidance:
+                proposal_summary = "Project prompt patch stays the closest execution layer, but no new rule passed dedupe."
+            proposals.append(
+                {
+                    "layer": "project_patch",
+                    "mode": "auto_apply",
+                    "summary": proposal_summary,
+                    "reason": hold_reason or "Project-local fixes can still be auto-applied at the prompt-patch layer.",
+                    "source_families": agent_family_names,
+                    "source_family_labels": [
+                        str(family_payloads[family].get("label") or family) for family in agent_family_names
+                    ],
+                    "recommendation_summaries": self._recommendation_summaries(agent_items),
+                    "candidate_prompt_lines": [str(line).strip() for line in selected_prompt_lines if str(line).strip()],
+                    "extra_guidance": normalized_guidance or None,
+                }
+            )
+
+        knowledge_families = [
+            item for item in promoted_families if isinstance(item, dict) and str(item.get("family")) == "knowledge"
+        ]
+        if knowledge_families:
+            proposals.append(
+                {
+                    "layer": "experience_pack",
+                    "mode": "review_required",
+                    "summary": "Repeated knowledge or methodology gaps should be extracted into a reusable experience pack.",
+                    "reason": "This issue family points to missing reusable heuristics, checklists, or few-shot guidance.",
+                    "source_families": ["knowledge"],
+                    "source_family_labels": [str(item.get("label") or "knowledge") for item in knowledge_families],
+                    "recommendation_summaries": self._recommendation_summaries(
+                        [
+                            item
+                            for target_items in recommendations_by_target.values()
+                            for item in target_items
+                            if str(item.get("family") or "") == "knowledge"
+                        ]
+                    ),
+                }
+            )
+
+        prompt_families = [
+            item for item in promoted_families if isinstance(item, dict) and str(item.get("family")) == "prompt"
+        ]
+        if prompt_families:
+            proposals.append(
+                {
+                    "layer": "base_prompt_review",
+                    "mode": "review_required",
+                    "summary": "Repeated prompt-stability issues should be reviewed in the file-based base prompt.",
+                    "reason": "Role-wide instruction drift should be fixed in the curated base prompt, not only by project patches.",
+                    "source_families": ["prompt"],
+                    "source_family_labels": [str(item.get("label") or "prompt") for item in prompt_families],
+                    "recommendation_summaries": self._recommendation_summaries(
+                        [
+                            item
+                            for target_items in recommendations_by_target.values()
+                            for item in target_items
+                            if str(item.get("family") or "") == "prompt"
+                        ]
+                    ),
+                }
+            )
+
+        code_items = recommendations_by_target.get("code", [])
+        if code_items:
+            code_family_names = self._recommendation_family_names(code_items, family_payloads)
+            known_code_family_names = [family for family in code_family_names if family in family_payloads]
+            proposals.append(
+                {
+                    "layer": "code",
+                    "mode": "review_required",
+                    "summary": "Repeated low-score findings suggest a runtime or product-code follow-up.",
+                    "reason": "Some gaps are better fixed through runtime checks, tooling, or workflow changes than prompt edits.",
+                    "source_families": code_family_names,
+                    "source_family_labels": [
+                        str(family_payloads[family].get("label") or family) for family in known_code_family_names
+                    ],
+                    "recommendation_summaries": self._recommendation_summaries(code_items),
+                }
+            )
+
+        human_items = recommendations_by_target.get("human", [])
+        if human_items:
+            human_family_names = self._recommendation_family_names(human_items, family_payloads)
+            known_human_family_names = [family for family in human_family_names if family in family_payloads]
+            proposals.append(
+                {
+                    "layer": "human",
+                    "mode": "review_required",
+                    "summary": "Some repeated issues still require manual curation or product-level judgment.",
+                    "reason": "Human review is still the safest place for cross-role policy, prompt curation, and product tradeoffs.",
+                    "source_families": human_family_names,
+                    "source_family_labels": [
+                        str(family_payloads[family].get("label") or family) for family in known_human_family_names
+                    ],
+                    "recommendation_summaries": self._recommendation_summaries(human_items),
+                }
+            )
+
+        return proposals
+
     def build_plan(
         self,
         *,
@@ -432,6 +595,13 @@ class IndependentAgentOptimizer:
             hold_reason = "No repeated low-score issue families have reached the promotion threshold yet."
         elif not selected_prompt_lines and not _clean_text(extra_guidance):
             hold_reason = "Repeated low-score families were detected, but no new agent-level rule exceeded the dedupe threshold."
+        layer_proposals = self._layer_proposals(
+            promoted_families=promoted_families,
+            recommendations_by_target=recommendations_by_target,
+            selected_prompt_lines=selected_prompt_lines,
+            extra_guidance=extra_guidance,
+            hold_reason=hold_reason,
+        )
 
         latest_evaluation = evaluations[0] if evaluations else None
         prompt_patch_status = "updated" if selected_prompt_lines or _clean_text(extra_guidance) else "held"
@@ -477,6 +647,7 @@ class IndependentAgentOptimizer:
             else None,
             "issue_families": promoted_families,
             "recommendations_by_target": recommendations_by_target,
+            "layer_proposals": layer_proposals,
             "selected_prompt_lines": selected_prompt_lines,
             "extra_guidance": _clean_text(extra_guidance) or None,
             "governance_snapshot": normalized_governance or None,

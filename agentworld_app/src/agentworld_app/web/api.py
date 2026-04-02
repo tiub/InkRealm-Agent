@@ -24,6 +24,7 @@ from .schemas import (
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
     ResolveRollbackRequest,
+    UpdateAgentExperiencePacksRequest,
     UpdateAcceptanceItemRequest,
 )
 from .studio import AgentWorldStudio
@@ -128,6 +129,28 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return studio(request).optimize_agent(project_id, agent_id, extra_guidance=payload.extra_guidance)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/runtime/experience-packs")
+    async def list_runtime_experience_packs(request: Request) -> dict:
+        return {"experience_packs": studio(request).list_experience_packs()}
+
+    @app.post("/api/projects/{project_id}/agents/{agent_id}/experience-packs")
+    async def update_project_agent_experience_packs(
+        request: Request,
+        project_id: str,
+        agent_id: str,
+        payload: UpdateAgentExperiencePacksRequest,
+    ) -> dict:
+        try:
+            return studio(request).update_agent_experience_packs(
+                project_id=project_id,
+                agent_id=agent_id,
+                pack_names=payload.pack_names,
+                replace=payload.replace,
+                source=payload.source,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/agents")
     async def create_project_agent(request: Request, project_id: str, payload: CreateAgentRequest) -> dict:

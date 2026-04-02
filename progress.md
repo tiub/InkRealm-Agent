@@ -484,3 +484,55 @@
 ### Notes
 - The visibility slice intentionally reuses the already stored agent metadata rather than introducing a new API family.
 - Vite still reports the existing large-chunk warning on build; this remains a maintenance/perf follow-up, not a correctness blocker.
+
+## 2026-04-02 Stage 5 Slice: Proposal / Executor Split
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/domain/agent_optimization_execution.py` so prompt-patch rendering and selective auto-apply logic are no longer embedded directly inside `AgentEvaluationService`.
+- Updated `agentworld_app/src/agentworld_app/domain/agent_services.py` so `optimize_agent()` now runs an optimizer pass first and an executor pass second.
+- Extended `agentworld_app/src/agentworld_app/domain/agent_optimizer.py` so the report now emits `layer_proposals` for `project_patch`, `experience_pack`, `base_prompt_review`, `code`, and `human`.
+- Kept automatic execution limited to `project_patch`; the other layers are now persisted as `review_required` proposals instead of being mixed into auto prompt changes.
+- Extended the Agent detail optimizer panel in `react/src/components/ChannelDiscussion.tsx` to display the proposed change layers plus execution status.
+- Updated regression coverage in:
+- `agentworld_app/tests/test_agent_optimization.py`
+- `agentworld_app/tests/test_api.py`
+- `react/src/components/ChannelDiscussion.rollback.test.tsx`
+
+### Verification
+- `python -m pytest agentworld_app/tests/test_agent_optimization.py -q` -> `3 passed`
+- `python -m pytest agentworld_app/tests/test_api.py -k "prompt_patch and governance" -q` -> `1 passed`
+- `python -m pytest agentworld_app/tests -q` -> `49 passed`
+- `npm run test -- ChannelDiscussion.rollback.test.tsx` in `d:\V2\react` -> `3 passed`
+- `npm run test` in `d:\V2\react` -> `8 passed`
+- `npm run build` in `d:\V2\react` -> success, generated `index-CYkqbS4G.js`
+
+### Notes
+- This slice intentionally stops short of auto-writing `experience_pack` or `base_prompt` assets.
+- The new report structure now makes it explicit that diagnosis can point to a higher layer even when only the project patch is safe to auto-apply today.
+
+## 2026-04-02 Stage 5 Slice: Experience Pack Runtime Layer And Manual Curation
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/runtime/experience_packs.py` plus file-based pack assets under `agentworld_app/src/agentworld_app/runtime/prompts/experience/`.
+- Added `agentworld_app/src/agentworld_app/runtime/prompts/experience_layer.md` and wired prompt resolution so the merged prompt order is now `base -> experience -> project patch`.
+- Added backend service / API support for listing available packs and manually applying them to an agent.
+- Extended snapshot serialization so Agent detail payloads now include `experience_packs`, `experience_pack_source`, and `experience_pack_updated_at`.
+- Extended `react/src/components/ChannelDiscussion.tsx` with:
+- active experience-pack visibility
+- manual curation controls to list, select, clear, and save packs
+- dialog-state sync so the selected agent refreshes from the newest snapshot after save
+- Added frontend API helpers in `react/src/lib/api.ts`.
+- Fixed the existing rendered regression fixture so `experience_packs` fields are preserved in `createAgentMember(...)`.
+- Added a new rendered interaction test covering manual experience-pack curation from Agent detail.
+
+### Verification
+- `npm run test -- ChannelDiscussion.rollback.test.tsx` in `d:\V2\react` -> `4 passed`
+- `python -m pytest agentworld_app/tests -q` -> `52 passed`
+- `npm run test` in `d:\V2\react` -> `9 passed`
+- `npm run lint` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success
+
+### Notes
+- This slice keeps `experience_pack` authoring file-based and outside Python prompt strings, matching the current prompt-management direction.
+- The current apply path is intentionally manual-first from the UI/API; optimizer proposals still stop at "suggest this layer" rather than auto-writing pack content.
+- Vite still reports the existing large-chunk warning on build. It remains a performance follow-up, not a correctness blocker.

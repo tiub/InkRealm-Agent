@@ -2,9 +2,10 @@
 
 import "@/test/setup";
 
+import { listExperiencePacks, updateAgentExperiencePacks } from "@/lib/api";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   AcceptanceItem,
@@ -27,11 +28,13 @@ vi.mock("@/lib/api", () => ({
   fetchProjectSnapshot: vi.fn(),
   generateNextChapter: vi.fn(),
   inviteAgentToRoom: vi.fn(),
+  listExperiencePacks: vi.fn(async () => []),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
   reopenAcceptanceItem: vi.fn(),
   restoreAcceptanceItem: vi.fn(),
   streamChat: vi.fn(),
+  updateAgentExperiencePacks: vi.fn(),
   updateAcceptanceItem: vi.fn(),
 }));
 
@@ -187,6 +190,9 @@ function createAgentMember(
     prompt_patch: overrides.prompt_patch ?? null,
     prompt_patch_source: overrides.prompt_patch_source ?? null,
     prompt_patch_updated_at: overrides.prompt_patch_updated_at ?? null,
+    experience_packs: overrides.experience_packs ?? null,
+    experience_pack_source: overrides.experience_pack_source ?? null,
+    experience_pack_updated_at: overrides.experience_pack_updated_at ?? null,
     optimizer_report: overrides.optimizer_report ?? null,
     optimizer_report_source: overrides.optimizer_report_source ?? null,
     optimizer_report_updated_at: overrides.optimizer_report_updated_at ?? null,
@@ -351,6 +357,11 @@ function createSnapshot(options?: {
 }
 
 describe("ChannelDiscussion rollback interactions", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listExperiencePacks).mockResolvedValue([]);
+  });
+
   it("opens rollback detail dialog from an active rollback card and can jump to the repair room", async () => {
     const user = userEvent.setup();
     const onActivateRoom = vi.fn().mockResolvedValue(undefined);
@@ -452,11 +463,28 @@ describe("ChannelDiscussion rollback interactions", () => {
                 "[Project Prompt Patch]\nApply these project-specific adjustments.\nExtra guidance: Keep staffing decisions visible in the room.",
               prompt_patch_source: "agent_optimizer_agent",
               prompt_patch_updated_at: "2026-04-01T10:40:00Z",
+              experience_pack_source: "manual_curator",
+              experience_pack_updated_at: "2026-04-01T10:41:00Z",
+              experience_packs: [
+                {
+                  name: "owner_collaboration_first",
+                  title: "Collaboration First",
+                  description: "Check existing collaborators before answering alone on multi-domain work.",
+                  content:
+                    "# Collaboration First\n\nWhen a task crosses multiple domains, check existing collaborators before answering alone.",
+                  source: "active",
+                },
+              ],
               optimizer_report_source: "agent_optimizer_layer",
               optimizer_report_updated_at: "2026-04-01T10:42:00Z",
               optimizer_report: {
                 optimizer_type: "independent_rule_layer_v1",
                 prompt_patch_status: "updated",
+                execution_summary: {
+                  executor_type: "selective_auto_apply_v1",
+                  applied_layers: ["project_patch"],
+                  review_required_layers: ["code", "human"],
+                },
                 low_score_summary: {
                   low_score_count: 3,
                   repeated_family_count: 2,
@@ -499,6 +527,27 @@ describe("ChannelDiscussion rollback interactions", () => {
                     },
                   ],
                 },
+                layer_proposals: [
+                  {
+                    layer: "project_patch",
+                    mode: "auto_apply",
+                    status: "applied",
+                    summary: "Promote repeated agent-level rules into the project prompt patch.",
+                    reason: "Project-local fixes can still be auto-applied at the prompt-patch layer.",
+                    source_family_labels: ["协作触发与补位判断"],
+                    recommendation_summaries: ["在多领域任务前先检查现有协作者，并说明是否需要补位。"],
+                    applied_at: "2026-04-01T10:42:00Z",
+                  },
+                  {
+                    layer: "code",
+                    mode: "review_required",
+                    status: "review_required",
+                    summary: "Repeated low-score findings suggest a runtime or product-code follow-up.",
+                    reason: "Some gaps are better fixed through runtime checks, tooling, or workflow changes than prompt edits.",
+                    source_family_labels: ["协作触发与补位判断"],
+                    recommendation_summaries: ["补充 silent collaboration skip 检测。"],
+                  },
+                ],
                 issue_families: [
                   {
                     family: "collaboration",
@@ -621,10 +670,16 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(within(dialog).getByText("你是统筹导演，先做协作判断，再安排写作执行。")).toBeTruthy();
     expect(within(dialog).getByText("项目优化补丁")).toBeTruthy();
     expect(within(dialog).getByText(/Keep staffing decisions visible in the room/)).toBeTruthy();
+    expect(within(dialog).getByText("经验包 / 方法论")).toBeTruthy();
+    expect(within(dialog).getByText("Collaboration First")).toBeTruthy();
     expect(within(dialog).getByText("独立优化层报告")).toBeTruthy();
     expect(within(dialog).getByText("agent_optimizer_layer")).toBeTruthy();
+    expect(within(dialog).getByText("建议改动层级")).toBeTruthy();
+    expect(within(dialog).getByText("项目 Patch")).toBeTruthy();
+    expect(within(dialog).getByText("已执行")).toBeTruthy();
+    expect(within(dialog).getByText("代码改造")).toBeTruthy();
     expect(within(dialog).getByText("建议推代码优化")).toBeTruthy();
-    expect(within(dialog).getByText(/silent collaboration skip/)).toBeTruthy();
+    expect(within(dialog).getAllByText(/silent collaboration skip/).length).toBeGreaterThan(0);
     expect(within(dialog).getByText("重复低分问题族")).toBeTruthy();
     expect(within(dialog).getByText("协作治理信号")).toBeTruthy();
     expect(within(dialog).getByText("补专用协作者 2")).toBeTruthy();
@@ -644,5 +699,99 @@ describe("ChannelDiscussion rollback interactions", () => {
     });
     expect(within(dialog).getByText("产物总数 1")).toBeTruthy();
     expect(within(dialog).queryByText("帝国铁律")).toBeNull();
+  });
+
+  it("allows manually curating experience packs from agent detail", async () => {
+    const user = userEvent.setup();
+    const onSnapshotChange = vi.fn();
+    const updatedSnapshot = createSnapshot({
+      rollbackRequests: [],
+      rollbackSummary: {
+        total: 0,
+        open_total: 0,
+        open_hard: 0,
+        open_soft: 0,
+        blocking_room_stages: [],
+        blocking_target_room_stage: null,
+      },
+      roomMembers: [
+        createAgentMember({
+          experience_pack_source: "manual_curator",
+          experience_pack_updated_at: "2026-04-01T11:00:00Z",
+          experience_packs: [
+            {
+              name: "acceptance_evidence_gate",
+              title: "Acceptance Evidence Gate",
+              description: "Require concrete acceptance evidence before calling work done.",
+              content:
+                "# Acceptance Evidence Gate\n\nBefore completion, cite the concrete artifact, review signal, or checklist result that proves the work passed.",
+              source: "active",
+            },
+          ],
+        }),
+      ],
+    });
+
+    vi.mocked(listExperiencePacks).mockResolvedValue([
+      {
+        name: "acceptance_evidence_gate",
+        title: "Acceptance Evidence Gate",
+        description: "Require concrete acceptance evidence before calling work done.",
+        content:
+          "# Acceptance Evidence Gate\n\nBefore completion, cite the concrete artifact, review signal, or checklist result that proves the work passed.",
+        source: "builtin",
+      },
+    ]);
+    vi.mocked(updateAgentExperiencePacks).mockResolvedValue(updatedSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          rollbackRequests: [],
+          rollbackSummary: {
+            total: 0,
+            open_total: 0,
+            open_hard: 0,
+            open_soft: 0,
+            blocking_room_stages: [],
+            blocking_target_room_stage: null,
+          },
+          roomMembers: [createAgentMember()],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Agent" }));
+
+    const ownerSection = screen
+      .getAllByText("频道主")
+      .at(-1)
+      ?.closest("div")
+      ?.parentElement?.parentElement;
+    expect(ownerSection).toBeTruthy();
+
+    const ownerButton = ownerSection?.querySelector("button");
+    expect(ownerButton).toBeTruthy();
+
+    await user.click(ownerButton as HTMLElement);
+
+    const dialog = await screen.findByRole("dialog");
+    const packButton = await within(dialog).findByRole("button", { name: /Acceptance Evidence Gate/i });
+    await user.click(packButton);
+    await user.click(within(dialog).getByRole("button", { name: "保存到 Agent" }));
+
+    await waitFor(() => {
+      expect(updateAgentExperiencePacks).toHaveBeenCalledWith("project-1", "agent-owner", {
+        packNames: ["acceptance_evidence_gate"],
+        replace: true,
+        source: "manual_curator",
+      });
+    });
+    expect(onSnapshotChange).toHaveBeenCalledWith(updatedSnapshot);
   });
 });

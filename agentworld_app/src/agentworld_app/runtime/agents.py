@@ -17,6 +17,7 @@ from agentflow import (
 )
 
 from ..domain.models import AgentProfile
+from .experience_packs import extract_experience_pack_refs, render_experience_pack_layer
 from .prompt_patches import compose_prompt, extract_prompt_patch
 from .prompt_loader import (
     configure_prompt_dir_override,
@@ -387,7 +388,11 @@ def resolve_agent_prompt(profile: AgentProfile) -> str:
             base_prompt = resolve_registered_owner_prompt(profile.label)
         else:
             base_prompt = resolve_registered_specialist_prompt(profile.label)
-    return compose_prompt(base_prompt, extract_prompt_patch(profile.metadata))
+    prompt_with_experience = compose_prompt(
+        base_prompt,
+        render_experience_pack_layer(extract_experience_pack_refs(profile.metadata)),
+    )
+    return compose_prompt(prompt_with_experience, extract_prompt_patch(profile.metadata))
 
 
 def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:

@@ -15,6 +15,7 @@ from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_
 from ..config import AppConfig
 from ..domain.room_services import room_stage_rank
 from ..domain.workflow import WorkflowState, room_gate_summary, workflow_room_stage, workflow_stage_rank
+from ..runtime.experience_packs import list_available_experience_packs
 from ..runtime.agents import resolve_agent_runtime_config
 from ..runtime.workspace_factory import NovelRuntime, build_runtime
 from .session_state import ProjectSession
@@ -1056,6 +1057,29 @@ class AgentWorldStudio:
 
     def optimize_agent(self, project_id: str, agent_id: str, extra_guidance: str = "") -> dict:
         profile = self.backend.services.agent_evaluation_service.optimize_agent(project_id, agent_id, extra_guidance=extra_guidance)
+        if profile is None:
+            raise ValueError(f"Unknown agent_id for project: {agent_id}")
+        return {"agent": profile.to_dict(), "snapshot": self.get_snapshot(project_id)}
+
+    def list_experience_packs(self) -> list[dict]:
+        return list_available_experience_packs()
+
+    def update_agent_experience_packs(
+        self,
+        *,
+        project_id: str,
+        agent_id: str,
+        pack_names: list[str],
+        replace: bool = False,
+        source: str = "manual_curator",
+    ) -> dict:
+        profile = self.backend.services.agent_evaluation_service.set_experience_packs(
+            project_id=project_id,
+            agent_id=agent_id,
+            pack_names=pack_names,
+            replace=replace,
+            source=source,
+        )
         if profile is None:
             raise ValueError(f"Unknown agent_id for project: {agent_id}")
         return {"agent": profile.to_dict(), "snapshot": self.get_snapshot(project_id)}

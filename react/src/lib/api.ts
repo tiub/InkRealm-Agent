@@ -1,4 +1,5 @@
 import type {
+  AgentExperiencePack,
   AutoRunResponse,
   AutoRunJobResponse,
   ChatInput,
@@ -87,6 +88,11 @@ export async function reloadRuntime(): Promise<HealthStatus> {
   });
 }
 
+export async function listExperiencePacks(): Promise<AgentExperiencePack[]> {
+  const response = await request<{ experience_packs: AgentExperiencePack[] }>("/api/runtime/experience-packs");
+  return response.experience_packs;
+}
+
 export async function activateRoom(projectId: string, stage: string): Promise<ProjectSnapshot> {
   const response = await request<{ stage: string; snapshot: ProjectSnapshot }>(
     `/api/projects/${projectId}/activate-room`,
@@ -126,6 +132,29 @@ export async function createAgent(projectId: string, input: CreateAgentInput): P
     {
       method: "POST",
       body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function updateAgentExperiencePacks(
+  projectId: string,
+  agentId: string,
+  input: {
+    packNames: string[];
+    replace?: boolean;
+    source?: string;
+  }
+): Promise<ProjectSnapshot> {
+  const response = await request<{ agent: unknown; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/agents/${agentId}/experience-packs`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        pack_names: input.packNames,
+        replace: input.replace ?? true,
+        source: input.source ?? "manual_curator",
+      }),
     }
   );
   return response.snapshot;

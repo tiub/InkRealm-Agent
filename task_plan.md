@@ -292,3 +292,43 @@
 - decide whether the independent optimizer layer should stay rule-based or hand off final synthesis to a real optimizer agent / LLM pass
 - enrich issue-family clustering beyond the current heuristic family buckets
 - add explicit silent-collaboration-skip detection into the governance signal collector and feed it into the optimizer
+
+## 2026-04-02 Addendum: Stage 5 Proposal / Executor Split
+- Stage 5 remains `in_progress`, but the optimization flow is now explicitly split into diagnosis and execution.
+- Completed in this slice:
+- added `agentworld_app/src/agentworld_app/domain/agent_optimization_execution.py`
+- `IndependentAgentOptimizer` now emits structured `layer_proposals` instead of only implicit prompt-patch intent
+- the optimizer report now distinguishes suggested layers such as `project_patch`, `experience_pack`, `base_prompt_review`, `code`, and `human`
+- `AgentEvaluationService.optimize_agent()` now runs the optimizer first and a separate executor second
+- only `project_patch` is auto-applied in code; higher-impact layers remain `review_required`
+- optimizer reports now include `execution_summary` so the UI/API can tell which layer was applied versus deferred
+- the Agent detail panel now shows the proposed change layers and their execution status directly
+- Verified in this slice:
+- `python -m pytest agentworld_app/tests -q` -> `49 passed`
+- `npm run test` in `d:\V2\react` -> `8 passed`
+- `npm run build` in `d:\V2\react` -> success, generated `index-CYkqbS4G.js`
+- Remaining likely next steps:
+- decide who curates `experience_pack` proposals and where those files should live in `agentworld_app`
+- decide whether `base_prompt_review` should stay manual-only or graduate to a dedicated curator/optimizer agent flow
+- decide whether the SDK `skill` layer should later host reusable experience packs, or whether AgentWorld should keep them as app-level prompt fragments first
+
+## 2026-04-02 Addendum: Stage 5 Experience Pack Runtime Layer
+- Stage 5 remains `in_progress`, and `experience_pack` is now a real runtime prompt layer instead of only an optimizer proposal label.
+- Completed in this slice:
+- added `agentworld_app/src/agentworld_app/runtime/experience_packs.py`
+- added file-based experience assets under `agentworld_app/src/agentworld_app/runtime/prompts/experience/`
+- added `agentworld_app/src/agentworld_app/runtime/prompts/experience_layer.md`
+- updated prompt composition so the effective order is `base prompt -> experience layer -> project patch`
+- exposed runtime catalog and manual apply APIs for experience packs
+- exposed active experience-pack metadata in snapshot / Agent detail payloads
+- extended the Agent detail panel with manual curation controls so users can list, toggle, clear, and save packs directly from the UI
+- added regression coverage for prompt composition, API application, and frontend curation flow
+- Verified in this slice:
+- `python -m pytest agentworld_app/tests -q` -> `52 passed`
+- `npm run test` in `d:\V2\react` -> `9 passed`
+- `npm run lint` in `d:\V2\react` -> success
+- `npm run build` in `d:\V2\react` -> success, generated `index-Bcuxjz75.js` and `index-OfdgZaLQ.css`
+- Remaining likely next steps:
+- connect optimizer `experience_pack` proposals to a curator / optimizer review flow instead of leaving them manual-only
+- decide whether reusable pack authoring should stay inside `agentworld_app` first or later sync outward to SDK `skill` assets
+- consider whether the Agent detail UI needs pack grouping, ordering, or preview-only modes once the pack library grows

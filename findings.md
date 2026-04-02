@@ -430,3 +430,55 @@
 ### 4. The prompt patch should be shown separately from the effective prompt
 - The fully resolved prompt is still the most important runtime truth.
 - But separating the project patch from the merged effective prompt makes it much easier to debug what changed recently without diffing long prompt bodies by hand.
+
+## 2026-04-02 Stage 5 Proposal / Executor Findings
+
+### 1. "Optimizer says what to change" and "system actually changes it" need to be different responsibilities
+- The earlier Stage 5 slice still had one hidden coupling point: `optimize_agent()` both diagnosed the issue and directly wrote the prompt patch.
+- Splitting that path makes the architecture much clearer:
+- optimizer = diagnosis + routing proposal
+- executor = selective auto-apply policy
+- This is the minimum clean seam needed before we can safely add `experience_pack` or `base_prompt_review`.
+
+### 2. `project_patch` is the only layer that is currently safe to auto-apply
+- It is project-local, already deduped, and already isolated from the file-based baseline prompt.
+- That makes it a reasonable auto-execution target today.
+- By contrast, `experience_pack` and `base_prompt_review` are higher-impact and still need a curator or review flow.
+
+### 3. The report should say not only "what is wrong" but also "which layer should own the fix"
+- `agent/code/human` routing was a good first split, but it still did not answer the more operational question: where should this be changed?
+- Adding `layer_proposals` turns the report into something the runtime, UI, and future curator flow can all consume consistently.
+- This is especially important for knowledge/methodology gaps, which should not silently collapse back into prompt bloat.
+
+### 4. `experience_pack` should stay a proposal first, not an automatic write target
+- Repeated knowledge-method gaps are real, but the right reusable abstraction is not always obvious from two low-score reviews.
+- A proposal-first path keeps the system honest: it can say "this smells like missing reusable methodology" without pretending it already knows the final pack shape.
+- That matches the user's earlier concern that abstract rules cannot be fixed as a rigid, pre-baked catalog.
+
+### 5. Frontend visibility should mirror the new backend split
+- Once the backend distinguishes `applied` versus `review_required`, the Agent detail panel should surface that directly.
+- Otherwise the system still looks like "optimizer just changed the prompt again," even though the backend now makes a much finer-grained decision.
+
+## 2026-04-02 Stage 5 Experience Pack Findings
+
+### 1. `experience_pack` should be a separate prompt layer, not more text stuffed into the project patch
+- The project patch is good for compact, project-local rule adjustments.
+- Reusable methodology, checklist, and few-shot style guidance belong in a different layer with their own lifecycle.
+- Putting packs between the base prompt and the project patch keeps that separation explicit in both runtime behavior and debugging.
+
+### 2. Manual curation is the right first operational path for experience packs
+- The optimizer can already say "this problem likely belongs to the experience-pack layer."
+- But that does not mean the runtime already knows the correct reusable abstraction or final pack wording.
+- A manual-first attach flow lets the team operationalize packs now without pretending synthesis is solved.
+
+### 3. UI visibility alone is not enough; operators need an apply path
+- Snapshot exposure made experience-pack state inspectable, but not actionable.
+- Adding list / toggle / clear / save controls in Agent detail turns the layer into a usable operations surface instead of a passive debug panel.
+
+### 4. Agent detail state should follow the newest snapshot after mutation
+- Once Agent detail starts mutating pack state, stale local `selectedAgent` objects become visible immediately.
+- Refreshing the selected agent from incoming snapshot data is a small but important robustness fix for future agent-level actions too.
+
+### 5. The existing rendered rollback harness remains a good test seam for agent-detail extensions
+- We did not need a brand-new frontend harness just to cover experience-pack curation.
+- Extending the existing `ChannelDiscussion.rollback.test.tsx` render path kept the new regression cheap while still covering the user-visible interaction.

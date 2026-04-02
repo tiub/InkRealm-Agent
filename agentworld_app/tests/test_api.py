@@ -1796,6 +1796,15 @@ def test_snapshot_owner_exposes_prompt_patch_and_governance_signals(tmp_path: Pa
         assert stage1_owner["optimizer_report"]["optimizer_type"] == "independent_rule_layer_v1"
         assert stage1_owner["optimizer_report"]["low_score_summary"]["low_score_count"] == 2
         assert stage1_owner["optimizer_report"]["recommendations_by_target"]["code"]
+        assert stage1_owner["optimizer_report"]["execution_summary"]["applied_layers"] == ["project_patch"]
+        assert any(
+            proposal["layer"] == "project_patch" and proposal["status"] == "applied"
+            for proposal in stage1_owner["optimizer_report"]["layer_proposals"]
+        )
+        assert any(
+            proposal["layer"] == "code" and proposal["status"] == "review_required"
+            for proposal in stage1_owner["optimizer_report"]["layer_proposals"]
+        )
         assert stage1_owner["optimizer_report_source"] == "agent_optimizer_layer"
         assert stage1_owner["optimizer_report_updated_at"]
         assert stage1_owner["governance_signals"]["tool_calls"]["ensure_specialist_agent"] == 2
@@ -1803,6 +1812,44 @@ def test_snapshot_owner_exposes_prompt_patch_and_governance_signals(tmp_path: Pa
         assert stage1_owner["governance_signals"]["target_room_stages"] == ["stage1_world"]
         assert stage1_owner["governance_signals_updated_at"]
         assert "[Project Prompt Patch]" in stage1_owner["effective_system_prompt"]
+
+
+def test_agent_experience_packs_can_be_listed_and_applied(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        owner = _current_room_owner(snapshot)
+
+        available = client.get("/api/runtime/experience-packs")
+        assert available.status_code == 200
+        available_payload = available.json()["experience_packs"]
+        available_names = {item["name"] for item in available_payload}
+        assert "owner_collaboration_first" in available_names
+        assert "structured_methodology_checklist" in available_names
+
+        updated = client.post(
+            f"/api/projects/{project_id}/agents/{owner['agent_id']}/experience-packs",
+            json={
+                "pack_names": ["owner_collaboration_first", "structured_methodology_checklist"],
+                "replace": True,
+                "source": "manual_curator",
+            },
+        )
+        assert updated.status_code == 200
+        updated_snapshot = updated.json()["snapshot"]
+        updated_owner = _current_room_owner(updated_snapshot)
+
+        assert updated_owner["experience_pack_source"] == "manual_curator"
+        assert updated_owner["experience_pack_updated_at"]
+        assert [item["name"] for item in updated_owner["experience_packs"]] == [
+            "owner_collaboration_first",
+            "structured_methodology_checklist",
+        ]
+        assert "Collaboration First" in updated_owner["effective_system_prompt"]
+        assert "Structured Methodology Checklist" in updated_owner["effective_system_prompt"]
+        assert "[Experience Packs]" in updated_owner["effective_system_prompt"]
 
 
 def test_room_stage_snapshot_query_is_read_only(tmp_path: Path):
