@@ -403,3 +403,88 @@
 - Remaining likely follow-ups:
 - decide whether v2 should also support “从这里一起删除” (inclusive delete)
 - decide whether older visible rollover/previous-chain messages should expose a different rewind affordance or stay current-chain-only
+
+## 2026-04-03 Execution Track: Frontend State Management Convergence
+
+### Objective
+- Stabilize the `WorkDetail` frontend around two single-source state chains:
+- "what the user is currently looking at"
+- "what conversation chain the user is currently sending into"
+- Stop layering more local compatibility patches on top of `WorkDetail`, `ChannelDiscussion`, and `ChannelPostWorkspace`.
+
+### Status
+- Track status: `in_progress`
+- Execution mode: two implementation slices
+- Checkpoint commit completed first as required:
+- `0d40f7f chore: checkpoint before frontend state refactor`
+
+### Slice 1: Unify `WorkDetail` view state and make URL query the source of truth
+- [x] Add a single frontend `WorkDetailViewState` with:
+- `tab`
+- `roomStage`
+- `postId`
+- `chapterId`
+- [x] Use URL query keys as the only runtime source of view state:
+- `tab`
+- `room`
+- `post`
+- `chapter`
+- [x] Keep `sessionStorage` only as a one-time migration source when URL is empty, then stop writing back to storage.
+- [x] Normalize invalid room/post/chapter selections against the latest snapshot and write normalized state back with `replace`.
+- [x] Preserve inactive context memory when switching tabs instead of clearing unrelated ids.
+- [x] Remove `mergeSnapshotPreservingViewedContext(...)` and stop re-injecting stale viewed context into new snapshots.
+- [x] Introduce a frontend-only `SnapshotTarget` and make snapshot cache updates target-aware rather than always overwriting the currently visible cache.
+- [x] Ensure auto-run/background refresh updates the matching cache entry only and never rewrites the current URL view.
+
+### Slice 1 verification
+- [x] Add `WorkDetail`-level tests for direct URL open, invalid query normalization, tab/room/post/chapter URL sync, and browser back/forward restoration.
+- [x] Run focused frontend tests for the first slice.
+- [x] Run `npm run build` after slice 1.
+- [ ] Commit slice 1 as:
+- `refactor: unify work detail view state with url sync`
+
+### Slice 2: Extract a shared conversation controller
+- [ ] Add `useConversationController` with the shared contract:
+- `projectId`
+- `roomStage`
+- `postId`
+- `chainId`
+- `fetchLatestSnapshot`
+- `onSnapshotChange`
+- [ ] Move shared message-send state into the controller:
+- `draft`
+- `isSending`
+- `streamPreview`
+- `send`
+- `rollback`
+- `regenerate`
+- `quote`
+- error recovery
+- [ ] Replace duplicated send/rollback/regenerate flow in both:
+- `react/src/components/ChannelDiscussion.tsx`
+- `react/src/components/ChannelPostWorkspace.tsx`
+- [ ] Standardize explicit conversation status:
+- `idle`
+- `sending`
+- `streaming`
+- `sync_failed_but_persisted`
+- `failed_not_persisted`
+- [ ] Apply the unified draft-recovery rule:
+- restore draft only when the message never persisted into snapshot
+- keep draft cleared when snapshot already contains the persisted result
+- [ ] Split heavy derived/UI state out of `WorkDetail` into smaller selectors/helpers or local hooks where needed.
+
+### Slice 2 verification
+- [ ] Keep rollback/regenerate scoped to the active chain only.
+- [ ] Verify both room-chain and post-chain send flows.
+- [ ] Verify persisted-but-stream-failed cases do not rehydrate the draft.
+- [ ] Run `npm test`.
+- [ ] Run `npm run build`.
+- [ ] Commit slice 2 as:
+- `refactor: extract shared conversation controller`
+
+### Guardrails
+- Do not add Redux/Zustand in this track.
+- Keep React Query as the server-state layer.
+- Keep the current page structure and visual layout; this is a state-ownership refactor, not a UI redesign.
+- Do not change backend snapshot API signatures in this track.

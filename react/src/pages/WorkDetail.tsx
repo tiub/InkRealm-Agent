@@ -29,150 +29,29 @@ import {
   reloadRuntime,
 } from "@/lib/api";
 import type { AutoRunJobResponse, ProjectSnapshot } from "@/lib/types";
-
-type NavTab = "channels" | "posts" | "materials" | "overview" | "chapters";
-const WORK_DETAIL_VIEW_STORAGE_KEY = "agentworld:work-detail-view";
-
-function loadWorkDetailViewState(projectId: string): {
-  activeTab?: NavTab;
-  viewedRoomStage?: string | null;
-  focusedChapterId?: string | null;
-  selectedPostId?: string | null;
-} {
-  if (typeof window === "undefined") {
-    return {};
-  }
-  try {
-    const raw = window.sessionStorage.getItem(`${WORK_DETAIL_VIEW_STORAGE_KEY}:${projectId}`);
-    if (!raw) {
-      return {};
-    }
-    const parsed = JSON.parse(raw) as {
-      activeTab?: NavTab;
-      viewedRoomStage?: string | null;
-      focusedChapterId?: string | null;
-      selectedPostId?: string | null;
-    };
-    return {
-      activeTab:
-        parsed.activeTab === "channels" ||
-        parsed.activeTab === "posts" ||
-        parsed.activeTab === "materials" ||
-        parsed.activeTab === "overview" ||
-        parsed.activeTab === "chapters"
-          ? parsed.activeTab
-          : undefined,
-      viewedRoomStage: typeof parsed.viewedRoomStage === "string" ? parsed.viewedRoomStage : null,
-      focusedChapterId: typeof parsed.focusedChapterId === "string" ? parsed.focusedChapterId : null,
-      selectedPostId: typeof parsed.selectedPostId === "string" ? parsed.selectedPostId : null,
-    };
-  } catch {
-    return {};
-  }
-}
-
-function saveWorkDetailViewState(
-  projectId: string,
-  state: {
-    activeTab: NavTab;
-    viewedRoomStage: string | null;
-    focusedChapterId: string | null;
-    selectedPostId: string | null;
-  }
-) {
-  if (typeof window === "undefined") {
-    return;
-  }
-  window.sessionStorage.setItem(
-    `${WORK_DETAIL_VIEW_STORAGE_KEY}:${projectId}`,
-    JSON.stringify({
-      activeTab: state.activeTab,
-      viewedRoomStage: state.viewedRoomStage,
-      focusedChapterId: state.focusedChapterId,
-      selectedPostId: state.selectedPostId,
-    })
-  );
-}
+import {
+  type NavTab,
+  buildBaseSnapshotQueryKey,
+  buildSnapshotQueryKey,
+  resolveSnapshotTargetFromSnapshot,
+  resolveSnapshotTargetFromViewState,
+  useWorkDetailViewState,
+} from "./work-detail-view-state";
 
 interface WorkDetailProps {
   projectId: string;
   onBack: () => void;
 }
 
-function mergeSnapshotPreservingViewedContext(
-  currentSnapshot: ProjectSnapshot | undefined,
-  nextSnapshot: ProjectSnapshot,
-  viewedRoomStage: string | null,
-  selectedPostId: string | null
-): ProjectSnapshot {
-  if (
-    currentSnapshot &&
-    selectedPostId &&
-    currentSnapshot.current_post?.post_id === selectedPostId &&
-    nextSnapshot.current_post?.post_id !== selectedPostId
-  ) {
-    return {
-      ...nextSnapshot,
-      chain_id: currentSnapshot.chain_id,
-      current_room: currentSnapshot.current_room,
-      current_post: currentSnapshot.current_post,
-      conversation: currentSnapshot.conversation,
-      activity: currentSnapshot.activity,
-      stream_preview: currentSnapshot.stream_preview,
-      room_members: currentSnapshot.room_members,
-      invitable_agents: currentSnapshot.invitable_agents,
-      available_agents: currentSnapshot.available_agents,
-      trace: currentSnapshot.trace,
-    };
-  }
-
-  if (!currentSnapshot || !viewedRoomStage) {
-    return nextSnapshot;
-  }
-
-  const currentRoom = currentSnapshot.current_room;
-  if (!currentRoom || currentRoom.stage !== viewedRoomStage) {
-    return nextSnapshot;
-  }
-
-  if (nextSnapshot.current_room?.stage === viewedRoomStage) {
-    return nextSnapshot;
-  }
-
-  const preservedRoom = nextSnapshot.rooms.find((room) => room.stage === viewedRoomStage) ?? currentRoom;
-  return {
-    ...nextSnapshot,
-    chain_id: preservedRoom.chain_id || currentSnapshot.chain_id,
-    current_room: preservedRoom,
-    conversation: currentSnapshot.conversation,
-    activity: currentSnapshot.activity,
-    stream_preview: currentSnapshot.stream_preview,
-    room_members: currentSnapshot.room_members,
-    invitable_agents: currentSnapshot.invitable_agents,
-    available_agents: currentSnapshot.available_agents,
-    trace: currentSnapshot.trace,
-  };
-}
-
 const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
   const queryClient = useQueryClient();
-  const [initialViewState] = useState(() => loadWorkDetailViewState(projectId));
-  const [activeTab, setActiveTab] = useState<NavTab>(initialViewState.activeTab ?? "channels");
-  const [focusedChapterId, setFocusedChapterId] = useState<string | null>(initialViewState.focusedChapterId ?? null);
   const [autoRunJob, setAutoRunJob] = useState<AutoRunJobResponse | null>(null);
   const [completedAutoRunJobId, setCompletedAutoRunJobId] = useState<string | null>(null);
-  const [viewedRoomStage, setViewedRoomStage] = useState<string | null>(initialViewState.viewedRoomStage ?? null);
-  const [selectedPostId, setSelectedPostId] = useState<string | null>(initialViewState.selectedPostId ?? null);
-  const activePostId = activeTab === "posts" ? selectedPostId : null;
+  const baseSnapshotQueryKey = useMemo(() => buildBaseSnapshotQueryKey(projectId), [projectId]);
 
-  const snapshotQueryKey = useMemo(
-    () => ["snapshot", projectId, viewedRoomStage ?? "", activePostId ?? ""] as const,
-    [activePostId, projectId, viewedRoomStage]
-  );
-
-  const snapshotQuery = useQuery({
-    queryKey: snapshotQueryKey,
-    queryFn: () => fetchProjectSnapshot(projectId, viewedRoomStage, activePostId),
+  const baseSnapshotQuery = useQuery({
+    queryKey: baseSnapshotQueryKey,
+    queryFn: () => fetchProjectSnapshot(projectId),
   });
 
   const healthQuery = useQuery({
@@ -180,24 +59,39 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     queryFn: fetchHealth,
   });
 
+  const { viewState, setViewState } = useWorkDetailViewState(projectId, baseSnapshotQuery.data);
+  const activeTab = viewState.tab;
+  const focusedChapterId = viewState.chapterId;
+  const visibleTarget = useMemo(() => resolveSnapshotTargetFromViewState(viewState), [viewState]);
+  const snapshotQueryKey = useMemo(
+    () => buildSnapshotQueryKey(projectId, visibleTarget),
+    [projectId, visibleTarget]
+  );
+
+  const snapshotQuery = useQuery({
+    queryKey: snapshotQueryKey,
+    queryFn: () => fetchProjectSnapshot(projectId, visibleTarget.roomStage, visibleTarget.postId),
+    enabled: Boolean(baseSnapshotQuery.data && visibleTarget.roomStage),
+  });
+
   const snapshot = snapshotQuery.data;
 
-  useEffect(() => {
-    saveWorkDetailViewState(projectId, {
-      activeTab,
-      viewedRoomStage,
-      focusedChapterId,
-      selectedPostId,
-    });
-  }, [activeTab, focusedChapterId, projectId, selectedPostId, viewedRoomStage]);
-
-  const applySnapshot = useCallback(
-    (nextSnapshot: ProjectSnapshot) => {
-      queryClient.setQueryData<ProjectSnapshot>(snapshotQueryKey, (currentSnapshot) =>
-        mergeSnapshotPreservingViewedContext(currentSnapshot, nextSnapshot, viewedRoomStage, activePostId)
-      );
+  const applySnapshotToTarget = useCallback(
+    (
+      nextSnapshot: ProjectSnapshot,
+      target = resolveSnapshotTargetFromSnapshot(nextSnapshot)
+    ) => {
+      queryClient.setQueryData<ProjectSnapshot>(buildSnapshotQueryKey(projectId, target), nextSnapshot);
+      queryClient.setQueryData<ProjectSnapshot>(baseSnapshotQueryKey, nextSnapshot);
     },
-    [activePostId, queryClient, snapshotQueryKey, viewedRoomStage]
+    [baseSnapshotQueryKey, projectId, queryClient]
+  );
+
+  const applyVisibleSnapshot = useCallback(
+    (nextSnapshot: ProjectSnapshot) => {
+      applySnapshotToTarget(nextSnapshot, visibleTarget);
+    },
+    [applySnapshotToTarget, visibleTarget]
   );
 
   const runtimeReloadMutation = useMutation({
@@ -216,12 +110,6 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
   const activateRoomMutation = useMutation({
     mutationFn: (stage: string) => activateRoom(projectId, stage),
-    onSuccess: (nextSnapshot, stage) => {
-      queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, stage, ""], nextSnapshot);
-      setViewedRoomStage(stage);
-      setSelectedPostId(null);
-      setActiveTab("channels");
-    },
     onError: (error: Error) => {
       toast.error(error.message);
     },
@@ -239,9 +127,8 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
       setAutoRunJob(job);
       setCompletedAutoRunJobId(null);
       if (job.snapshot) {
-        applySnapshot(job.snapshot);
+        applySnapshotToTarget(job.snapshot);
       }
-      setActiveTab("channels");
       if (job.status === "completed") {
         if (job.steps.length > 0) {
           toast.success(`自动推进完成，已推进 ${job.steps.length} 步。`);
@@ -282,7 +169,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
         }
         setAutoRunJob(nextJob);
         if (nextJob.snapshot) {
-          applySnapshot(nextJob.snapshot);
+          applySnapshotToTarget(nextJob.snapshot);
         }
       } catch (error) {
         if (!cancelled) {
@@ -298,7 +185,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [autoRunJob, applySnapshot]);
+  }, [applySnapshotToTarget, autoRunJob]);
 
   useEffect(() => {
     if (!autoRunJob || autoRunJob.job_id === completedAutoRunJobId) {
@@ -320,73 +207,31 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     }
   }, [autoRunJob, completedAutoRunJobId]);
 
-  useEffect(() => {
-    if (!snapshot) {
-      return;
-    }
-    if (!snapshot.chapters.length) {
-      window.setTimeout(() => setFocusedChapterId(null), 0);
-      return;
-    }
-    if (focusedChapterId && snapshot.chapters.some((chapter) => chapter.chapter_id === focusedChapterId)) {
-      return;
-    }
-    const latestDraft = [...snapshot.chapters]
-      .sort((left, right) => right.chapter_number - left.chapter_number)
-      .find((chapter) => chapter.status === "drafted");
-    window.setTimeout(() => {
-      setFocusedChapterId(latestDraft?.chapter_id ?? snapshot.chapters[0].chapter_id);
-    }, 0);
-  }, [focusedChapterId, snapshot?.chapters]);
-
-  useEffect(() => {
-    if (!snapshot || activeTab !== "posts" || !selectedPostId || snapshot.current_post) {
-      return;
-    }
-
-    const currentStage = snapshot.current_room?.stage ?? viewedRoomStage ?? "";
-    const roomPosts = snapshot.channel_posts_by_room?.[currentStage] ?? [];
-    const selectedStillExists = roomPosts.some((post) => post.post_id === selectedPostId);
-    if (selectedStillExists) {
-      return;
-    }
-
-    window.setTimeout(() => {
-      setSelectedPostId(null);
-    }, 0);
-  }, [activeTab, selectedPostId, snapshot, viewedRoomStage]);
-
   const handleJumpToRoom = async (stage: string) => {
+    const nextTarget = { roomStage: stage, postId: null };
     if (autoRunJob?.status === "running") {
       const next = await fetchProjectSnapshot(projectId, stage, null);
-      setViewedRoomStage(stage);
-      setSelectedPostId(null);
-      queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, stage, ""], next);
-      setActiveTab("channels");
+      applySnapshotToTarget(next, nextTarget);
+      setViewState((current) => ({ ...current, tab: "channels", roomStage: stage, postId: null }));
       return;
     }
 
     const next = await activateRoomMutation.mutateAsync(stage);
-    setViewedRoomStage(stage);
-    setSelectedPostId(null);
-    queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, stage, ""], next);
-    setActiveTab("channels");
+    applySnapshotToTarget(next, nextTarget);
+    setViewState((current) => ({ ...current, tab: "channels", roomStage: stage, postId: null }));
   };
 
   const handleOpenPost = async (roomStage: string, postId: string) => {
     const next = await fetchProjectSnapshot(projectId, roomStage, postId);
-    setViewedRoomStage(roomStage);
-    setSelectedPostId(postId);
-    queryClient.setQueryData<ProjectSnapshot>(["snapshot", projectId, roomStage, postId], next);
-    setActiveTab("posts");
+    applySnapshotToTarget(next, { roomStage, postId });
+    setViewState((current) => ({ ...current, tab: "posts", roomStage, postId }));
   };
 
   const handleJumpToChapter = (chapterId: string) => {
-    setFocusedChapterId(chapterId);
-    setActiveTab("chapters");
+    setViewState((current) => ({ ...current, tab: "chapters", chapterId }));
   };
 
-  if (snapshotQuery.isLoading || !snapshot) {
+  if (baseSnapshotQuery.isLoading || snapshotQuery.isLoading || !snapshot) {
     return (
       <div className="flex min-h-screen items-center justify-center">
         <div className="panel-border surface-gradient rounded-[28px] px-8 py-10 text-center">
@@ -484,12 +329,13 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
                   return (
                     <button
                       key={item.id}
+                      aria-label={`tab-${item.id}`}
                       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
                         active
                           ? "border-primary bg-primary text-primary-foreground"
                           : "border-border bg-white text-muted-foreground hover:border-primary/40 hover:text-foreground"
                       }`}
-                      onClick={() => setActiveTab(item.id)}
+                      onClick={() => setViewState({ tab: item.id })}
                       type="button"
                     >
                       <Icon className="size-3.5" />
@@ -553,7 +399,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
               projectId={projectId}
               snapshot={snapshot}
               autoRunJob={autoRunJob}
-              onSnapshotChange={applySnapshot}
+              onSnapshotChange={applyVisibleSnapshot}
               onActivateRoom={handleJumpToRoom}
               isRoomSwitching={activateRoomMutation.isPending}
             />
@@ -563,9 +409,9 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
             <ChannelPostWorkspace
               projectId={projectId}
               snapshot={snapshot}
-              onSnapshotChange={applySnapshot}
+              onSnapshotChange={applyVisibleSnapshot}
               onActivateRoom={handleJumpToRoom}
-              onSelectPost={setSelectedPostId}
+              onSelectPost={(postId) => setViewState((current) => ({ ...current, postId }))}
               isRoomSwitching={activateRoomMutation.isPending}
             />
           ) : null}
@@ -574,7 +420,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
             <PublicMaterialsView
               projectId={projectId}
               snapshot={snapshot}
-              onSnapshotChange={applySnapshot}
+              onSnapshotChange={applyVisibleSnapshot}
               onOpenPost={handleOpenPost}
             />
           ) : null}
@@ -584,7 +430,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
               snapshot={snapshot}
               onJumpToRoom={handleJumpToRoom}
               onJumpToChapter={handleJumpToChapter}
-              onSnapshotChange={applySnapshot}
+              onSnapshotChange={applyVisibleSnapshot}
             />
           ) : null}
 
@@ -593,8 +439,8 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
               projectId={projectId}
               snapshot={snapshot}
               activeChapterId={focusedChapterId}
-              onChapterChange={setFocusedChapterId}
-              onSnapshotChange={applySnapshot}
+              onChapterChange={(chapterId) => setViewState((current) => ({ ...current, chapterId }))}
+              onSnapshotChange={applyVisibleSnapshot}
             />
           ) : null}
         </section>

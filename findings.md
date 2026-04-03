@@ -554,3 +554,42 @@
 ### 4. The correct safety boundary is “packet must belong to the selected active chain”
 - The API now rejects using a post-chain packet to truncate a room chain, and vice versa.
 - This is the minimum guardrail that prevents accidental cross-chain deletion without inventing a heavier permission model first.
+
+## 2026-04-03 Frontend State Convergence Findings
+
+### 1. `WorkDetail` currently has multiple competing client-side sources of truth
+- The current page still tracks `activeTab`, `viewedRoomStage`, `selectedPostId`, and `focusedChapterId` as separate local runtime state.
+- It also uses `sessionStorage` as an active runtime persistence layer.
+- It also merges newly fetched snapshots with previously viewed context.
+- This is the direct reason the page can reopen stale rooms/posts, drift from URL intent, and show old content after refresh.
+
+### 2. `mergeSnapshotPreservingViewedContext(...)` is now harmful, not protective
+- That compatibility path may have helped earlier while the page was still room-centric.
+- After introducing post-specific chains and richer chapter/material navigation, re-injecting older viewed state into newer snapshots makes the UI look "stable" while actually pointing at stale targets.
+- The correct model is:
+- view state chooses the target
+- snapshot only represents the server truth for that target
+
+### 3. URL query is the right primary view-state home for this screen
+- The screen already lives inside a routeable app and users repeatedly hit refresh/back/forward issues.
+- URL-backed view state solves refresh persistence, direct linking, and browser history restoration in one place.
+- `sessionStorage` should remain only as a one-time migration source for older local state.
+
+### 4. Auto-run snapshot updates and visible view state must be decoupled
+- The app currently needs both:
+- a way to keep background progress fresh
+- a way to avoid forcibly switching what the user is reading
+- This means snapshot cache updates should target the correct `{ roomStage, postId }` context without mutating the current URL or visible selection.
+
+### 5. Room-chain and post-chain message flows have diverged too far in the frontend
+- `ChannelDiscussion` and `ChannelPostWorkspace` now duplicate send, rollback, regenerate, quote, and stream-preview behavior with slightly different local rules.
+- This duplication is a likely source for the recent bugs:
+- input stuck in sending state
+- sent text bouncing back into the draft box
+- rollback/regenerate behavior drifting between chain types
+
+### 6. Draft recovery needs an explicit persisted/not-persisted distinction
+- The important failure boundary is not "stream failed".
+- The important boundary is whether the backend snapshot already contains the newly persisted message.
+- If the message persisted, restoring the draft creates duplicate-send confusion.
+- If the message did not persist, restoring the draft is correct.

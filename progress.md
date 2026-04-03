@@ -644,3 +644,63 @@
 - `react/src/lib/story.ts`
 - `react/src/pages/WorkDetail.tsx`
 - This slice did not touch those files.
+
+## 2026-04-03 Implementation Track: Frontend State Management Convergence
+
+### Completed
+- Re-read the planning files and confirmed this refactor should be tracked as a new execution lane rather than folded into the older rollback/prompt tracks.
+- Re-checked the current frontend entry points:
+- `react/src/pages/Index.tsx`
+- `react/src/App.tsx`
+- `react/src/pages/WorkDetail.tsx`
+- Confirmed the current root problems before editing:
+- `WorkDetail` still uses `sessionStorage` as live state persistence
+- view state is split across multiple local states
+- `mergeSnapshotPreservingViewedContext(...)` still merges old visible context into fresh snapshots
+- `applySnapshot` still behaves like "overwrite current visible snapshot" instead of "update the requested target cache"
+- Completed the required safety checkpoint commit before refactoring:
+- `0d40f7f chore: checkpoint before frontend state refactor`
+
+### In Progress
+- Slice 1 has started conceptually and the implementation target is now fixed:
+- make URL query the primary `WorkDetail` view state source
+- keep `sessionStorage` only as one-time migration fallback
+- remove compatibility merging that preserves stale viewed context
+- make snapshot cache writes target-aware
+
+### Next
+- Implement the `WorkDetailViewState` parse/serialize/normalize layer.
+- Refactor `WorkDetail` to read and write only through that unified view-state path.
+- Add focused `WorkDetail` URL/view-state tests before moving on to the shared conversation controller.
+
+## 2026-04-03 Slice 1 Complete: URL-Led WorkDetail View State
+
+### Completed
+- Added `react/src/pages/work-detail-view-state.ts` to hold:
+- `WorkDetailViewState`
+- `SnapshotTarget`
+- URL parse/serialize helpers
+- one-time legacy `sessionStorage` migration read
+- snapshot-based normalization rules
+- the `useWorkDetailViewState(...)` hook
+- Refactored `react/src/pages/WorkDetail.tsx` so:
+- URL query is now the live view-state source
+- `sessionStorage` is no longer written during runtime
+- `mergeSnapshotPreservingViewedContext(...)` is gone
+- snapshot writes now target the correct `{ roomStage, postId }` cache entry
+- background auto-run snapshots update cache without mutating the current URL
+- Added `react/src/pages/WorkDetail.test.tsx` with coverage for:
+- direct posts URL open
+- invalid query normalization
+- one-time legacy migration from `sessionStorage`
+- room/post/chapter URL sync
+- browser back/forward restoration
+
+### Verification
+- `node ./node_modules/typescript/lib/tsc.js -p tsconfig.app.json --noEmit` -> success
+- `npx vitest run src/pages/WorkDetail.test.tsx` -> `5 passed`
+- `npm run build` -> success, generated `index-BMGq8VbN.js`
+
+### Next
+- Commit slice 1 as `refactor: unify work detail view state with url sync`.
+- Start slice 2 by extracting shared send/rollback/regenerate state into a conversation controller used by both room-chain and post-chain views.
