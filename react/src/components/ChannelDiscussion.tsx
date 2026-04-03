@@ -47,18 +47,16 @@ import {
   generateNextChapter,
   inviteAgentToRoom,
   listExperiencePacks,
-  regenerateChatReply,
   reorderAcceptanceItems,
   reorderRooms,
   reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
   reopenAcceptanceItem,
   restoreAcceptanceItem,
-  streamChat,
-  truncateChatHistory,
   updateAgentExperiencePacks,
   updateAcceptanceItem,
 } from "@/lib/api";
+import { useConversationController } from "@/hooks/use-conversation-controller";
 import {
   buildRoomRollbackBadge,
   compareRollbackRequests,
@@ -86,7 +84,6 @@ import type {
   ArtifactRecord,
   CanonEntry,
   AutoRunJobResponse,
-  ChatJobPreview,
   CreateAgentInput,
   CreateAcceptanceItemInput,
   ProjectAcceptanceSummary,
@@ -1232,21 +1229,6 @@ function truncateInline(text: string, limit = 120): string {
   return `${normalized.slice(0, limit).trimEnd()}...`;
 }
 
-function buildQuotedReplyDraft(label: string, timestamp: string, content: string, existingMessage: string): string {
-  const normalizedContent = content.trim().replace(/\n{3,}/g, "\n\n");
-  const excerpt = truncateInline(normalizedContent, 280);
-  const quotedLines = excerpt
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n");
-  const quoteBlock = `引用消息（${label}，${formatDate(timestamp)}）\n${quotedLines}\n\n请围绕这条消息继续：`;
-  const trimmedExisting = existingMessage.trim();
-  if (!trimmedExisting) {
-    return quoteBlock;
-  }
-  return `${trimmedExisting}\n\n${quoteBlock}`;
-}
-
 function compactEventHeadline(label: string, kind: string, content: string): string {
   const normalized = content.trim();
   if (!normalized) {
@@ -1723,17 +1705,12 @@ const ChannelDiscussion = ({
   const conversationScrollAreaRef = useRef<HTMLDivElement | null>(null);
   const conversationScrollViewportRef = useRef<HTMLElement | null>(null);
   const shouldStickConversationToBottomRef = useRef(true);
-  const [message, setMessage] = useState("");
   const [composerCursor, setComposerCursor] = useState(0);
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
-  const [streamPreview, setStreamPreview] = useState<ChatJobPreview | null>(null);
-  const [isSending, setIsSending] = useState(false);
-  const [isTruncatingHistory, setIsTruncatingHistory] = useState(false);
   const [pendingRollbackTarget, setPendingRollbackTarget] = useState<RollbackTarget | null>(null);
   const [pendingRegenerateTarget, setPendingRegenerateTarget] = useState<RollbackTarget | null>(null);
   const [rollbackInclusive, setRollbackInclusive] = useState(false);
-  const [isRegeneratingReply, setIsRegeneratingReply] = useState(false);
   const [roomDialogOpen, setRoomDialogOpen] = useState(false);
   const [agentDialogOpen, setAgentDialogOpen] = useState(false);
   const [newRoomTitle, setNewRoomTitle] = useState("");
@@ -1773,6 +1750,24 @@ const ChannelDiscussion = ({
   const [checklistExpanded, setChecklistExpanded] = useState(false);
 
   const currentRoom = incomingSnapshot.current_room;
+  const {
+    draft: message,
+    setDraft: setMessage,
+    isSending,
+    streamPreview,
+    send,
+    rollback,
+    regenerate,
+    quote,
+    isRollingBack: isTruncatingHistory,
+    isRegenerating: isRegeneratingReply,
+  } = useConversationController({
+    projectId,
+    roomStage: currentRoom?.stage ?? "",
+    chainId: currentRoom?.chain_id ?? incomingSnapshot.chain_id,
+    fetchLatestSnapshot: () => fetchProjectSnapshot(projectId, currentRoom?.stage ?? "", null),
+    onSnapshotChange,
+  });
   const activeConversation = streamPreview?.conversation ?? incomingSnapshot.conversation;
   const activeActivity = streamPreview?.activity ?? incomingSnapshot.activity;
   const regeneratablePacketIds = useMemo(() => {
@@ -2535,7 +2530,6 @@ const ChannelDiscussion = ({
     const resolvedAcceptanceItemId = acceptanceItemId ?? activeComposerAcceptanceItemId;
     const restoreDraftOnError = !customMessage;
     if (restoreDraftOnError) {
-      setMessage("");
       setComposerCursor(0);
     }
 
@@ -2543,65 +2537,13 @@ const ChannelDiscussion = ({
     window.requestAnimationFrame(() => {
       scrollConversationToBottom("smooth");
     });
-    setIsSending(true);
-    setStreamPreview(null);
-    let didSyncSnapshot = false;
-    let streamErrorMessage: string | null = null;
-
-    try {
-      await streamChat(
-        projectId,
-        {
-          message: nextMessage,
-          room_stage: currentRoom.stage,
-          chain_id: currentRoom.chain_id,
-          acceptance_item_id: resolvedAcceptanceItemId,
-        },
-        {
-          onUpdate: (payload) => {
-            if (payload.preview) {
-              setStreamPreview(payload.preview);
-            }
-          },
-          onComplete: (payload) => {
-            if (payload.snapshot) {
-              onSnapshotChange(payload.snapshot);
-              didSyncSnapshot = true;
-            }
-            setStreamPreview(null);
-          },
-          onError: (payload) => {
-            if (payload.snapshot) {
-              onSnapshotChange(payload.snapshot);
-              didSyncSnapshot = true;
-            }
-            setStreamPreview(null);
-            streamErrorMessage = payload.error ?? "发送失败。";
-          },
-        }
-      );
-      if (streamErrorMessage) {
-        throw new Error(streamErrorMessage);
-      }
-      if (!didSyncSnapshot) {
-        try {
-          const latestSnapshot = await fetchProjectSnapshot(projectId, currentRoom.stage, null);
-          onSnapshotChange(latestSnapshot);
-        } catch {
-          // Ignore sync fallback failures; stream completion already returned.
-        }
-      }
-      setStreamPreview(null);
-    } catch (error) {
-      if (restoreDraftOnError && !didSyncSnapshot) {
-        setMessage(nextMessage);
-        setComposerCursor(nextMessage.length);
-      }
-      if (!streamErrorMessage) {
-        toast.error(error instanceof Error ? error.message : "发送失败。");
-      }
-    } finally {
-      setIsSending(false);
+    const sendStatus = await send({
+      message: nextMessage,
+      acceptanceItemId: resolvedAcceptanceItemId,
+      restoreDraftOnError,
+    });
+    if (sendStatus === "failed_not_persisted" && restoreDraftOnError) {
+      setComposerCursor(nextMessage.length);
     }
   }
 
@@ -2643,40 +2585,16 @@ const ChannelDiscussion = ({
       return;
     }
 
-    try {
-      setIsTruncatingHistory(true);
-      setStreamPreview(null);
-      const rollbackTarget = pendingRollbackTarget;
-      const includeSelected = rollbackInclusive;
-      const result = await truncateChatHistory(projectId, {
-        packet_id: rollbackTarget.packetId,
-        chain_id: rollbackTarget.chainId ?? incomingSnapshot.chain_id,
-        room_stage: currentRoom.stage,
-        ...(includeSelected ? { inclusive: true } : {}),
-      });
-      let nextSnapshot = result.snapshot;
-      try {
-        const refreshedSnapshot = await fetchProjectSnapshot(projectId, currentRoom.stage, null);
-        if (refreshedSnapshot) {
-          nextSnapshot = refreshedSnapshot;
-        }
-      } catch {
-        // Fall back to the mutation response snapshot when refresh fails.
-      }
-      onSnapshotChange(nextSnapshot);
+    const rollbackTarget = pendingRollbackTarget;
+    const includeSelected = rollbackInclusive;
+    const result = await rollback({
+      packetId: rollbackTarget.packetId,
+      chainId: rollbackTarget.chainId ?? incomingSnapshot.chain_id,
+      inclusive: includeSelected,
+    });
+    if (result) {
       setPendingRollbackTarget(null);
       setRollbackInclusive(false);
-      toast.success(
-        result.deleted_packet_count > 0
-          ? includeSelected
-            ? `已回退，删除了包含当前消息在内的 ${result.deleted_packet_count} 条消息。`
-            : `已回退，删除了 ${result.deleted_packet_count} 条后续消息。`
-          : "这里已经是当前链尾了。"
-      );
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "回退聊天失败。");
-    } finally {
-      setIsTruncatingHistory(false);
     }
   }
 
@@ -2685,37 +2603,18 @@ const ChannelDiscussion = ({
       return;
     }
 
-    try {
-      setIsRegeneratingReply(true);
-      setStreamPreview(null);
-      const regenerateTarget = pendingRegenerateTarget;
-      const result = await regenerateChatReply(projectId, {
-        packet_id: regenerateTarget.packetId,
-        chain_id: regenerateTarget.chainId ?? incomingSnapshot.chain_id,
-        room_stage: currentRoom.stage,
-      });
-      let nextSnapshot = result.snapshot;
-      try {
-        const refreshedSnapshot = await fetchProjectSnapshot(projectId, currentRoom.stage, null);
-        if (refreshedSnapshot) {
-          nextSnapshot = refreshedSnapshot;
-        }
-      } catch {
-        // Fall back to the mutation response snapshot when refresh fails.
-      }
-      onSnapshotChange(nextSnapshot);
+    const regenerateTarget = pendingRegenerateTarget;
+    const result = await regenerate({
+      packetId: regenerateTarget.packetId,
+      chainId: regenerateTarget.chainId ?? incomingSnapshot.chain_id,
+    });
+    if (result) {
       setPendingRegenerateTarget(null);
-      toast.success("已重新生成这条回复。");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "重新生成回复失败。");
-    } finally {
-      setIsRegeneratingReply(false);
     }
   }
 
   function handleQuoteConversationMessage(label: string, timestamp: string, content: string) {
-    const nextMessage = buildQuotedReplyDraft(label, timestamp, content, message);
-    setMessage(nextMessage);
+    const nextMessage = quote({ label, timestamp, content });
     setComposerCursor(nextMessage.length);
     setDismissedMentionKey(null);
     window.requestAnimationFrame(() => {

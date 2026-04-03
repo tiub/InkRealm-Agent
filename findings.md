@@ -593,3 +593,25 @@
 - The important boundary is whether the backend snapshot already contains the newly persisted message.
 - If the message persisted, restoring the draft creates duplicate-send confusion.
 - If the message did not persist, restoring the draft is correct.
+
+### 7. The shared controller boundary is small enough to be practical
+- `ChannelDiscussion` and `ChannelPostWorkspace` still differ a lot in layout, side panels, and domain actions.
+- But the actual chat-chain control surface is the same:
+- draft text
+- streaming preview
+- send
+- rollback
+- regenerate
+- quote
+- latest-snapshot resync
+- That made `useConversationController(...)` a good shared seam without forcing the two screens into a larger premature abstraction.
+
+### 8. Explicit conversation status is more useful than a single `sending` boolean
+- The recent bugs were not only about "is it sending right now?"
+- They were also about "did it fail before persistence?" versus "did it persist but fail to sync back?"
+- A five-state status model is enough to separate those cases without building a much heavier state machine library.
+
+### 9. Room-chain and post-chain API payloads should only differ where the backend truly needs it
+- Room-chain requests should not send `post_id: null` as noise.
+- Post-chain requests should include `post_id` explicitly.
+- Keeping that distinction in the shared controller preserved the existing API expectations and avoided regressions in older rendered tests.

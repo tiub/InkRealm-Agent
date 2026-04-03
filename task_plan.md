@@ -440,18 +440,18 @@
 - [x] Add `WorkDetail`-level tests for direct URL open, invalid query normalization, tab/room/post/chapter URL sync, and browser back/forward restoration.
 - [x] Run focused frontend tests for the first slice.
 - [x] Run `npm run build` after slice 1.
-- [ ] Commit slice 1 as:
+- [x] Commit slice 1 as:
 - `refactor: unify work detail view state with url sync`
 
 ### Slice 2: Extract a shared conversation controller
-- [ ] Add `useConversationController` with the shared contract:
+- [x] Add `useConversationController` with the shared contract:
 - `projectId`
 - `roomStage`
 - `postId`
 - `chainId`
 - `fetchLatestSnapshot`
 - `onSnapshotChange`
-- [ ] Move shared message-send state into the controller:
+- [x] Move shared message-send state into the controller:
 - `draft`
 - `isSending`
 - `streamPreview`
@@ -460,27 +460,27 @@
 - `regenerate`
 - `quote`
 - error recovery
-- [ ] Replace duplicated send/rollback/regenerate flow in both:
+- [x] Replace duplicated send/rollback/regenerate flow in both:
 - `react/src/components/ChannelDiscussion.tsx`
 - `react/src/components/ChannelPostWorkspace.tsx`
-- [ ] Standardize explicit conversation status:
+- [x] Standardize explicit conversation status:
 - `idle`
 - `sending`
 - `streaming`
 - `sync_failed_but_persisted`
 - `failed_not_persisted`
-- [ ] Apply the unified draft-recovery rule:
+- [x] Apply the unified draft-recovery rule:
 - restore draft only when the message never persisted into snapshot
 - keep draft cleared when snapshot already contains the persisted result
-- [ ] Split heavy derived/UI state out of `WorkDetail` into smaller selectors/helpers or local hooks where needed.
+- [x] Split heavy derived/UI state out of `WorkDetail` into smaller selectors/helpers or local hooks where needed.
 
 ### Slice 2 verification
-- [ ] Keep rollback/regenerate scoped to the active chain only.
-- [ ] Verify both room-chain and post-chain send flows.
-- [ ] Verify persisted-but-stream-failed cases do not rehydrate the draft.
-- [ ] Run `npm test`.
-- [ ] Run `npm run build`.
-- [ ] Commit slice 2 as:
+- [x] Keep rollback/regenerate scoped to the active chain only.
+- [x] Verify both room-chain and post-chain send flows.
+- [x] Verify persisted-but-stream-failed cases do not rehydrate the draft.
+- [x] Run `npm test`.
+- [x] Run `npm run build`.
+- [x] Commit slice 2 as:
 - `refactor: extract shared conversation controller`
 
 ### Guardrails

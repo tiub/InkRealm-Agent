@@ -704,3 +704,40 @@
 ### Next
 - Commit slice 1 as `refactor: unify work detail view state with url sync`.
 - Start slice 2 by extracting shared send/rollback/regenerate state into a conversation controller used by both room-chain and post-chain views.
+
+## 2026-04-03 Slice 2 Complete: Shared Conversation Controller
+
+### Completed
+- Added `react/src/hooks/use-conversation-controller.ts`.
+- Unified the shared chat-chain behaviors for both room-chain and post-chain screens:
+- draft state
+- streaming preview state
+- send
+- rollback
+- regenerate
+- quote
+- fallback snapshot resync
+- explicit conversation status
+- Refactored both:
+- `react/src/components/ChannelDiscussion.tsx`
+- `react/src/components/ChannelPostWorkspace.tsx`
+- so they now reuse the controller instead of each keeping a separate copy of the send/rollback/regenerate flow.
+- Kept screen-specific UI behavior local:
+- mention UX and composer cursor handling stay in `ChannelDiscussion`
+- post-selection follow-up stays in `ChannelPostWorkspace`
+- Added `react/src/hooks/use-conversation-controller.test.tsx` for:
+- room-chain send success
+- post-chain send success
+- persisted-but-stream-error draft behavior
+- rollback current-chain scope
+- regenerate current-chain scope
+
+### Verification
+- `node ./node_modules/typescript/lib/tsc.js -p tsconfig.app.json --noEmit` -> success
+- `npx vitest run src/hooks/use-conversation-controller.test.tsx src/pages/WorkDetail.test.tsx src/components/PostMaterialViews.test.tsx src/components/ChannelDiscussion.rollback.test.tsx` -> `30 passed`
+- `npm run test` -> `40 passed`
+- `npm run build` -> success, generated `index-C8n17NGR.js`
+
+### Result
+- This refactor track is now functionally complete.
+- The frontend view-state source and the conversation-state source are both narrowed to explicit single-owner paths instead of scattered local patches.
