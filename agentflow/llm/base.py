@@ -194,4 +194,16 @@ class BaseLLM(ABC):
         Returns:
             字典列表
         """
-        return [msg.to_dict() for msg in messages]
+        converted: List[Dict[str, Any]] = []
+        for msg in messages:
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            if not content.strip():
+                continue
+            payload = {
+                "role": msg.role.value,
+                "content": content,
+            }
+            if msg.name:
+                payload["name"] = msg.name
+            converted.append(payload)
+        return converted

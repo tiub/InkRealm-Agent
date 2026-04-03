@@ -638,3 +638,68 @@ class InfoManager:
         if auto_commit:
             conn.commit()
         return cursor.rowcount
+
+    def truncate_chain_after_packet(
+        self,
+        chain_id: str,
+        packet_id: str,
+        *,
+        inclusive: bool = False,
+        auto_commit: bool = True,
+    ) -> int:
+        """
+        删除指定链上某条 packet 之后的所有消息。
+
+        默认保留当前 packet，仅删除它之后的内容；如果 `inclusive=True`，
+        则会连同当前 packet 一起删除。
+        """
+        with self._lock:
+            conn = self._get_connection()
+            cursor = conn.execute(
+                'SELECT id FROM info_packets WHERE chain_id = ? ORDER BY timestamp, rowid',
+                (chain_id,),
+            )
+            packet_ids = [str(row['id']) for row in cursor.fetchall()]
+
+            if packet_id not in packet_ids:
+                return 0
+
+            pivot_index = packet_ids.index(packet_id)
+            start_index = pivot_index if inclusive else pivot_index + 1
+            delete_ids = packet_ids[start_index:]
+            if not delete_ids:
+                return 0
+
+            placeholders = ', '.join('?' for _ in delete_ids)
+            delete_cursor = conn.execute(
+                f'DELETE FROM info_packets WHERE id IN ({placeholders})',
+                tuple(delete_ids),
+            )
+            if auto_commit:
+                conn.commit()
+            return delete_cursor.rowcount
+
+    def delete_by_ids(self, packet_ids: List[str], auto_commit: bool = True) -> int:
+        """
+        按 packet id 批量删除消息。
+
+        Args:
+            packet_ids: 需要删除的 packet id 列表
+            auto_commit: 是否自动提交事务
+
+        Returns:
+            int: 实际删除的记录数
+        """
+        if not packet_ids:
+            return 0
+
+        with self._lock:
+            conn = self._get_connection()
+            placeholders = ", ".join("?" for _ in packet_ids)
+            cursor = conn.execute(
+                f"DELETE FROM info_packets WHERE id IN ({placeholders})",
+                tuple(packet_ids),
+            )
+            if auto_commit:
+                conn.commit()
+            return cursor.rowcount

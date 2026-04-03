@@ -821,6 +821,22 @@ export interface ChatInput {
   timeout?: number;
 }
 
+export interface TruncateChatHistoryInput {
+  packet_id: string;
+  chain_id?: string | null;
+  room_stage?: string | null;
+  post_id?: string | null;
+  inclusive?: boolean;
+}
+
+export interface RegenerateChatReplyInput {
+  packet_id: string;
+  chain_id?: string | null;
+  room_stage?: string | null;
+  post_id?: string | null;
+  timeout?: number;
+}
+
 export interface CreateAcceptanceItemInput {
   room_stage: string;
   title: string;

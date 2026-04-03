@@ -3,9 +3,13 @@
 import "@/test/setup";
 
 import {
+  fetchProjectSnapshot,
   listExperiencePacks,
+  regenerateChatReply,
   reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
+  streamChat,
+  truncateChatHistory,
   updateAgentExperiencePacks,
 } from "@/lib/api";
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -34,6 +38,7 @@ vi.mock("@/lib/api", () => ({
   generateNextChapter: vi.fn(),
   inviteAgentToRoom: vi.fn(),
   listExperiencePacks: vi.fn(async () => []),
+  regenerateChatReply: vi.fn(),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
   reviewAgentBasePromptProposal: vi.fn(),
@@ -41,6 +46,7 @@ vi.mock("@/lib/api", () => ({
   reopenAcceptanceItem: vi.fn(),
   restoreAcceptanceItem: vi.fn(),
   streamChat: vi.fn(),
+  truncateChatHistory: vi.fn(),
   updateAgentExperiencePacks: vi.fn(),
   updateAcceptanceItem: vi.fn(),
 }));
@@ -417,6 +423,289 @@ describe("ChannelDiscussion rollback interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(listExperiencePacks).mockResolvedValue([]);
+  });
+
+  it("rewinds the current room conversation from a selected message", async () => {
+    const user = userEvent.setup();
+    const nextSnapshot = {
+      ...createSnapshot(),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "Keep this message",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-keep",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+      ],
+    };
+    vi.mocked(truncateChatHistory).mockResolvedValue({
+      project_id: "project-1",
+      chain_id: "chain-stage3",
+      post_id: null,
+      packet_id: "packet-keep",
+      deleted_packet_count: 2,
+      snapshot: nextSnapshot,
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    const snapshot = {
+      ...createSnapshot(),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "Keep this message",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-keep",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant" as const,
+          content: "Remove this later reply",
+          label: OWNER_LABEL,
+          sender: "director_agent",
+          packet_id: "packet-remove",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    };
+    const onSnapshotChange = vi.fn();
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getAllByRole("button", { name: /回退到这里/i })[0]);
+    await user.click(screen.getByRole("button", { name: "确认回退" }));
+
+    await waitFor(() => {
+      expect(truncateChatHistory).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-keep",
+        chain_id: "chain-stage3",
+        room_stage: "stage3_director",
+      });
+    });
+    expect(fetchProjectSnapshot).toHaveBeenCalledWith("project-1", "stage3_director", null);
+    expect(onSnapshotChange).toHaveBeenCalledWith(nextSnapshot);
+  });
+
+  it("can rewind including the selected message itself", async () => {
+    const user = userEvent.setup();
+    const nextSnapshot = {
+      ...createSnapshot(),
+      conversation: [],
+    };
+    vi.mocked(truncateChatHistory).mockResolvedValue({
+      project_id: "project-1",
+      chain_id: "chain-stage3",
+      post_id: null,
+      packet_id: "packet-keep",
+      deleted_packet_count: 2,
+      snapshot: nextSnapshot,
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    const snapshot = {
+      ...createSnapshot(),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "Delete me too",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-keep",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant" as const,
+          content: "Remove the later reply as well",
+          label: OWNER_LABEL,
+          sender: "director_agent",
+          packet_id: "packet-remove",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    };
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getAllByRole("button", { name: /回退到这里/i })[0]);
+    await user.click(screen.getByRole("checkbox", { name: /连这条消息一起删除/i }));
+    await user.click(screen.getByRole("button", { name: "确认回退" }));
+
+    await waitFor(() => {
+      expect(truncateChatHistory).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-keep",
+        chain_id: "chain-stage3",
+        room_stage: "stage3_director",
+        inclusive: true,
+      });
+    });
+  });
+
+  it("keeps the composer empty when the user message was already persisted before a stream error", async () => {
+    const user = userEvent.setup();
+    const onSnapshotChange = vi.fn();
+    const nextSnapshot = {
+      ...createSnapshot(),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "请继续推进这一轮讨论",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-user-sent",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:02:00Z",
+        },
+      ],
+    };
+
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onError?.({
+        project_id: "project-1",
+        chain_id: "chain-stage3",
+        reply: "",
+        error: "评审器中途失败",
+        snapshot: nextSnapshot,
+      } as never);
+    });
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const composer = screen.getByPlaceholderText(/直接对/i) as HTMLTextAreaElement;
+    await user.type(composer, "请继续推进这一轮讨论");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    await waitFor(() => {
+      expect(onSnapshotChange).toHaveBeenCalledWith(nextSnapshot);
+    });
+    expect(composer.value).toBe("");
+  });
+
+  it("can regenerate an assistant reply", async () => {
+    const user = userEvent.setup();
+    const nextSnapshot = {
+      ...createSnapshot(),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "Please answer again.",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-user",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant" as const,
+          content: "A regenerated reply",
+          label: OWNER_LABEL,
+          sender: "director_agent",
+          packet_id: "packet-new-reply",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    };
+    vi.mocked(regenerateChatReply).mockResolvedValue({
+      project_id: "project-1",
+      chain_id: "chain-stage3",
+      post_id: null,
+      acceptance_item_id: null,
+      regenerated_from_packet_id: "packet-reply",
+      reply: "A regenerated reply",
+      snapshot: nextSnapshot,
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    const snapshot = {
+      ...createSnapshot(),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "Please answer again.",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-user",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant" as const,
+          content: "Original reply",
+          label: OWNER_LABEL,
+          sender: "director_agent",
+          packet_id: "packet-reply",
+          chain_id: "chain-stage3",
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    };
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "重新回答" }));
+    await user.click(screen.getByRole("button", { name: "确认重新生成" }));
+
+    await waitFor(() => {
+      expect(regenerateChatReply).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-reply",
+        chain_id: "chain-stage3",
+        room_stage: "stage3_director",
+      });
+    });
   });
 
   it("opens rollback detail dialog from an active rollback card and can jump to the repair room", async () => {

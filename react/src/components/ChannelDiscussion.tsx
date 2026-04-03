@@ -8,13 +8,16 @@
   GripVertical,
   LoaderCircle,
   ListTodo,
+  MessageSquareQuote,
   MessageSquare,
   PencilLine,
   Plus,
+  RefreshCcw,
   RotateCcw,
   Send,
   Sparkles,
   Trash2,
+  Undo2,
   UserPlus,
   WandSparkles,
   Wrench,
@@ -44,6 +47,7 @@ import {
   generateNextChapter,
   inviteAgentToRoom,
   listExperiencePacks,
+  regenerateChatReply,
   reorderAcceptanceItems,
   reorderRooms,
   reviewAgentBasePromptProposal,
@@ -51,6 +55,7 @@ import {
   reopenAcceptanceItem,
   restoreAcceptanceItem,
   streamChat,
+  truncateChatHistory,
   updateAgentExperiencePacks,
   updateAcceptanceItem,
 } from "@/lib/api";
@@ -93,9 +98,20 @@ import type {
   WorkflowState,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "./ui/alert-dialog";
 import { Avatar, AvatarFallback } from "./ui/avatar";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { ScrollArea } from "./ui/scroll-area";
@@ -139,6 +155,8 @@ type FeedItem =
       role: "user" | "assistant";
       label: string;
       content: string;
+      packetId?: string;
+      chainId?: string;
       acceptanceItemId?: string | null;
       timestamp: string;
     }
@@ -159,6 +177,14 @@ type FeedItem =
     };
 
 type TimedFeedItem = Extract<FeedItem, { type: "message" | "event" }>;
+
+interface RollbackTarget {
+  packetId: string;
+  chainId: string | null;
+  label: string;
+  timestamp: string;
+  content: string;
+}
 
 interface ComposerMentionState {
   start: number;
@@ -1206,6 +1232,21 @@ function truncateInline(text: string, limit = 120): string {
   return `${normalized.slice(0, limit).trimEnd()}...`;
 }
 
+function buildQuotedReplyDraft(label: string, timestamp: string, content: string, existingMessage: string): string {
+  const normalizedContent = content.trim().replace(/\n{3,}/g, "\n\n");
+  const excerpt = truncateInline(normalizedContent, 280);
+  const quotedLines = excerpt
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  const quoteBlock = `引用消息（${label}，${formatDate(timestamp)}）\n${quotedLines}\n\n请围绕这条消息继续：`;
+  const trimmedExisting = existingMessage.trim();
+  if (!trimmedExisting) {
+    return quoteBlock;
+  }
+  return `${trimmedExisting}\n\n${quoteBlock}`;
+}
+
 function compactEventHeadline(label: string, kind: string, content: string): string {
   const normalized = content.trim();
   if (!normalized) {
@@ -1688,6 +1729,11 @@ const ChannelDiscussion = ({
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [streamPreview, setStreamPreview] = useState<ChatJobPreview | null>(null);
   const [isSending, setIsSending] = useState(false);
+  const [isTruncatingHistory, setIsTruncatingHistory] = useState(false);
+  const [pendingRollbackTarget, setPendingRollbackTarget] = useState<RollbackTarget | null>(null);
+  const [pendingRegenerateTarget, setPendingRegenerateTarget] = useState<RollbackTarget | null>(null);
+  const [rollbackInclusive, setRollbackInclusive] = useState(false);
+  const [isRegeneratingReply, setIsRegeneratingReply] = useState(false);
   const [roomDialogOpen, setRoomDialogOpen] = useState(false);
   const [agentDialogOpen, setAgentDialogOpen] = useState(false);
   const [newRoomTitle, setNewRoomTitle] = useState("");
@@ -1729,6 +1775,23 @@ const ChannelDiscussion = ({
   const currentRoom = incomingSnapshot.current_room;
   const activeConversation = streamPreview?.conversation ?? incomingSnapshot.conversation;
   const activeActivity = streamPreview?.activity ?? incomingSnapshot.activity;
+  const regeneratablePacketIds = useMemo(() => {
+    const packetIds = new Set<string>();
+    let seenUserMessage = false;
+    for (const item of activeConversation) {
+      if (!item.packet_id) {
+        continue;
+      }
+      if (item.role === "user") {
+        seenUserMessage = true;
+        continue;
+      }
+      if (item.role === "assistant" && seenUserMessage) {
+        packetIds.add(item.packet_id);
+      }
+    }
+    return packetIds;
+  }, [activeConversation]);
   const latestAssistantMessageBySender = useMemo(() => {
     const latestBySender: Record<string, string> = {};
     for (const item of activeConversation) {
@@ -2081,6 +2144,10 @@ const ChannelDiscussion = ({
         .reverse(),
     [roomStage, snapshot.artifacts]
   );
+  const visiblePublicMaterials = useMemo(
+    () => (snapshot.public_materials ?? []).filter((material) => material.status !== "archived"),
+    [snapshot.public_materials]
+  );
   const latestCanonForRoom = useMemo(
     () => [...proposedCanon, ...approvedCanon].slice(0, 8),
     [approvedCanon, proposedCanon]
@@ -2281,6 +2348,8 @@ const ChannelDiscussion = ({
         role: item.role,
         label: item.label,
         content: sanitizeConversationMessage(item.content),
+        packetId: item.packet_id,
+        chainId: item.chain_id,
         acceptanceItemId: item.acceptance_item_id,
         timestamp: item.timestamp,
       }))
@@ -2477,6 +2546,7 @@ const ChannelDiscussion = ({
     setIsSending(true);
     setStreamPreview(null);
     let didSyncSnapshot = false;
+    let streamErrorMessage: string | null = null;
 
     try {
       await streamChat(
@@ -2505,13 +2575,17 @@ const ChannelDiscussion = ({
               onSnapshotChange(payload.snapshot);
               didSyncSnapshot = true;
             }
-            throw new Error(payload.error ?? "发送失败。");
+            setStreamPreview(null);
+            streamErrorMessage = payload.error ?? "发送失败。";
           },
         }
       );
+      if (streamErrorMessage) {
+        throw new Error(streamErrorMessage);
+      }
       if (!didSyncSnapshot) {
         try {
-          const latestSnapshot = await fetchProjectSnapshot(projectId);
+          const latestSnapshot = await fetchProjectSnapshot(projectId, currentRoom.stage, null);
           onSnapshotChange(latestSnapshot);
         } catch {
           // Ignore sync fallback failures; stream completion already returned.
@@ -2519,14 +2593,135 @@ const ChannelDiscussion = ({
       }
       setStreamPreview(null);
     } catch (error) {
-      if (restoreDraftOnError) {
+      if (restoreDraftOnError && !didSyncSnapshot) {
         setMessage(nextMessage);
         setComposerCursor(nextMessage.length);
       }
-      toast.error(error instanceof Error ? error.message : "发送失败。");
+      if (!streamErrorMessage) {
+        toast.error(error instanceof Error ? error.message : "发送失败。");
+      }
     } finally {
       setIsSending(false);
     }
+  }
+
+  function handleRequestRollback(
+    packetId: string,
+    chainId: string | null | undefined,
+    label: string,
+    timestamp: string,
+    content: string
+  ) {
+    setRollbackInclusive(false);
+    setPendingRollbackTarget({
+      packetId,
+      chainId: chainId ?? incomingSnapshot.chain_id,
+      label,
+      timestamp,
+      content,
+    });
+  }
+
+  function handleRequestRegenerate(
+    packetId: string,
+    chainId: string | null | undefined,
+    label: string,
+    timestamp: string,
+    content: string
+  ) {
+    setPendingRegenerateTarget({
+      packetId,
+      chainId: chainId ?? incomingSnapshot.chain_id,
+      label,
+      timestamp,
+      content,
+    });
+  }
+
+  async function handleTruncateConversation() {
+    if (!currentRoom || isTruncatingHistory || !pendingRollbackTarget) {
+      return;
+    }
+
+    try {
+      setIsTruncatingHistory(true);
+      setStreamPreview(null);
+      const rollbackTarget = pendingRollbackTarget;
+      const includeSelected = rollbackInclusive;
+      const result = await truncateChatHistory(projectId, {
+        packet_id: rollbackTarget.packetId,
+        chain_id: rollbackTarget.chainId ?? incomingSnapshot.chain_id,
+        room_stage: currentRoom.stage,
+        ...(includeSelected ? { inclusive: true } : {}),
+      });
+      let nextSnapshot = result.snapshot;
+      try {
+        const refreshedSnapshot = await fetchProjectSnapshot(projectId, currentRoom.stage, null);
+        if (refreshedSnapshot) {
+          nextSnapshot = refreshedSnapshot;
+        }
+      } catch {
+        // Fall back to the mutation response snapshot when refresh fails.
+      }
+      onSnapshotChange(nextSnapshot);
+      setPendingRollbackTarget(null);
+      setRollbackInclusive(false);
+      toast.success(
+        result.deleted_packet_count > 0
+          ? includeSelected
+            ? `已回退，删除了包含当前消息在内的 ${result.deleted_packet_count} 条消息。`
+            : `已回退，删除了 ${result.deleted_packet_count} 条后续消息。`
+          : "这里已经是当前链尾了。"
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "回退聊天失败。");
+    } finally {
+      setIsTruncatingHistory(false);
+    }
+  }
+
+  async function handleRegenerateConversation() {
+    if (!currentRoom || isRegeneratingReply || !pendingRegenerateTarget) {
+      return;
+    }
+
+    try {
+      setIsRegeneratingReply(true);
+      setStreamPreview(null);
+      const regenerateTarget = pendingRegenerateTarget;
+      const result = await regenerateChatReply(projectId, {
+        packet_id: regenerateTarget.packetId,
+        chain_id: regenerateTarget.chainId ?? incomingSnapshot.chain_id,
+        room_stage: currentRoom.stage,
+      });
+      let nextSnapshot = result.snapshot;
+      try {
+        const refreshedSnapshot = await fetchProjectSnapshot(projectId, currentRoom.stage, null);
+        if (refreshedSnapshot) {
+          nextSnapshot = refreshedSnapshot;
+        }
+      } catch {
+        // Fall back to the mutation response snapshot when refresh fails.
+      }
+      onSnapshotChange(nextSnapshot);
+      setPendingRegenerateTarget(null);
+      toast.success("已重新生成这条回复。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "重新生成回复失败。");
+    } finally {
+      setIsRegeneratingReply(false);
+    }
+  }
+
+  function handleQuoteConversationMessage(label: string, timestamp: string, content: string) {
+    const nextMessage = buildQuotedReplyDraft(label, timestamp, content, message);
+    setMessage(nextMessage);
+    setComposerCursor(nextMessage.length);
+    setDismissedMentionKey(null);
+    window.requestAnimationFrame(() => {
+      composerRef.current?.focus();
+      composerRef.current?.setSelectionRange(nextMessage.length, nextMessage.length);
+    });
   }
 
   async function handleCreateRoom() {
@@ -4239,10 +4434,11 @@ const ChannelDiscussion = ({
                   {feed.map((item) => {
                     if (item.type === "message") {
                       const isUser = item.role === "user";
+                      const canRegenerate = !isUser && Boolean(item.packetId) && regeneratablePacketIds.has(item.packetId);
                       const structuredSummary = !isUser ? buildStructuredMessageSummary(item.content) : null;
                       const messageAcceptanceItem = item.acceptanceItemId ? acceptanceItemMap[item.acceptanceItemId] : null;
                       return (
-                        <div key={item.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+                        <div key={item.id} className={`group/message flex ${isUser ? "justify-end" : "justify-start"}`}>
                           <div className={`flex max-w-[88%] flex-col gap-2 ${isUser ? "items-end" : "items-start"}`}>
                             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                               <span>{item.label}</span>
@@ -4292,6 +4488,67 @@ const ChannelDiscussion = ({
                                 />
                               )}
                             </div>
+                            {item.packetId ? (
+                              <div
+                                className={`flex items-center gap-1 px-1 text-muted-foreground opacity-100 transition md:pointer-events-none md:translate-y-1 md:opacity-0 md:group-hover/message:pointer-events-auto md:group-hover/message:translate-y-0 md:group-hover/message:opacity-100 md:group-focus-within/message:pointer-events-auto md:group-focus-within/message:translate-y-0 md:group-focus-within/message:opacity-100 ${
+                                  isUser ? "justify-end" : "justify-start"
+                                }`}
+                              >
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  title="引用这条消息"
+                                  aria-label="引用这条消息"
+                                  className="h-8 w-8 rounded-full border border-border/70 bg-background/90 backdrop-blur hover:bg-accent"
+                                  onClick={() => handleQuoteConversationMessage(item.label, item.timestamp, item.content)}
+                                >
+                                  <MessageSquareQuote className="size-4" />
+                                </Button>
+                                {canRegenerate ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    title="重新回答"
+                                    aria-label="重新回答"
+                                    className="h-8 w-8 rounded-full border border-border/70 bg-background/90 backdrop-blur hover:bg-accent"
+                                    disabled={isSending || isTruncatingHistory || isRegeneratingReply}
+                                    onClick={() => {
+                                      handleRequestRegenerate(
+                                        item.packetId as string,
+                                        item.chainId ?? null,
+                                        item.label,
+                                        item.timestamp,
+                                        item.content
+                                      );
+                                    }}
+                                  >
+                                    <RefreshCcw className="size-4" />
+                                  </Button>
+                                ) : null}
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  title="回退到这里"
+                                  aria-label="回退到这里"
+                                  className="h-8 w-8 rounded-full border border-border/70 bg-background/90 backdrop-blur hover:bg-accent"
+                                  disabled={isSending || isTruncatingHistory || isRegeneratingReply}
+                                  onClick={() => {
+                                    handleRequestRollback(
+                                      item.packetId as string,
+                                      item.chainId ?? null,
+                                      item.label,
+                                      item.timestamp,
+                                      item.content
+                                    );
+                                  }}
+                                >
+                                  <Undo2 className="size-4" />
+                                </Button>
+                              </div>
+                            ) : null}
                           </div>
                         </div>
                       );
@@ -4466,7 +4723,7 @@ const ChannelDiscussion = ({
                   <div className="text-xs text-muted-foreground">
                     回车发送，Shift + 回车换行。输入 `@` 可点名当前频道成员，消息会默认写入当前频道的当前讨论项，并保留独立上下文与链路来源。
                   </div>
-                  <Button disabled={isSending || !message.trim()} onClick={() => handleSend()}>
+                  <Button disabled={isSending || isRegeneratingReply || !message.trim()} onClick={() => handleSend()}>
                     {isSending ? (
                       <>
                         <LoaderCircle className="mr-2 size-4 animate-spin" />
@@ -4668,7 +4925,16 @@ const ChannelDiscussion = ({
             <ScrollArea className="h-full px-4 py-4">
               <div className="space-y-3">
                 <div className="rounded-[20px] border border-border bg-white p-4">
-                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">公共资料区</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">频道资料概览</div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">频道产物 {roomSharedArtifacts.length}</Badge>
+                      <Badge variant="outline">公共资料 {visiblePublicMaterials.length}</Badge>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                    这里展示的是当前频道可直接读取的产物和设定池。真正的公共资料会进入顶部“公共资料”页，不会和频道产物混成一层。
+                  </div>
                   <div className="mt-3 grid gap-3 md:grid-cols-2">
                     <div className="rounded-[16px] border border-border bg-accent/30 p-3">
                       <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">本频道产物</div>
@@ -4727,6 +4993,11 @@ const ChannelDiscussion = ({
                       </div>
                     </div>
                   </div>
+                  {!visiblePublicMaterials.length ? (
+                    <div className="mt-3 rounded-[16px] border border-dashed border-border bg-accent/10 px-3 py-3 text-xs leading-5 text-muted-foreground">
+                      当前公共资料区为空，但这不代表频道内没有大纲、章节计划或导演笔记；这些频道产物仍会参与当前阶段推进。
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="text-sm font-medium">当前已确认设定</div>
@@ -6338,6 +6609,111 @@ const ChannelDiscussion = ({
           ) : null}
         </DialogContent>
       </Dialog>
+
+      <AlertDialog
+        open={Boolean(pendingRegenerateTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isRegeneratingReply) {
+            setPendingRegenerateTarget(null);
+          }
+        }}
+      >
+        <AlertDialogContent className="border-border bg-white sm:max-w-[520px]">
+          <AlertDialogHeader className="space-y-3 text-left">
+            <AlertDialogTitle className="text-xl font-semibold">确认重新生成这条回复？</AlertDialogTitle>
+            <AlertDialogDescription className="text-sm leading-7 text-muted-foreground">
+              这会删除当前选中的这条 AI 回复以及它后面的消息，然后基于上一条用户消息重新回答。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="rounded-[22px] border border-border bg-accent/18 p-4">
+            <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">目标回复</div>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+              <span className="font-medium text-foreground">{pendingRegenerateTarget?.label ?? "当前消息"}</span>
+              <span>{pendingRegenerateTarget ? formatDate(pendingRegenerateTarget.timestamp) : ""}</span>
+            </div>
+            <div className="mt-3 line-clamp-4 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+              {pendingRegenerateTarget?.content ?? ""}
+            </div>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isRegeneratingReply}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-foreground text-background hover:bg-foreground/90"
+              onClick={(event) => {
+                event.preventDefault();
+                void handleRegenerateConversation();
+              }}
+              disabled={isRegeneratingReply}
+            >
+              {isRegeneratingReply ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCcw className="size-4" />}
+              确认重新生成
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={Boolean(pendingRollbackTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isTruncatingHistory) {
+            setPendingRollbackTarget(null);
+            setRollbackInclusive(false);
+          }
+        }}
+      >
+        <AlertDialogContent className="border-border bg-white sm:max-w-[520px]">
+          <AlertDialogHeader className="space-y-3 text-left">
+            <AlertDialogTitle className="text-xl font-semibold">确认回退这段对话？</AlertDialogTitle>
+            <AlertDialogDescription className="text-sm leading-7 text-muted-foreground">
+              {rollbackInclusive
+                ? "这会删除当前选中的这条消息，以及它后面的聊天内容。"
+                : "这会保留当前选中的这条消息，只删除它后面的聊天内容。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="rounded-[22px] border border-border bg-accent/18 p-4">
+            <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">回退锚点</div>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+              <span className="font-medium text-foreground">{pendingRollbackTarget?.label ?? "当前消息"}</span>
+              <span>{pendingRollbackTarget ? formatDate(pendingRollbackTarget.timestamp) : ""}</span>
+            </div>
+            <div className="mt-3 line-clamp-4 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+              {pendingRollbackTarget?.content ?? ""}
+            </div>
+          </div>
+          <label
+            htmlFor="channel-rollback-inclusive"
+            className="flex cursor-pointer items-start gap-3 rounded-[20px] border border-border bg-background px-4 py-3"
+          >
+            <Checkbox
+              id="channel-rollback-inclusive"
+              checked={rollbackInclusive}
+              onCheckedChange={(checked) => setRollbackInclusive(checked === true)}
+              disabled={isTruncatingHistory}
+              className="mt-0.5"
+            />
+            <div className="space-y-1">
+              <div className="text-sm font-medium text-foreground">连这条消息一起删除</div>
+              <div className="text-xs leading-6 text-muted-foreground">
+                打开后，会把当前选中的消息本身也一起回退掉。
+              </div>
+            </div>
+          </label>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isTruncatingHistory}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-foreground text-background hover:bg-foreground/90"
+              onClick={(event) => {
+                event.preventDefault();
+                void handleTruncateConversation();
+              }}
+              disabled={isTruncatingHistory}
+            >
+              {isTruncatingHistory ? <LoaderCircle className="size-4 animate-spin" /> : <Undo2 className="size-4" />}
+              确认回退
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 };

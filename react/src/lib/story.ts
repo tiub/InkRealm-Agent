@@ -42,7 +42,83 @@ export function roomByChainId(rooms: Room[]): Map<string, Room> {
 export function latestArtifactByKind(artifacts: ArtifactRecord[], kind: string): ArtifactRecord | null {
   return artifacts
     .filter((artifact) => artifact.kind === kind)
-    .sort((left, right) => right.version - left.version)[0] ?? null;
+    .sort(compareArtifacts)[0] ?? null;
+}
+
+function compareArtifacts(left: ArtifactRecord, right: ArtifactRecord): number {
+  if (right.version !== left.version) {
+    return right.version - left.version;
+  }
+  return new Date(right.created_at).getTime() - new Date(left.created_at).getTime();
+}
+
+function latestArtifactForChapter(
+  artifacts: ArtifactRecord[],
+  kind: "chapter_plan" | "director_notes",
+  chapterNumber: number
+): ArtifactRecord | null {
+  return (
+    artifacts
+      .filter((artifact) => artifact.kind === kind && artifact.chapter_number === chapterNumber)
+      .sort(compareArtifacts)[0] ?? null
+  );
+}
+
+function latestGenericArtifact(
+  artifacts: ArtifactRecord[],
+  kind: "chapter_plan" | "director_notes"
+): ArtifactRecord | null {
+  return (
+    artifacts
+      .filter((artifact) => artifact.kind === kind && (artifact.chapter_number === null || artifact.chapter_number === undefined))
+      .sort(compareArtifacts)[0] ?? null
+  );
+}
+
+export interface NextChapterPreparationArtifact {
+  kind: "outline" | "chapter_plan" | "director_notes";
+  artifact: ArtifactRecord | null;
+  usesFallback: boolean;
+}
+
+export interface NextChapterPreparationSummary {
+  targetChapterNumber: number;
+  draftedExists: boolean;
+  items: NextChapterPreparationArtifact[];
+}
+
+export function resolveNextChapterPreparation(snapshot: Pick<ProjectSnapshot, "artifacts" | "chapters" | "workflow">): NextChapterPreparationSummary {
+  const targetChapterNumber = snapshot.workflow.chapter_gate.target_chapter_number;
+  const draftedExists = snapshot.chapters.some((chapter) => chapter.status === "drafted");
+  const outline = latestArtifactByKind(snapshot.artifacts, "outline");
+  const chapterPlan = latestArtifactForChapter(snapshot.artifacts, "chapter_plan", targetChapterNumber);
+  const directorNotes = latestArtifactForChapter(snapshot.artifacts, "director_notes", targetChapterNumber);
+
+  const chapterPlanFallback = chapterPlan ?? (!draftedExists ? latestGenericArtifact(snapshot.artifacts, "chapter_plan") : null);
+  const directorNotesFallback =
+    directorNotes ?? (!draftedExists ? latestGenericArtifact(snapshot.artifacts, "director_notes") : null);
+
+  return {
+    targetChapterNumber,
+    draftedExists,
+    items: [
+      {
+        kind: "outline",
+        artifact: outline,
+        usesFallback: false,
+      },
+      {
+        kind: "chapter_plan",
+        artifact: chapterPlanFallback,
+        usesFallback: Boolean(chapterPlanFallback && !chapterPlan),
+      },
+      {
+        kind: "director_notes",
+        artifact: directorNotesFallback,
+        usesFallback: Boolean(directorNotesFallback && !directorNotes),
+      },
+    ],
+  };
 }
 
 export function groupCanonByCategory(entries: CanonEntry[]): Record<string, CanonEntry[]> {
@@ -73,23 +149,78 @@ function matchLabeledLine(content: string, labels: string[]): string | null {
   return null;
 }
 
-export function extractSceneMeta(chapter: ChapterRecord, brief: ArtifactRecord | null, draft: ArtifactRecord | null) {
+function latestChapterArtifactByKind(
+  chapter: ChapterRecord,
+  artifacts: ArtifactRecord[],
+  kind: string
+): ArtifactRecord | null {
+  return (
+    artifacts
+      .filter(
+        (artifact) =>
+          artifact.kind === kind &&
+          artifact.chapter_number === chapter.chapter_number &&
+          (artifact.volume_number ?? chapter.volume_number) === chapter.volume_number
+      )
+      .sort((left, right) => {
+        if (right.version !== left.version) {
+          return right.version - left.version;
+        }
+        return new Date(right.created_at).getTime() - new Date(left.created_at).getTime();
+      })[0] ?? null
+  );
+}
+
+export function looksLikeScriptContent(content: string): boolean {
+  const lines = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+  if (lines.length < 3) {
+    return false;
+  }
+  const cueCount = lines.filter(
+    (line) =>
+      /^(场次|场景|镜头|内景|外景|转场|旁白|字幕|动作|切换)[：:\s]/.test(line) ||
+      /^[\u4e00-\u9fa5A-Za-z0-9·]{1,12}[：:]/.test(line) ||
+      /^[【\[].+[】\]]$/.test(line)
+  ).length;
+  const sceneHeadingCount = lines.filter((line) => /^(?:【[^】]+】|\[[^\]]+\])$/.test(line)).length;
+  const dialogueLeadCount = lines.filter((line) => /^[「“‘"]/u.test(line)).length;
+  return (
+    cueCount >= Math.max(2, Math.ceil(lines.length * 0.35)) ||
+    (sceneHeadingCount >= 2 && dialogueLeadCount >= 2) ||
+    (sceneHeadingCount >= 1 && cueCount >= 3)
+  );
+}
+
+export function extractSceneMeta(
+  chapter: ChapterRecord,
+  brief: ArtifactRecord | null,
+  draft: ArtifactRecord | null,
+  script: ArtifactRecord | null = null
+) {
   const briefContent = brief?.content ?? "";
   const draftContent = draft?.content ?? "";
+  const scriptContent = script?.content ?? "";
   return {
     volume: readMetadataText(chapter.metadata, "volume") ?? `第 ${chapter.volume_number} 卷`,
     time:
       readMetadataText(chapter.metadata, "time") ??
       matchLabeledLine(briefContent, ["时间", "时点", "时间线"]) ??
       matchLabeledLine(draftContent, ["时间", "时点", "时间线"]) ??
+      matchLabeledLine(scriptContent, ["时间", "时点", "时间线"]) ??
       "待补充",
     location:
       readMetadataText(chapter.metadata, "location") ??
       matchLabeledLine(briefContent, ["地点", "场景", "地理"]) ??
       matchLabeledLine(draftContent, ["地点", "场景", "地理"]) ??
+      matchLabeledLine(scriptContent, ["地点", "场景", "地理"]) ??
       "待补充",
     focus:
       matchLabeledLine(briefContent, ["主线冲突", "核心冲突", "章节目标"]) ??
+      matchLabeledLine(scriptContent, ["主线冲突", "核心冲突", "章节目标"]) ??
       readMetadataText(chapter.metadata, "focus") ??
       "待补充",
   };
@@ -99,7 +230,14 @@ export function findChapterArtifacts(chapter: ChapterRecord, artifacts: Artifact
   const byId = artifactMap(artifacts);
   const brief = chapter.brief_artifact_id ? byId.get(chapter.brief_artifact_id) ?? null : null;
   const draft = chapter.draft_artifact_id ? byId.get(chapter.draft_artifact_id) ?? null : null;
-  return { brief, draft };
+  const scriptArtifactId =
+    typeof chapter.metadata?.script_artifact_id === "string" ? chapter.metadata.script_artifact_id : null;
+  const explicitScript = scriptArtifactId ? byId.get(scriptArtifactId) ?? null : null;
+  const script = explicitScript ?? latestChapterArtifactByKind(chapter, artifacts, "chapter_script");
+  const draftLooksLikeScript = looksLikeScriptContent(draft?.content ?? "");
+  const novelDraft = draftLooksLikeScript ? null : draft;
+  const scriptDraft = script ?? (draftLooksLikeScript ? draft : null);
+  return { brief, draft, novelDraft, scriptDraft, draftLooksLikeScript };
 }
 
 export function findChapterForeshadows(chapter: ChapterRecord, foreshadows: ForeshadowEntry[]) {
@@ -111,8 +249,8 @@ export function findChapterCharacters(
   artifacts: ArtifactRecord[],
   characters: CharacterProfile[]
 ): CharacterProfile[] {
-  const { brief, draft } = findChapterArtifacts(chapter, artifacts);
-  const haystack = `${brief?.content ?? ""}\n${draft?.content ?? ""}`;
+  const { brief, draft, scriptDraft } = findChapterArtifacts(chapter, artifacts);
+  const haystack = `${brief?.content ?? ""}\n${draft?.content ?? ""}\n${scriptDraft?.content ?? ""}`;
   if (!haystack.trim()) {
     return [];
   }
@@ -163,7 +301,10 @@ export function chapterLabel(chapter: ChapterRecord): string {
 export function artifactDisplayName(kind: string): string {
   const mapping: Record<string, string> = {
     outline: "故事大纲",
+    chapter_plan: "章节计划",
+    director_notes: "导演笔记",
     chapter_brief: "章节 brief",
+    chapter_script: "剧本稿",
     chapter_draft: "章节草稿",
   };
   return mapping[kind] ?? kind;

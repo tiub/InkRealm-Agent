@@ -38,7 +38,7 @@ BUILTIN_AGENT_SPECS = [
     {
         "name": "chapter_writer_agent",
         "label": "章节写手",
-        "description": "负责 chapter brief、chapter draft 与角色/伏笔状态更新的 specialist。",
+        "description": "负责 chapter brief、chapter_script、chapter_draft 与角色/伏笔状态更新的 specialist。",
         "kind": "specialist",
     },
     {

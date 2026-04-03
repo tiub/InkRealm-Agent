@@ -20,6 +20,7 @@ import {
   formatDate,
   groupCanonByCategory,
   latestArtifactByKind,
+  resolveNextChapterPreparation,
   roomByChainId,
 } from "@/lib/story";
 import type { ProjectSnapshot, Room } from "@/lib/types";
@@ -45,7 +46,16 @@ const ProjectOverview = ({
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search.trim());
   const roomMap = useMemo(() => roomByChainId(snapshot.rooms), [snapshot.rooms]);
+  const roomStageMap = useMemo(
+    () => new Map(snapshot.rooms.map((room) => [room.stage, room])),
+    [snapshot.rooms]
+  );
   const latestOutline = latestArtifactByKind(snapshot.artifacts, "outline");
+  const nextChapterPreparation = useMemo(() => resolveNextChapterPreparation(snapshot), [snapshot]);
+  const visiblePublicMaterials = useMemo(
+    () => (snapshot.public_materials ?? []).filter((material) => material.status !== "archived"),
+    [snapshot.public_materials]
+  );
   const groupedCanon = useMemo(() => groupCanonByCategory(snapshot.canon_entries), [snapshot.canon_entries]);
   const rankedAgents = useMemo(
     () => [...snapshot.summary.agent_health].sort((left, right) => right.quality_score - left.quality_score),
@@ -144,6 +154,85 @@ const ProjectOverview = ({
                     ) : (
                       <div className="rounded-[20px] border border-dashed border-border p-6 text-sm leading-7 text-muted-foreground">
                         目前还没有正式大纲。你可以去阶段一或阶段二频道继续推进设定和细纲。
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-[24px] border border-border bg-white p-5">
+                  <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                    <div>
+                      <div className="text-sm font-medium text-foreground">下一章筹备状态</div>
+                      <div className="mt-2 text-sm leading-7 text-muted-foreground">
+                        当前系统推进细纲时，直接读取频道产物里的 `outline / chapter_plan / director_notes`。
+                        公共资料会被当作补充上下文，但不是当前这道门槛的硬前置。
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge variant="outline">目标章节 第 {nextChapterPreparation.targetChapterNumber} 章</Badge>
+                      <Badge variant="outline">公共资料 {visiblePublicMaterials.length} 条</Badge>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 grid gap-3 lg:grid-cols-3">
+                    {nextChapterPreparation.items.map((item) => {
+                      const sourceRoom = item.artifact?.room_stage ? roomStageMap.get(item.artifact.room_stage) : null;
+                      return (
+                        <div key={item.kind} className="rounded-[20px] border border-border bg-accent/20 p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-sm font-medium text-foreground">{artifactDisplayName(item.kind)}</div>
+                            <Badge variant="outline">
+                              {item.artifact ? (item.usesFallback ? "使用通用回退" : "已就绪") : "缺失"}
+                            </Badge>
+                          </div>
+                          {item.artifact ? (
+                            <>
+                              <div className="mt-3 text-sm font-medium text-foreground">{item.artifact.title}</div>
+                              <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
+                                {sourceRoom ? (
+                                  <button
+                                    className="rounded-full border border-border bg-white px-2.5 py-1 transition hover:border-primary/35 hover:text-foreground"
+                                    onClick={() => onJumpToRoom(sourceRoom.stage)}
+                                    type="button"
+                                  >
+                                    来源频道 {sourceRoom.title}
+                                  </button>
+                                ) : null}
+                                <span>{formatDate(item.artifact.created_at)}</span>
+                              </div>
+                              <div className="mt-3 line-clamp-4 text-sm leading-7 text-muted-foreground">
+                                {item.artifact.content}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="mt-3 rounded-[18px] border border-dashed border-border bg-white/80 px-3 py-4 text-sm leading-6 text-muted-foreground">
+                              当前还没有这类筹备产物，因此这一层仍然不能视为完成。
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mt-4 rounded-[20px] border border-dashed border-border bg-accent/10 p-4">
+                    <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">公共资料提示</div>
+                    {visiblePublicMaterials.length ? (
+                      <div className="mt-3 grid gap-2 md:grid-cols-2">
+                        {visiblePublicMaterials.slice(0, 4).map((material) => (
+                          <div key={material.material_id} className="rounded-[16px] border border-border bg-white px-3 py-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 truncate text-sm font-medium text-foreground">{material.title}</div>
+                              <Badge variant="outline">{material.status}</Badge>
+                            </div>
+                            <div className="mt-1 text-xs text-muted-foreground">
+                              {material.room_stage} · v{material.current_version}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-3 text-sm leading-7 text-muted-foreground">
+                        当前公共资料区还是空的。这不代表频道内没有大纲或章节计划，只表示这些内容还没有经过发布流沉淀到全项目共享层。
                       </div>
                     )}
                   </div>

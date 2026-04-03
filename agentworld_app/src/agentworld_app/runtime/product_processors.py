@@ -257,6 +257,7 @@ class SaveArtifactProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        resolved_volume_number = 1 if args.get("volume_number") is None else int(args["volume_number"])
         artifact = self.services.artifact_service.save_artifact(
             project_id=self.project_id,
             kind=str(args["kind"]),
@@ -266,17 +267,17 @@ class SaveArtifactProcessor(Processor):
             created_by=self.sender_id,
             source_packet_id=packet.id,
             chapter_number=int(args["chapter_number"]) if args.get("chapter_number") is not None else None,
-            volume_number=int(args.get("volume_number", 1)) if args.get("volume_number") is not None else None,
+            volume_number=resolved_volume_number,
             room_stage=str(args["room_stage"]) if args.get("room_stage") else None,
             metadata={
                 "chapter_number": args.get("chapter_number"),
                 "chapter_title": args.get("chapter_title"),
-                "volume_number": args.get("volume_number"),
+                "volume_number": resolved_volume_number,
                 "room_stage": args.get("room_stage"),
             },
         )
         chapter_number = args.get("chapter_number")
-        volume_number = int(args.get("volume_number", 1))
+        volume_number = resolved_volume_number
         if chapter_number is not None:
             chapter_number = int(chapter_number)
         chapter_record = self.services.chapter_sequence_service.record_artifact(

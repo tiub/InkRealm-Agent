@@ -72,7 +72,7 @@ STRUCTURED_READABLE_RESOURCES = [
     {
         "key": "artifacts",
         "label": "项目产物（Artifacts）",
-        "description": "查看大纲、章节计划、导演笔记、章节 brief 与 draft 等产物。",
+        "description": "查看大纲、章节计划、导演笔记、章节 brief、剧本稿与小说正文等产物。",
         "scope": "project",
         "resource_kind": "artifact",
         "supports_detail": True,
@@ -129,7 +129,7 @@ STRUCTURED_WRITABLE_RESOURCES = [
     {
         "key": "artifact_write",
         "label": "项目产物写入",
-        "description": "可写入 outline、chapter plan、director notes、chapter brief 与 chapter draft。",
+        "description": "可写入 outline、chapter plan、director notes、chapter brief、chapter script 与 chapter draft。",
         "scope": "project",
         "resource_kind": "artifact",
         "supports_detail": True,
@@ -339,7 +339,7 @@ def build_director_agent(runtime_config: AgentRuntimeConfig) -> Agent:
 def build_chapter_writer_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     return _base_agent(
         "chapter_writer_agent",
-        "Chapter writer specialist that produces chapter briefs and chapter drafts.",
+        "Chapter writer specialist that produces chapter briefs, chapter scripts, and chapter drafts.",
         _require_builtin_prompt("chapter_writer_agent"),
         runtime_config,
     )

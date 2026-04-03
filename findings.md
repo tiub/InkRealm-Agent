@@ -536,3 +536,21 @@
 - post filtering/selection accidentally breaking the new workspace navigation
 - public-material filtering and impact-resolution actions drifting during later UI cleanup
 - Small focused tests against `ChannelPostWorkspace` and `PublicMaterialsView` provide meaningful protection without needing a heavier end-to-end browser harness yet.
+
+## 2026-04-02 Chat History Rewind Findings
+
+### 1. This feature had to be a real chain mutation, not a visibility trick
+- The user expectation was “把这些测试消息回退掉”, not merely “暂时看不见”.
+- If we only hid messages in the UI, later agent context and snapshot-building would still read them.
+
+### 2. `packet_id` was already the right rewind anchor
+- Snapshot conversation items already exposed `packet_id` and `chain_id`.
+- The missing part was only the backend ability to delete packets after that anchor safely.
+
+### 3. Current-chain-only rewind is the safest first UI contract
+- Room/post snapshots can include packets from rollover ancestors or previous chains.
+- Exposing rewind only when `item.chain_id === snapshot.chain_id` avoids ambiguous “回退到这里” semantics across multiple visible chains.
+
+### 4. The correct safety boundary is “packet must belong to the selected active chain”
+- The API now rejects using a post-chain packet to truncate a room chain, and vice versa.
+- This is the minimum guardrail that prevents accidental cross-chain deletion without inventing a heavier permission model first.

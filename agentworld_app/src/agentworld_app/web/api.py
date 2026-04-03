@@ -26,12 +26,14 @@ from .schemas import (
     CreateRoomRequest,
     InviteAgentRequest,
     OptimizeAgentRequest,
+    RegenerateChatReplyRequest,
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
     ReviewAgentBasePromptProposalRequest,
     ReviewAgentExperiencePackProposalRequest,
     ResolveMaterialImpactRequest,
     ResolveRollbackRequest,
+    TruncateChatHistoryRequest,
     UpdateAgentExperiencePacksRequest,
     UpdateAcceptanceItemRequest,
 )
@@ -553,6 +555,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except RuntimeError as exc:
             return JSONResponse(status_code=500, content={"detail": str(exc)})
 
+    @app.post("/api/projects/{project_id}/chapters/{chapter_id}/novelize")
+    async def novelize_chapter(request: Request, project_id: str, chapter_id: str) -> dict:
+        try:
+            return studio(request).novelize_chapter(project_id, chapter_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            return JSONResponse(status_code=504, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
+
     @app.post("/api/projects/{project_id}/auto-run")
     async def auto_run_project(request: Request, project_id: str, payload: AutoRunRequest) -> dict:
         try:
@@ -622,6 +635,46 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except RuntimeError as exc:
             return JSONResponse(status_code=500, content={"detail": str(exc)})
         return result
+
+    @app.post("/api/projects/{project_id}/chat-history/truncate")
+    async def truncate_chat_history(
+        request: Request,
+        project_id: str,
+        payload: TruncateChatHistoryRequest,
+    ) -> dict:
+        try:
+            return studio(request).truncate_chat_history(
+                project_id=project_id,
+                packet_id=payload.packet_id,
+                chain_id=payload.chain_id,
+                room_stage=payload.room_stage,
+                post_id=payload.post_id,
+                inclusive=payload.inclusive,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/chat-regenerate")
+    async def regenerate_chat_reply(
+        request: Request,
+        project_id: str,
+        payload: RegenerateChatReplyRequest,
+    ) -> dict:
+        try:
+            return studio(request).regenerate_chat_reply(
+                project_id=project_id,
+                packet_id=payload.packet_id,
+                chain_id=payload.chain_id,
+                room_stage=payload.room_stage,
+                post_id=payload.post_id,
+                timeout=payload.timeout or 60.0,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            return JSONResponse(status_code=504, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
 
     @app.post("/api/projects/{project_id}/chat-jobs")
     async def create_chat_job(request: Request, project_id: str, payload: ChatRequest) -> dict:

@@ -45,6 +45,39 @@ def fake_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
     return FakeAgentLLM(agent_name)
 
 
+class NonEmptyHistoryGuardLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"non-empty-guard-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        blank_messages = [
+            message
+            for message in messages
+            if not str(getattr(message, "content", "")).strip()
+        ]
+        if blank_messages:
+            raise AssertionError("blank message reached llm")
+
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+        if len(last_message) > 120:
+            last_message = last_message[-120:]
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def non_empty_history_guard_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return NonEmptyHistoryGuardLLM(agent_name)
+
+
 class ScriptedAgentLLM(BaseLLM):
     def __init__(self, agent_name: str, scripted_responses: dict[str, str]):
         super().__init__(model=f"scripted-{agent_name}")
@@ -73,6 +106,76 @@ def build_scripted_llm_factory(scripted_responses: dict[str, str]):
         return ScriptedAgentLLM(agent_name, scripted_responses)
 
     return factory
+
+
+class NovelizeChapterLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"novelize-{agent_name}")
+        self.agent_name = agent_name
+        self._novelize_stage = 0
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "chapter_writer_agent":
+            if "[Tool Result] save_artifact" in last_message and self._novelize_stage >= 2:
+                return LLMResponse(content="这一章已经补齐剧本稿和小说正文。", finish_reason="stop")
+            if "[Tool Result] save_artifact" in last_message and self._novelize_stage == 1:
+                self._novelize_stage = 2
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="novelize-draft-1",
+                            name="save_artifact",
+                            arguments={
+                                "kind": "chapter_draft",
+                                "title": "第一章小说正文",
+                                "content": "晨雾还未散尽，项羽勒住战马，先朝书院门口看了一眼。",
+                                "chapter_number": 1,
+                                "chapter_title": "第一章 霸王问策",
+                                "volume_number": 1,
+                                "room_stage": "stage3_director",
+                            },
+                        )
+                    ],
+                )
+            self._novelize_stage = 1
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall(
+                        id="novelize-script-1",
+                        name="save_artifact",
+                        arguments={
+                            "kind": "chapter_script",
+                            "title": "第一章剧本稿",
+                            "content": "场景一：书院门口\n项羽：先生，你真能改命吗？",
+                            "chapter_number": 1,
+                            "chapter_title": "第一章 霸王问策",
+                            "volume_number": 1,
+                            "room_stage": "stage3_director",
+                        },
+                    )
+                ],
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def novelize_chapter_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return NovelizeChapterLLM(agent_name)
 
 
 class ToolCallingAgentLLM(BaseLLM):
@@ -211,6 +314,15 @@ def build_live_test_app(tmp_path: Path):
     )
 
 
+def build_non_empty_history_guard_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=non_empty_history_guard_llm_factory,
+        )
+    )
+
+
 def build_scripted_test_app(tmp_path: Path, scripted_responses: dict[str, str]):
     return create_app(
         AppConfig.from_data_dir(
@@ -225,6 +337,15 @@ def build_tool_calling_test_app(tmp_path: Path):
         AppConfig.from_data_dir(
             tmp_path / "agentworld-data",
             llm_factory=tool_calling_llm_factory,
+        )
+    )
+
+
+def build_novelize_chapter_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=novelize_chapter_llm_factory,
         )
     )
 
@@ -367,6 +488,47 @@ def create_project(client: TestClient) -> dict:
     )
     assert response.status_code == 200
     return response.json()["snapshot"]
+
+
+def prepare_project_for_ready_for_chapter(client: TestClient, project_id: str) -> None:
+    studio = client.app.state.studio
+    services = studio.backend.services
+    services.canon_service.publish_entry(
+        project_id=project_id,
+        category="world",
+        title="已确认世界设定",
+        content="世界规则已经确认。",
+    )
+    services.canon_service.approve_all(project_id)
+    services.artifact_service.save_artifact(
+        project_id=project_id,
+        kind="outline",
+        title="故事大纲",
+        content="题材 世界 主角 剧情 " + ("设定" * 600),
+        source_chain_id=None,
+        created_by="test",
+        room_stage="stage1_world",
+    )
+    services.artifact_service.save_artifact(
+        project_id=project_id,
+        kind="chapter_plan",
+        title="第一章计划",
+        content="章节目标 冲突 结果 " + ("计划" * 320),
+        source_chain_id=None,
+        created_by="test",
+        chapter_number=1,
+        room_stage="stage2_outline",
+    )
+    services.artifact_service.save_artifact(
+        project_id=project_id,
+        kind="director_notes",
+        title="第一章导演笔记",
+        content="场景 角色 重点 " + ("笔记" * 220),
+        source_chain_id=None,
+        created_by="test",
+        chapter_number=1,
+        room_stage="stage3_director",
+    )
 
 
 def mark_channel_post_review_passed(client: TestClient, post_id: str, *, summary: str, content: str):
@@ -515,6 +677,383 @@ def test_channel_post_snapshot_uses_independent_chain_and_does_not_mix_room_conv
         room_conversation = "\n".join(item["content"] for item in room_snapshot["conversation"])
         assert "Keep this discussion inside the post thread only." not in room_conversation
         assert room_snapshot["current_post"] is None
+
+
+def test_truncate_chat_history_rewinds_room_chain_after_selected_message(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        first = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "First room message.",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert first.status_code == 200
+        first_snapshot = first.json()["snapshot"]
+        rewind_packet_id = first_snapshot["conversation"][-1]["packet_id"]
+
+        second = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Second room message.",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert second.status_code == 200
+        second_snapshot = second.json()["snapshot"]
+        assert any("Second room message." in item["content"] for item in second_snapshot["conversation"])
+
+        truncated = client.post(
+            f"/api/projects/{project_id}/chat-history/truncate",
+            json={
+                "packet_id": rewind_packet_id,
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert truncated.status_code == 200
+        payload = truncated.json()
+        assert payload["deleted_packet_count"] == 2
+        conversation = payload["snapshot"]["conversation"]
+        assert len(conversation) == 2
+        assert any("First room message." in item["content"] for item in conversation)
+        assert all("Second room message." not in item["content"] for item in conversation)
+
+
+def test_truncate_chat_history_only_rewinds_selected_post_chain(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        room_chain_id = snapshot["chain_id"]
+
+        room_reply = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Room message should stay.",
+                "chain_id": room_chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert room_reply.status_code == 200
+
+        created = create_channel_post_for_test(client, project_id, title="Post rewind target")
+        post = created["post"]
+        post_chain_id = created["snapshot"]["chain_id"]
+
+        first_post_reply = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "First post message.",
+                "chain_id": post_chain_id,
+                "room_stage": "stage1_world",
+                "post_id": post["post_id"],
+            },
+        )
+        assert first_post_reply.status_code == 200
+        first_post_snapshot = first_post_reply.json()["snapshot"]
+        rewind_packet_id = first_post_snapshot["conversation"][-1]["packet_id"]
+
+        second_post_reply = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Second post message.",
+                "chain_id": post_chain_id,
+                "room_stage": "stage1_world",
+                "post_id": post["post_id"],
+            },
+        )
+        assert second_post_reply.status_code == 200
+
+        truncated = client.post(
+            f"/api/projects/{project_id}/chat-history/truncate",
+            json={
+                "packet_id": rewind_packet_id,
+                "chain_id": post_chain_id,
+                "room_stage": "stage1_world",
+                "post_id": post["post_id"],
+            },
+        )
+        assert truncated.status_code == 200
+        payload = truncated.json()
+        assert payload["deleted_packet_count"] == 2
+        post_conversation = payload["snapshot"]["conversation"]
+        assert any("First post message." in item["content"] for item in post_conversation)
+        assert all("Second post message." not in item["content"] for item in post_conversation)
+
+        room_snapshot = client.get(f"/api/projects/{project_id}").json()["snapshot"]
+        room_conversation = "\n".join(item["content"] for item in room_snapshot["conversation"])
+        assert "Room message should stay." in room_conversation
+        assert "First post message." not in room_conversation
+        assert "Second post message." not in room_conversation
+
+
+def test_truncate_chat_history_rewinds_across_visible_rollover_chains(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+
+        chain_old = "truncate-old-visible-chain"
+        chain_mid = "truncate-mid-visible-chain"
+        chain_new = "truncate-new-visible-chain"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_new,
+            previous_chain_id=chain_mid,
+            metadata={"updated_by": "test"},
+        )
+
+        base_time = datetime.now()
+        manager = session.runtime.workspace.info_manager
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-old-msg",
+            sender_id="user",
+            chain_id=chain_old,
+            content="Old visible message.",
+            at=base_time,
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-mid-summary",
+            sender_id="world_spirit_agent",
+            chain_id=chain_mid,
+            content="Mid rollover summary.",
+            at=base_time + timedelta(seconds=1),
+            metadata={"rollover_from_chain": chain_old, "rollover_summary": True},
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-mid-msg",
+            sender_id="world_spirit_agent",
+            chain_id=chain_mid,
+            content="Middle visible message.",
+            at=base_time + timedelta(seconds=2),
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-new-summary",
+            sender_id="world_spirit_agent",
+            chain_id=chain_new,
+            content="New rollover summary.",
+            at=base_time + timedelta(seconds=3),
+            metadata={"rollover_from_chain": chain_mid, "rollover_summary": True},
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-new-msg",
+            sender_id="world_spirit_agent",
+            chain_id=chain_new,
+            content="Newest visible message.",
+            at=base_time + timedelta(seconds=4),
+        )
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+
+        truncated = client.post(
+            f"/api/projects/{project_id}/chat-history/truncate",
+            json={
+                "packet_id": "truncate-mid-msg",
+                "chain_id": chain_mid,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert truncated.status_code == 200
+        payload = truncated.json()
+        assert payload["deleted_packet_count"] == 2
+        conversation = payload["snapshot"]["conversation"]
+        conversation_text = "\n".join(item["content"] for item in conversation)
+        assert "Old visible message." in conversation_text
+        assert "Middle visible message." in conversation_text
+        assert "Newest visible message." not in conversation_text
+
+
+def test_truncate_chat_history_can_remove_selected_message_inclusive(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+
+        chain_old = "truncate-inclusive-old-chain"
+        chain_mid = "truncate-inclusive-mid-chain"
+        chain_new = "truncate-inclusive-new-chain"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_new,
+            previous_chain_id=chain_mid,
+            metadata={"updated_by": "test"},
+        )
+
+        base_time = datetime.now()
+        manager = session.runtime.workspace.info_manager
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-inclusive-old-msg",
+            sender_id="user",
+            chain_id=chain_old,
+            content="Old visible message.",
+            at=base_time,
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-inclusive-mid-summary",
+            sender_id="world_spirit_agent",
+            chain_id=chain_mid,
+            content="Mid rollover summary.",
+            at=base_time + timedelta(seconds=1),
+            metadata={"rollover_from_chain": chain_old, "rollover_summary": True},
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-inclusive-mid-msg",
+            sender_id="world_spirit_agent",
+            chain_id=chain_mid,
+            content="Middle visible message.",
+            at=base_time + timedelta(seconds=2),
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-inclusive-new-summary",
+            sender_id="world_spirit_agent",
+            chain_id=chain_new,
+            content="New rollover summary.",
+            at=base_time + timedelta(seconds=3),
+            metadata={"rollover_from_chain": chain_mid, "rollover_summary": True},
+        )
+        _save_manual_packet(
+            manager,
+            packet_id="truncate-inclusive-new-msg",
+            sender_id="world_spirit_agent",
+            chain_id=chain_new,
+            content="Newest visible message.",
+            at=base_time + timedelta(seconds=4),
+        )
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+
+        truncated = client.post(
+            f"/api/projects/{project_id}/chat-history/truncate",
+            json={
+                "packet_id": "truncate-inclusive-mid-msg",
+                "chain_id": chain_mid,
+                "room_stage": "stage1_world",
+                "inclusive": True,
+            },
+        )
+        assert truncated.status_code == 200
+        payload = truncated.json()
+        assert payload["deleted_packet_count"] == 3
+        conversation = payload["snapshot"]["conversation"]
+        conversation_text = "\n".join(item["content"] for item in conversation)
+        assert "Old visible message." in conversation_text
+        assert "Middle visible message." not in conversation_text
+        assert "Newest visible message." not in conversation_text
+
+
+def test_regenerate_chat_reply_reuses_previous_user_message_without_duplicating_it(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        first = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Please answer once.",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert first.status_code == 200
+        first_snapshot = first.json()["snapshot"]
+        original_reply_packet_id = first_snapshot["conversation"][-1]["packet_id"]
+
+        regenerated = client.post(
+            f"/api/projects/{project_id}/chat-regenerate",
+            json={
+                "packet_id": original_reply_packet_id,
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert regenerated.status_code == 200
+        payload = regenerated.json()
+        conversation = payload["snapshot"]["conversation"]
+        assert len(conversation) == 2
+        assert [item["role"] for item in conversation] == ["user", "assistant"]
+        assert conversation[0]["content"] == "Please answer once."
+        assert conversation[1]["packet_id"] != original_reply_packet_id
+        assert payload["regenerated_from_packet_id"] == original_reply_packet_id
+
+
+def test_truncate_chat_history_rejects_packet_from_other_chain(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        room_chain_id = snapshot["chain_id"]
+
+        created = create_channel_post_for_test(client, project_id, title="Post mismatch target")
+        post = created["post"]
+        post_chain_id = created["snapshot"]["chain_id"]
+
+        post_reply = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "This packet belongs to the post chain.",
+                "chain_id": post_chain_id,
+                "room_stage": "stage1_world",
+                "post_id": post["post_id"],
+            },
+        )
+        assert post_reply.status_code == 200
+        post_packet_id = post_reply.json()["snapshot"]["conversation"][-1]["packet_id"]
+
+        mismatch = client.post(
+            f"/api/projects/{project_id}/chat-history/truncate",
+            json={
+                "packet_id": post_packet_id,
+                "chain_id": room_chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert mismatch.status_code == 400
+        assert mismatch.json()["detail"] == "Selected message does not belong to the specified chat chain."
 
 
 def test_channel_post_review_request_auto_creates_custom_acceptance_item(tmp_path: Path):
@@ -1075,6 +1614,122 @@ def test_auto_run_uses_user_proxy_agent_for_instruction(tmp_path: Path):
         assert payload["steps"][0]["step_id"]
 
 
+def test_auto_run_ignores_blank_history_messages(tmp_path: Path):
+    app = build_non_empty_history_guard_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        session.runtime.workspace.info_manager.save(
+            InfoPacket(
+                id="blank-history-message",
+                sender_id="user",
+                parent_id=None,
+                chain_id=chain_id,
+                content="   ",
+                type=PacketType.NORMAL,
+                timestamp=datetime.now(),
+            )
+        )
+
+        response = client.post(
+            f"/api/projects/{project_id}/auto-run",
+            json={"max_steps": 1, "stop_stage": "ready_for_outline", "timeout": 30},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["steps"], "auto-run should still succeed when history contains blank packets"
+
+
+def test_auto_run_ignores_stale_error_packets_in_chain(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        session.runtime.workspace.info_manager.save(
+            InfoPacket(
+                id="stale-error-packet",
+                sender_id="user_proxy_agent_old_runtime",
+                parent_id="older-request-packet",
+                chain_id=chain_id,
+                content={"error": "old failure", "original_id": "older-request-packet"},
+                type=PacketType.ERROR,
+                timestamp=datetime.now(),
+            )
+        )
+
+        response = client.post(
+            f"/api/projects/{project_id}/auto-run",
+            json={"max_steps": 1, "stop_stage": "ready_for_outline", "timeout": 30},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["steps"], "auto-run should ignore stale error packets and continue"
+
+
+def test_autopilot_instruction_prefers_workflow_target_room_over_first_pending_room(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        prepare_project_for_ready_for_chapter(client, project_id)
+
+        workflow = studio._workflow(project_id)
+        acceptance_state = studio.backend.services.build_acceptance_snapshot(project_id)
+        target_item_id = acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"]
+        target_item = next(
+            item for item in acceptance_state["items_by_room"]["stage3_director"] if item["item_id"] == target_item_id
+        )
+
+        assert workflow.stage == "ready_for_chapter"
+        assert acceptance_state["project_summary"]["current_room_stage"] == "stage1_world"
+
+        room_stage, acceptance_item_id, instruction = studio._build_autopilot_instruction_v3(project_id, workflow)
+
+        assert room_stage == "stage3_director"
+        assert acceptance_item_id == target_item_id
+        assert target_item["title"] in instruction
+
+
+def test_auto_run_targets_workflow_room_stage_when_upstream_acceptance_is_pending(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        prepare_project_for_ready_for_chapter(client, project_id)
+        acceptance_state = studio.backend.services.build_acceptance_snapshot(project_id)
+        target_item_id = acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/auto-run",
+            json={"max_steps": 1, "stop_stage": "draft_available", "timeout": 30},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["steps"], "auto-run should still produce a stage-targeted step"
+
+        step = payload["steps"][0]
+        assert step["room_stage"] == "stage3_director"
+        assert step["owner_agent"] == "director_agent"
+        assert step["acceptance_item_id"] == target_item_id
+        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+
+
 def test_auto_run_job_pause_endpoint_returns_job_state(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -1259,6 +1914,158 @@ def test_next_chapter_endpoint_returns_gate_reason_when_outline_missing(tmp_path
         assert "outline" in payload["reply"]
         assert payload["chapter_gate"]["missing"][0] == "outline"
         assert payload["snapshot"]["workflow"]["chapter_gate"]["missing"][0] == "outline"
+
+
+def test_novelize_chapter_endpoint_saves_script_and_novel_draft(tmp_path: Path):
+    app = build_novelize_chapter_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        draft = services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="chapter_draft",
+            title="第一章旧稿",
+            content="场景：书院门口\n项羽：先生，你真能改命吗？",
+            source_chain_id=None,
+            created_by="chapter_writer_agent",
+            chapter_number=1,
+            volume_number=1,
+            room_stage="stage3_director",
+        )
+        chapter = services.chapter_sequence_service.record_artifact(
+            project_id,
+            draft,
+            chapter_number=1,
+            chapter_title="第一章 霸王问策",
+            volume_number=1,
+        )
+        assert chapter is not None
+
+        response = client.post(f"/api/projects/{project_id}/chapters/{chapter.chapter_id}/novelize")
+        assert response.status_code == 200
+        payload = response.json()
+
+        current_chapter = next(item for item in payload["snapshot"]["chapters"] if item["chapter_id"] == chapter.chapter_id)
+        script_artifacts = [
+            item
+            for item in payload["snapshot"]["artifacts"]
+            if item["kind"] == "chapter_script" and item["chapter_number"] == 1
+        ]
+        draft_artifacts = [
+            item
+            for item in payload["snapshot"]["artifacts"]
+            if item["kind"] == "chapter_draft" and item["chapter_number"] == 1
+        ]
+
+        assert len(script_artifacts) == 1
+        assert len(draft_artifacts) == 2
+        assert current_chapter["metadata"]["script_artifact_id"] == script_artifacts[0]["artifact_id"]
+        assert draft_artifacts[-1]["version"] == 2
+        assert "晨雾还未散尽" in draft_artifacts[-1]["content"]
+
+
+def test_novelize_chapter_endpoint_accepts_legacy_draft_without_volume_number(tmp_path: Path):
+    app = build_novelize_chapter_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        legacy_draft = services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="chapter_draft",
+            title="legacy draft",
+            content="[11:00 lab]\n\"We are back underground.\"",
+            source_chain_id=None,
+            created_by="chapter_writer_agent",
+            chapter_number=1,
+            volume_number=None,
+            room_stage="stage3_director",
+        )
+        chapter = services.chapter_sequence_service.record_artifact(
+            project_id,
+            legacy_draft,
+            chapter_number=1,
+            chapter_title="Legacy Chapter 1",
+            volume_number=1,
+        )
+        assert chapter is not None
+        assert chapter.volume_number == 1
+        assert legacy_draft.volume_number is None
+
+        response = client.post(f"/api/projects/{project_id}/chapters/{chapter.chapter_id}/novelize")
+        assert response.status_code == 200
+        payload = response.json()
+
+        current_chapter = next(item for item in payload["snapshot"]["chapters"] if item["chapter_id"] == chapter.chapter_id)
+        script_artifacts = [
+            item
+            for item in payload["snapshot"]["artifacts"]
+            if item["kind"] == "chapter_script" and item["chapter_number"] == 1
+        ]
+        draft_artifacts = [
+            item
+            for item in payload["snapshot"]["artifacts"]
+            if item["kind"] == "chapter_draft" and item["chapter_number"] == 1
+        ]
+
+        assert len(script_artifacts) == 1
+        assert len(draft_artifacts) == 2
+        assert current_chapter["metadata"]["script_artifact_id"] == script_artifacts[0]["artifact_id"]
+        assert draft_artifacts[-1]["volume_number"] == 1
+
+
+def test_save_artifact_processor_defaults_volume_number_to_one_when_omitted(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        processor = session.runtime.workspace.get_processor("save_artifact")
+        assert processor is not None
+
+        response_packet = processor.core_process(
+            InfoPacket(
+                id="save-artifact-default-volume",
+                sender_id="chapter_writer_agent_runtimeid",
+                parent_id="save-artifact-default-volume-parent",
+                chain_id=snapshot["chain_id"],
+                content={
+                    "kind": "chapter_draft",
+                    "title": "draft without volume",
+                    "content": "A test draft body.",
+                    "chapter_number": 1,
+                    "chapter_title": "Chapter One",
+                    "room_stage": "stage3_director",
+                },
+                type=PacketType.CALL,
+                timestamp=datetime.now(),
+            )
+        )
+
+        payload = response_packet.content
+        assert payload["volume_number"] == 1
+        assert payload["metadata"]["volume_number"] == 1
+        assert payload["chapter"] is not None
+        assert payload["chapter"]["volume_number"] == 1
+
+        saved = studio.backend.services.artifact_service.load_latest_artifact(
+            project_id,
+            "chapter_draft",
+            chapter_number=1,
+            volume_number=1,
+        )
+        assert saved is not None
+        assert saved.volume_number == 1
 
 
 def test_chat_stream_emits_job_update_and_complete_events(tmp_path: Path):
@@ -1961,6 +2768,173 @@ def test_snapshot_conversation_includes_outline_artifact_content(tmp_path: Path)
 
         assert "三幕九转总纲" in conversation_text
         assert "第一幕：立势。第二幕：反转。第三幕：收束。" in conversation_text
+
+
+def test_snapshot_conversation_includes_non_outline_artifact_content(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-chapter-brief-visible"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        response_packet = InfoPacket(
+            id="save-brief-response",
+            sender_id="save_artifact_runtimeid",
+            parent_id="save-brief-call",
+            chain_id=chain_id,
+            content={
+                "kind": "chapter_brief",
+                "title": "Chapter 1 Brief",
+                "content": "Set up the duel, reveal the hidden debt, and end on the broken gate clue.",
+            },
+            type=PacketType.RESPONSE,
+            timestamp=datetime.now(),
+            _metadata={"tool_name": "save_artifact", "requester": "world_spirit_agent_runtimeid"},
+        )
+        session.runtime.workspace.info_manager.save(response_packet)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+
+        assert "Chapter 1 Brief" in conversation_text
+        assert "Set up the duel, reveal the hidden debt, and end on the broken gate clue." in conversation_text
+
+
+def test_snapshot_conversation_includes_stage_tool_results(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-stage-results-visible"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        base_time = datetime.now()
+        packets = [
+            InfoPacket(
+                id="publish-canon-response",
+                sender_id="publish_canon_runtimeid",
+                parent_id="publish-canon-call",
+                chain_id=chain_id,
+                content={
+                    "category": "world",
+                    "title": "Moon Archive Access",
+                    "content": "Only crowned heirs may enter the moon archive.",
+                    "status": "proposed",
+                },
+                type=PacketType.RESPONSE,
+                timestamp=base_time,
+                _metadata={"tool_name": "publish_canon", "requester": "world_spirit_agent_runtimeid"},
+            ),
+            InfoPacket(
+                id="save-acceptance-result-response",
+                sender_id="save_acceptance_result_runtimeid",
+                parent_id="save-acceptance-result-call",
+                chain_id=chain_id,
+                content={
+                    "result_type": "artifact",
+                    "title": "World Phase Packet",
+                    "summary": "World packet saved for downstream rooms.",
+                    "content": "The world packet now includes the rules, factions, and central conflict ladder.",
+                },
+                type=PacketType.RESPONSE,
+                timestamp=base_time + timedelta(seconds=1),
+                _metadata={"tool_name": "save_acceptance_result", "requester": "world_spirit_agent_runtimeid"},
+            ),
+            InfoPacket(
+                id="review-acceptance-result-response",
+                sender_id="review_acceptance_result_runtimeid",
+                parent_id="review-acceptance-result-call",
+                chain_id=chain_id,
+                content={
+                    "title": "World Phase Review",
+                    "review_score": 91,
+                    "review_passed": True,
+                    "review_reason": "The phase output is consistent and ready for the next stage.",
+                    "review_gaps": [],
+                },
+                type=PacketType.RESPONSE,
+                timestamp=base_time + timedelta(seconds=2),
+                _metadata={"tool_name": "review_acceptance_result", "requester": "acceptance_reviewer_agent_runtimeid"},
+            ),
+            InfoPacket(
+                id="complete-acceptance-item-response",
+                sender_id="complete_acceptance_item_runtimeid",
+                parent_id="complete-acceptance-item-call",
+                chain_id=chain_id,
+                content={
+                    "title": "World Phase Closure",
+                    "latest_result": {
+                        "summary": "World rules and core conflict are now stable.",
+                        "review_score": 91,
+                        "review_passed": True,
+                        "review_reason": "The phase output is consistent and ready for the next stage.",
+                    },
+                },
+                type=PacketType.RESPONSE,
+                timestamp=base_time + timedelta(seconds=3),
+                _metadata={"tool_name": "complete_acceptance_item", "requester": "world_spirit_agent_runtimeid"},
+            ),
+            InfoPacket(
+                id="approve-canon-response",
+                sender_id="approve_canon_runtimeid",
+                parent_id="approve-canon-call",
+                chain_id=chain_id,
+                content={"approved_count": 2},
+                type=PacketType.RESPONSE,
+                timestamp=base_time + timedelta(seconds=4),
+                _metadata={"tool_name": "approve_canon", "requester": "world_spirit_agent_runtimeid"},
+            ),
+        ]
+        for packet in packets:
+            session.runtime.workspace.info_manager.save(packet)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+
+        assert "Moon Archive Access" in conversation_text
+        assert "Only crowned heirs may enter the moon archive." in conversation_text
+        assert "World Phase Packet" in conversation_text
+        assert "The world packet now includes the rules, factions, and central conflict ladder." in conversation_text
+        assert "World Phase Review" in conversation_text
+        assert "The phase output is consistent and ready for the next stage." in conversation_text
+        assert "World Phase Closure" in conversation_text
+        assert "World rules and core conflict are now stable." in conversation_text
+        assert "2 条待确认设定" in conversation_text
 
 
 def test_snapshot_includes_rollover_ancestor_chains(tmp_path: Path):

@@ -24,6 +24,22 @@ class ChatRequest(BaseModel):
     acceptance_item_id: str | None = Field(default=None, max_length=120)
     timeout: float | None = Field(default=None, ge=1.0, le=300.0)
 
+
+class TruncateChatHistoryRequest(BaseModel):
+    packet_id: str = Field(min_length=1, max_length=160)
+    chain_id: str | None = Field(default=None, max_length=160)
+    room_stage: str | None = Field(default=None, max_length=120)
+    post_id: str | None = Field(default=None, max_length=120)
+    inclusive: bool = False
+
+
+class RegenerateChatReplyRequest(BaseModel):
+    packet_id: str = Field(min_length=1, max_length=160)
+    chain_id: str | None = Field(default=None, max_length=160)
+    room_stage: str | None = Field(default=None, max_length=120)
+    post_id: str | None = Field(default=None, max_length=120)
+    timeout: float | None = Field(default=None, ge=1.0, le=300.0)
+
 class InviteAgentRequest(BaseModel):
     agent_id: str = Field(min_length=1, max_length=120)
 

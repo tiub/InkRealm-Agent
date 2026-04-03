@@ -2,8 +2,19 @@
 
 import "@/test/setup";
 
-import { closeChannelPost, createChannelPost, createChannelPostObjection, publishChannelPost, requestChannelPostReview, resolveMaterialImpact, streamChat } from "@/lib/api";
-import type { ChannelPost, MaterialImpactLink, ProjectSnapshot, PublicMaterial, Room } from "@/lib/types";
+import {
+  closeChannelPost,
+  createChannelPost,
+  createChannelPostObjection,
+  fetchProjectSnapshot,
+  publishChannelPost,
+  regenerateChatReply,
+  requestChannelPostReview,
+  resolveMaterialImpact,
+  streamChat,
+  truncateChatHistory,
+} from "@/lib/api";
+import type { AgentProfile, ChannelPost, MaterialImpactLink, ProjectSnapshot, PublicMaterial, Room } from "@/lib/types";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -15,10 +26,13 @@ vi.mock("@/lib/api", () => ({
   closeChannelPost: vi.fn(),
   createChannelPost: vi.fn(),
   createChannelPostObjection: vi.fn(),
+  fetchProjectSnapshot: vi.fn(),
   publishChannelPost: vi.fn(),
+  regenerateChatReply: vi.fn(),
   requestChannelPostReview: vi.fn(),
   resolveMaterialImpact: vi.fn(),
   streamChat: vi.fn(),
+  truncateChatHistory: vi.fn(),
 }));
 
 vi.mock("sonner", () => ({
@@ -37,7 +51,7 @@ function createRoom(stage: string, title: string): Room {
     description: `${title} description`,
     owner_agent_id: "agent-owner",
     owner_agent_name: "world_spirit_agent",
-    owner_agent_label: "World Owner",
+    owner_agent_label: "世界主理",
     chain_id: `chain-${stage}`,
     chain_aliases: [`chain-${stage}`],
     latest_activity_at: "2026-04-02T10:00:00Z",
@@ -46,6 +60,57 @@ function createRoom(stage: string, title: string): Room {
     sort_order: stage === "stage1_world" ? 0 : 10,
     created_at: "2026-04-02T08:00:00Z",
     updated_at: "2026-04-02T10:00:00Z",
+  };
+}
+
+function createAgentProfileFixture(
+  agentId: string,
+  label: string,
+  overrides: Partial<AgentProfile> = {}
+): AgentProfile {
+  return {
+    agent_id: agentId,
+    project_id: "project-1",
+    name: `${agentId}_name`,
+    label,
+    description: `${label}负责推动当前房间协作继续前进。`,
+    kind: "specialist",
+    source: "project",
+    status: "active",
+    system_prompt: `${label}的系统提示词`,
+    effective_system_prompt: `${label}的当前生效提示词`,
+    permissions: {
+      tool_permissions: ["query_history"],
+      delegation_permissions: ["delegate_specialist"],
+      readable_resources: [
+        {
+          key: `${agentId}-canon`,
+          label: `${label}设定资料`,
+          description: `${label}可以读取当前项目的设定资料。`,
+          scope: "room",
+          resource_kind: "canon",
+          supports_detail: true,
+          detail_key: `${agentId}-canon`,
+        },
+      ],
+      writable_resources: [
+        {
+          key: `${agentId}-artifact`,
+          label: `${label}笔记`,
+          description: `${label}可以写入当前房间的工作笔记。`,
+          scope: "room",
+          resource_kind: "artifact",
+          supports_detail: true,
+          detail_key: `${agentId}-artifact`,
+        },
+      ],
+      file_access_scope: [],
+      permission_note: `${label}的权限备注`,
+    },
+    metadata: {},
+    created_at: "2026-04-02T08:00:00Z",
+    updated_at: "2026-04-02T10:00:00Z",
+    ...overrides,
   };
 }
 
@@ -319,6 +384,469 @@ describe("ChannelPostWorkspace", () => {
     await user.click(screen.getByRole("button", { name: /Published Character Post/i }));
 
     expect(onSelectPost).toHaveBeenCalledWith("post-character");
+  });
+
+  it("rewinds the current post chain from a selected message", async () => {
+    const user = userEvent.setup();
+    const currentPost = createChannelPostFixture("post-world", "World Rule Draft", "world_rule", "discussing");
+    const nextSnapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "user",
+          content: "First kept message",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-keep",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(truncateChatHistory).mockResolvedValue({
+      project_id: "project-1",
+      chain_id: currentPost.current_chain_id,
+      post_id: currentPost.post_id,
+      packet_id: "packet-keep",
+      deleted_packet_count: 2,
+      snapshot: nextSnapshot,
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    const snapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "user",
+          content: "First kept message",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-keep",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant",
+          content: "Second message should be removed",
+          label: "世界主理",
+          sender: "world_spirit_agent",
+          packet_id: "packet-remove",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    });
+    const onSnapshotChange = vi.fn();
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={snapshot}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getAllByRole("button", { name: /回退到这里/i })[0]);
+    await user.click(screen.getByRole("button", { name: "确认回退" }));
+
+    await waitFor(() => {
+      expect(truncateChatHistory).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-keep",
+        chain_id: currentPost.current_chain_id,
+        room_stage: "stage1_world",
+        post_id: currentPost.post_id,
+      });
+    });
+    expect(fetchProjectSnapshot).toHaveBeenCalledWith("project-1", "stage1_world", currentPost.post_id);
+    expect(onSnapshotChange).toHaveBeenCalledWith(nextSnapshot);
+  });
+
+  it("can rewind a post discussion including the selected message itself", async () => {
+    const user = userEvent.setup();
+    const currentPost = createChannelPostFixture("post-world", "World Rule Draft", "world_rule", "discussing");
+    const nextSnapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [],
+    });
+    vi.mocked(truncateChatHistory).mockResolvedValue({
+      project_id: "project-1",
+      chain_id: currentPost.current_chain_id,
+      post_id: currentPost.post_id,
+      packet_id: "packet-keep",
+      deleted_packet_count: 2,
+      snapshot: nextSnapshot,
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    const snapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "assistant",
+          content: "Delete me too",
+          label: "世界主理",
+          sender: "world_spirit_agent",
+          packet_id: "packet-keep",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant",
+          content: "Remove the later reply as well",
+          label: "世界主理",
+          sender: "world_spirit_agent",
+          packet_id: "packet-remove",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    });
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={snapshot}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getAllByRole("button", { name: /回退到这里/i })[0]);
+    await user.click(screen.getByRole("checkbox", { name: /连这条消息一起删除/i }));
+    await user.click(screen.getByRole("button", { name: "确认回退" }));
+
+    await waitFor(() => {
+      expect(truncateChatHistory).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-keep",
+        chain_id: currentPost.current_chain_id,
+        room_stage: "stage1_world",
+        post_id: currentPost.post_id,
+        inclusive: true,
+      });
+    });
+  });
+
+  it("can regenerate a post reply", async () => {
+    const user = userEvent.setup();
+    const currentPost = createChannelPostFixture("post-world", "World Rule Draft", "world_rule", "discussing");
+    const nextSnapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "user",
+          content: "Please answer again.",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-user",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant",
+          content: "A regenerated reply",
+          label: "世界主理",
+          sender: "world_spirit_agent",
+          packet_id: "packet-new-reply",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    });
+    vi.mocked(regenerateChatReply).mockResolvedValue({
+      project_id: "project-1",
+      chain_id: currentPost.current_chain_id,
+      post_id: currentPost.post_id,
+      acceptance_item_id: null,
+      regenerated_from_packet_id: "packet-reply",
+      reply: "A regenerated reply",
+      snapshot: nextSnapshot,
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    const snapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "user",
+          content: "Please answer again.",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-user",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+        {
+          role: "assistant",
+          content: "Original reply",
+          label: "世界主理",
+          sender: "world_spirit_agent",
+          packet_id: "packet-reply",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:01:00Z",
+        },
+      ],
+    });
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={snapshot}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "重新回答" }));
+    await user.click(screen.getByRole("button", { name: "确认重新生成" }));
+
+    await waitFor(() => {
+      expect(regenerateChatReply).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-reply",
+        chain_id: currentPost.current_chain_id,
+        room_stage: "stage1_world",
+        post_id: currentPost.post_id,
+      });
+    });
+  });
+
+  it("quotes a message into the composer", async () => {
+    const user = userEvent.setup();
+    const currentPost = createChannelPostFixture("post-world", "World Rule Draft", "world_rule", "discussing");
+    const snapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "assistant",
+          content: "请基于这条消息继续细化人物冲突。",
+          label: "世界主理",
+          sender: "world_spirit_agent",
+          packet_id: "packet-quote",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:00:00Z",
+        },
+      ],
+    });
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={snapshot}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "引用这条消息" }));
+
+    const composer = screen.getByPlaceholderText("围绕当前帖子继续讨论...");
+    expect((composer as HTMLTextAreaElement).value).toContain("引用消息（世界主理");
+    expect((composer as HTMLTextAreaElement).value).toContain("请基于这条消息继续细化人物冲突。");
+  });
+
+  it("keeps the post composer empty when the user message was already persisted before a stream error", async () => {
+    const user = userEvent.setup();
+    const currentPost = createChannelPostFixture("post-world", "World Rule Draft", "world_rule", "discussing");
+    const nextSnapshot = createSnapshot({
+      current_post: currentPost,
+      chain_id: currentPost.current_chain_id,
+      conversation: [
+        {
+          role: "user",
+          content: "请继续围绕这个设定推进。",
+          label: "用户",
+          sender: "user",
+          packet_id: "packet-user-sent",
+          chain_id: currentPost.current_chain_id,
+          acceptance_item_id: null,
+          timestamp: "2026-04-02T10:03:00Z",
+        },
+      ],
+    });
+    const onSnapshotChange = vi.fn();
+
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onError?.({
+        project_id: "project-1",
+        chain_id: currentPost.current_chain_id,
+        post_id: currentPost.post_id,
+        reply: "",
+        error: "帖子链后处理失败",
+        snapshot: nextSnapshot,
+      } as never);
+    });
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={createSnapshot({
+          current_post: currentPost,
+          chain_id: currentPost.current_chain_id,
+        })}
+        onSnapshotChange={onSnapshotChange}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    const composer = screen.getByPlaceholderText(/围绕当前帖子继续讨论/i) as HTMLTextAreaElement;
+    await user.type(composer, "请继续围绕这个设定推进。");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    await waitFor(() => {
+      expect(onSnapshotChange).toHaveBeenCalledWith(nextSnapshot);
+    });
+    expect(composer.value).toBe("");
+  });
+
+  it("opens room agent details in a dialog", async () => {
+    const user = userEvent.setup();
+    const ownerAgent = createAgentProfileFixture("agent-owner", "世界主理", {
+      kind: "owner",
+      name: "world_owner_agent",
+    });
+    const specialistAgent = createAgentProfileFixture("agent-specialist", "设定顾问", {
+      name: "lore_specialist_agent",
+      description: "负责跟踪世界细节与连续性约束。",
+      effective_system_prompt: "设定顾问的提示词预览",
+      permissions: {
+        tool_permissions: ["query_history", "query_canon"],
+        delegation_permissions: ["delegate_specialist", "review_project_agent"],
+        readable_resources: [
+          {
+            key: "lore-canon",
+            label: "世界设定资料",
+            description: "读取当前房间相关的设定条目。",
+            scope: "room",
+            resource_kind: "canon",
+            supports_detail: true,
+            detail_key: "lore-canon",
+          },
+        ],
+        writable_resources: [
+          {
+            key: "lore-notes",
+            label: "设定工作笔记",
+            description: "写入房间级别的设定参考笔记。",
+            scope: "room",
+            resource_kind: "artifact",
+            supports_detail: true,
+            detail_key: "lore-notes",
+          },
+        ],
+        file_access_scope: [],
+      },
+    });
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={createSnapshot({
+          room_members: [ownerAgent, specialistAgent],
+        })}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    expect(screen.getByText("参与角色")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /世界主理/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /设定顾问/i })).toBeTruthy();
+    expect(screen.queryByText("智能体详情")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: /设定顾问/i }));
+
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(screen.getByText("智能体详情")).toBeTruthy();
+    expect(screen.getByText("设定顾问的提示词预览")).toBeTruthy();
+
+    await user.click(screen.getByLabelText("agent-detail-nav-tool-query_canon"));
+    expect(screen.getByText("工具详情")).toBeTruthy();
+    expect(screen.getByText(/查询项目中的设定条目/i)).toBeTruthy();
+
+    await user.click(screen.getByLabelText("agent-detail-nav-readable-lore-canon"));
+    expect(screen.getByText("可读资料详情")).toBeTruthy();
+    expect(screen.getAllByText("世界设定资料").length).toBeGreaterThan(0);
+    expect(screen.getByText("读取当前房间相关的设定条目。")).toBeTruthy();
+  });
+  it("keeps the post view separate from the channel main chain", async () => {
+    const onSelectPost = vi.fn();
+
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={createSnapshot({
+          current_post: null,
+          channel_posts_by_room: {
+            stage1_world: [
+              createChannelPostFixture("post-world", "World Rule Draft", "world_rule", "discussing"),
+              createChannelPostFixture("post-character", "Character Hook", "character", "published"),
+            ],
+            stage2_outline: [],
+          },
+        })}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={onSelectPost}
+        isRoomSwitching={false}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onSelectPost).toHaveBeenCalledWith("post-world");
+    });
+    expect(screen.queryByText("频道主链")).toBeNull();
+    expect(screen.getByText("帖子流说明")).toBeTruthy();
+    expect(screen.getByText("最近帖子")).toBeTruthy();
+  });
+  it("shows an empty-state title instead of a perpetual switching title when the room has no posts", () => {
+    render(
+      <ChannelPostWorkspace
+        projectId="project-1"
+        snapshot={createSnapshot({
+          current_post: null,
+          channel_posts_by_room: {
+            stage1_world: [],
+            stage2_outline: [],
+          },
+        })}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        onSelectPost={vi.fn()}
+        isRoomSwitching={false}
+      />
+    );
+
+    expect(screen.getByText("当前频道暂无帖子")).toBeTruthy();
+    expect(screen.queryByText("正在切换帖子...")).toBeNull();
   });
 });
 

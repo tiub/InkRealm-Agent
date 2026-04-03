@@ -494,6 +494,11 @@ class AgentWorldStudio:
 
             session = self._ensure_session_has_processor(project_id, session, relay_target)
             previous_count = count_normal_packets(session.runtime, chain_id, [relay_target])
+            previous_error_ids = {
+                packet.id
+                for packet in get_chain_packets(session.runtime.workspace, chain_id)
+                if packet.type == PacketType.ERROR
+            }
             relay_request = self._build_internal_message(
                 project_id,
                 stage,
@@ -516,6 +521,7 @@ class AgentWorldStudio:
                 timeout=timeout,
                 sender_prefixes=[relay_target],
                 max_total_timeout=max(timeout * 2, timeout + 20.0),
+                existing_error_ids=previous_error_ids,
             )
             current_target = relay_target
             visited_targets.add(relay_target)
@@ -631,6 +637,11 @@ class AgentWorldStudio:
             post_id=post_id,
         )
         previous_count = count_normal_packets(session.runtime, active_chain_id, [target_processor])
+        previous_error_ids = {
+            packet.id
+            for packet in get_chain_packets(session.runtime.workspace, active_chain_id)
+            if packet.type == PacketType.ERROR
+        }
         previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, active_chain_id)}
         self._dispatch_request(
             session.runtime,
@@ -648,6 +659,7 @@ class AgentWorldStudio:
             timeout=timeout,
             sender_prefixes=[target_processor],
             max_total_timeout=max(timeout * 2, timeout + 20.0),
+            existing_error_ids=previous_error_ids,
         )
         reply_packet, session = self._follow_agent_mentions(
             session=session,
@@ -927,15 +939,10 @@ class AgentWorldStudio:
         return "stage3_director", "@director 请继续生成下一章。"
 
     def _build_autopilot_instruction_v3(self, project_id: str, workflow: WorkflowState) -> tuple[str, str | None, str]:
-        if workflow.stage == "empty":
-            return "stage1_world", None, "请先建立世界设定，并给我几个核心设定提案。"
-        if workflow.stage == "awaiting_canon_confirmation":
-            return "stage1_world", None, "我确认这些设定，并继续生成故事大纲。"
-
+        target_room_stage, fallback_instruction = self._build_autopilot_instruction(workflow)
         acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
-        target_room_stage = acceptance_state["project_summary"].get("current_room_stage")
-        target_item_id = acceptance_state["project_summary"].get("current_item_id")
-        if target_room_stage and target_item_id:
+        target_item_id = acceptance_state["summary_by_room"].get(target_room_stage, {}).get("current_item_id")
+        if target_item_id:
             target_item = next(
                 (
                     item
@@ -949,23 +956,16 @@ class AgentWorldStudio:
                 direction = str(target_item.get("discussion_direction") or "").strip()
                 expected = str(target_item.get("expected_result") or "").strip()
                 if target_item.get("status") == "review_pending":
-                    instruction = f"请围绕「{title}」复核当前结果是否满足验收标准，必要时补齐缺口后再收口。"
+                    instruction = f"{fallback_instruction} 并请围绕当前验收项「{title}」复核结果是否满足验收标准，必要时补齐缺口后再收口。"
                 else:
-                    instruction = f"请先围绕当前验收项「{title}」继续讨论，并产出可写入的阶段结果。"
+                    instruction = f"{fallback_instruction} 当前优先补齐本频道验收项「{title}」，并产出可写入的阶段结果。"
                 if direction:
                     instruction += f" 讨论方向：{direction}"
                 if expected:
                     instruction += f" 目标结果：{expected}"
                 return target_room_stage, target_item_id, instruction
 
-        missing = set(workflow.chapter_gate.get("missing", []))
-        if workflow.stage == "ready_for_outline" or "outline" in missing:
-            return "stage1_world", None, "请基于当前已确认设定生成故事大纲。"
-        if workflow.stage == "ready_for_detail_outline" or "chapter_plan" in missing:
-            return "stage2_outline", None, "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
-        if workflow.stage == "ready_for_director_review" or "director_notes" in missing:
-            return "stage3_director", None, "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
-        return "stage3_director", None, "@director 请继续生成下一章。"
+        return target_room_stage, None, fallback_instruction
 
     def _extract_user_proxy_request(self, reply: str, fallback_instruction: str) -> tuple[str, str]:
         cleaned = str(reply or "").strip()
@@ -1008,6 +1008,11 @@ class AgentWorldStudio:
         room_stage, acceptance_item_id, fallback_instruction = self._build_autopilot_instruction_v3(project_id, workflow)
         active_chain_id = self._resolve_chain(project_id, room_stage)
         previous_count = count_normal_packets(runtime, active_chain_id, ["user_proxy_agent"])
+        previous_error_ids = {
+            packet.id
+            for packet in get_chain_packets(runtime.workspace, active_chain_id)
+            if packet.type == PacketType.ERROR
+        }
         planning_prompt = self._build_user_proxy_prompt(
             project_id=project_id,
             workflow=workflow,
@@ -1034,6 +1039,7 @@ class AgentWorldStudio:
                 timeout=proxy_timeout,
                 sender_prefixes=["user_proxy_agent"],
                 max_total_timeout=max(proxy_timeout + 10.0, proxy_timeout * 2),
+                existing_error_ids=previous_error_ids,
             )
             instruction, instruction_source = self._extract_user_proxy_request(proxy_reply, fallback_instruction)
             proxy_ms = int((time.perf_counter() - proxy_started) * 1000)
@@ -1412,6 +1418,19 @@ class AgentWorldStudio:
     def list_project_chapters(self, project_id: str) -> list[dict]:
         return [chapter.to_dict() for chapter in self.backend.services.chapter_sequence_service.list_project_chapters(project_id)]
 
+    def _get_project_chapter(self, project_id: str, chapter_id: str):
+        chapter = next(
+            (
+                item
+                for item in self.backend.services.chapter_sequence_service.list_project_chapters(project_id)
+                if item.chapter_id == chapter_id
+            ),
+            None,
+        )
+        if chapter is None:
+            raise ValueError(f"Unknown chapter_id for project: {chapter_id}")
+        return chapter
+
     def list_project_characters(self, project_id: str) -> list[dict]:
         return [character.to_dict() for character in self.backend.services.character_registry_service.list_project_characters(project_id)]
 
@@ -1540,6 +1559,82 @@ class AgentWorldStudio:
         project_acceptance_summary = self.backend.services.build_acceptance_snapshot(project_id)["project_summary"]
         result["project_acceptance_summary"] = project_acceptance_summary
         result["room_gate_summary"] = _compat_room_gate_summary(project_acceptance_summary)
+        return result
+
+    def novelize_chapter(
+        self,
+        project_id: str,
+        chapter_id: str,
+        chain_id: str | None = None,
+        room_stage: str | None = None,
+        timeout: float = 120.0,
+    ) -> dict:
+        chapter = self._get_project_chapter(project_id, chapter_id)
+        cached_artifacts = None
+
+        def _resolve_linked_artifact(artifact_id: str | None):
+            nonlocal cached_artifacts
+            if not artifact_id:
+                return None
+            if cached_artifacts is None:
+                cached_artifacts = self.backend.services.artifact_service.list_project_artifacts(project_id)
+            for artifact in cached_artifacts:
+                if artifact.artifact_id == artifact_id:
+                    return artifact
+            return None
+
+        def _load_chapter_source_artifact(kind: str, linked_artifact_id: str | None = None):
+            artifact = _resolve_linked_artifact(linked_artifact_id)
+            if artifact is not None:
+                return artifact
+            artifact = self.backend.services.artifact_service.load_latest_artifact(
+                project_id,
+                kind,
+                chapter_number=chapter.chapter_number,
+                volume_number=chapter.volume_number,
+            )
+            if artifact is not None or chapter.volume_number is None:
+                return artifact
+            return self.backend.services.artifact_service.load_latest_artifact(
+                project_id,
+                kind,
+                chapter_number=chapter.chapter_number,
+            )
+
+        script_artifact_id = None
+        if isinstance(chapter.metadata, dict):
+            raw_script_artifact_id = chapter.metadata.get("script_artifact_id")
+            if isinstance(raw_script_artifact_id, str) and raw_script_artifact_id.strip():
+                script_artifact_id = raw_script_artifact_id.strip()
+
+        latest_script = _load_chapter_source_artifact("chapter_script", script_artifact_id)
+        latest_draft = _load_chapter_source_artifact("chapter_draft", chapter.draft_artifact_id)
+        if latest_script is None and latest_draft is None:
+            raise ValueError("Current chapter has no script or draft content to rewrite.")
+
+        target_stage = room_stage or "stage3_director"
+        source_summary = []
+        if latest_script is not None:
+            source_summary.append(f"现有 chapter_script={latest_script.title}")
+        if latest_draft is not None:
+            source_summary.append(f"现有 chapter_draft={latest_draft.title}")
+        source_text = "；".join(source_summary) if source_summary else "当前只有章节记录"
+        message = (
+            f"@chapter 请处理第 {chapter.chapter_number} 章《{chapter.title}》。"
+            f"{source_text}。"
+            f"请先读取第 {chapter.chapter_number} 章现有的 chapter_script / chapter_draft。"
+            "如果当前只有剧本式 draft，请先把剧本式内容单独保存为 kind=chapter_script。"
+            "随后在不改变既有剧情事实、角色关系、顺序与结局走向的前提下，改写并保存为适合直接阅读的小说正文 kind=chapter_draft。"
+            "保存时请沿用相同的 chapter_number、volume_number、chapter_title 和 room_stage。"
+        )
+        result = self._send_message_sync(
+            project_id=project_id,
+            message=message,
+            chain_id=chain_id,
+            timeout=timeout,
+            room_stage=target_stage,
+        )
+        result["chapter_id"] = chapter.chapter_id
         return result
 
     def cancel_canon_entry(self, project_id: str, canon_id: str) -> dict:
@@ -2006,6 +2101,230 @@ class AgentWorldStudio:
             post_id=post_id,
             acceptance_item_id=acceptance_item_id,
         )
+
+    def truncate_chat_history(
+        self,
+        project_id: str,
+        packet_id: str,
+        *,
+        chain_id: str | None = None,
+        room_stage: str | None = None,
+        post_id: str | None = None,
+        inclusive: bool = False,
+    ) -> dict:
+        session = self._get_or_create_session(project_id)
+        stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
+        active_chain_id = self._resolve_chain(project_id, stage, None, post_id=post_id)
+        manager = session.runtime.workspace.info_manager
+        packet = manager.get_by_id(packet_id)
+        if packet is None:
+            raise ValueError(f"Unknown packet_id: {packet_id}")
+        target_chain_id = chain_id or packet.chain_id
+        if packet.chain_id != target_chain_id:
+            raise ValueError("Selected message does not belong to the specified chat chain.")
+
+        visible_chain_ids = self._snapshot_builder._snapshot_chain_ids(
+            session.runtime,
+            project_id,
+            stage,
+            active_chain_id,
+            current_post_id=post_id,
+        )
+        if target_chain_id not in visible_chain_ids:
+            raise ValueError("Selected message does not belong to the current visible chat history.")
+
+        visible_packets = self._snapshot_builder._iter_snapshot_packets(session.runtime, visible_chain_ids)
+        selected_index = next((index for index, item in enumerate(visible_packets) if item.id == packet_id), -1)
+        if selected_index < 0:
+            raise ValueError("Selected message does not belong to the current visible chat history.")
+        delete_start = selected_index if inclusive else selected_index + 1
+        delete_packet_ids = [item.id for item in visible_packets[delete_start:]]
+        deleted_packet_count = manager.delete_by_ids(delete_packet_ids)
+
+        snapshot_chain_id = active_chain_id
+        if target_chain_id != active_chain_id:
+            predecessor_chain_id = self._snapshot_builder._find_rollover_predecessor(session.runtime, target_chain_id)
+            if post_id:
+                self.backend.services.channel_post_service.switch_post_chain(
+                    post_id,
+                    current_chain_id=target_chain_id,
+                    previous_chain_id=predecessor_chain_id,
+                    metadata={"updated_by": "truncate"},
+                )
+            else:
+                room, _ = self._ensure_room_thread(project_id, stage)
+                self.backend.services.room_thread_service.switch_chain(
+                    room,
+                    current_chain_id=target_chain_id,
+                    previous_chain_id=predecessor_chain_id,
+                    metadata={"updated_by": "truncate"},
+                )
+            snapshot_chain_id = target_chain_id
+        snapshot = self.get_snapshot(
+            project_id,
+            chain_id=snapshot_chain_id,
+            room_stage=stage,
+            post_id=post_id,
+            persist_active_room=False,
+        )
+        return {
+            "project_id": project_id,
+            "chain_id": target_chain_id,
+            "post_id": post_id,
+            "packet_id": packet_id,
+            "deleted_packet_count": deleted_packet_count,
+            "snapshot": snapshot,
+        }
+
+    def regenerate_chat_reply(
+        self,
+        project_id: str,
+        packet_id: str,
+        *,
+        chain_id: str | None = None,
+        room_stage: str | None = None,
+        post_id: str | None = None,
+        timeout: float = 60.0,
+    ) -> dict:
+        session = self._get_or_create_session(project_id)
+        stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
+        active_chain_id = self._resolve_chain(project_id, stage, None, post_id=post_id)
+        manager = session.runtime.workspace.info_manager
+        packet = manager.get_by_id(packet_id)
+        if packet is None:
+            raise ValueError(f"Unknown packet_id: {packet_id}")
+        target_chain_id = chain_id or packet.chain_id
+        if packet.chain_id != target_chain_id:
+            raise ValueError("Selected message does not belong to the specified chat chain.")
+
+        visible_chain_ids = self._snapshot_builder._snapshot_chain_ids(
+            session.runtime,
+            project_id,
+            stage,
+            active_chain_id,
+            current_post_id=post_id,
+        )
+        conversation = self._snapshot_builder._conversation(session.runtime, project_id, visible_chain_ids)
+        selected_index = next((index for index, item in enumerate(conversation) if item.get("packet_id") == packet_id), -1)
+        if selected_index < 0:
+            raise ValueError("Selected message does not belong to the current visible conversation.")
+        selected_item = conversation[selected_index]
+        if str(selected_item.get("role") or "") != "assistant":
+            raise ValueError("Only assistant messages can be regenerated.")
+        previous_user_item = next(
+            (item for item in reversed(conversation[:selected_index]) if str(item.get("role") or "") == "user"),
+            None,
+        )
+        if previous_user_item is None:
+            raise ValueError("No preceding user message was found for regeneration.")
+
+        truncate_result = self.truncate_chat_history(
+            project_id,
+            packet_id,
+            chain_id=target_chain_id,
+            room_stage=stage,
+            post_id=post_id,
+            inclusive=True,
+        )
+
+        session = self._get_or_create_session(project_id)
+        post = self._get_post(project_id, post_id)
+        regenerated_chain_id = str(truncate_result["snapshot"]["chain_id"] or target_chain_id)
+        source_message = str(previous_user_item.get("content") or "").strip()
+        if not source_message:
+            raise ValueError("The preceding user message is empty and cannot be regenerated.")
+        explicit_target, cleaned_message, display_message = self._resolve_target_mention(
+            project_id,
+            stage,
+            source_message,
+            allow_project_agents=True,
+        )
+        target_processor = explicit_target or self._owner_for_stage(project_id, stage)
+        resolved_acceptance_item = self._resolve_acceptance_item(
+            project_id,
+            stage,
+            acceptance_item_id=selected_item.get("acceptance_item_id"),
+            post_id=post_id,
+        )
+        resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
+        if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
+            self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
+        request_message = self._build_internal_message(
+            project_id,
+            stage,
+            cleaned_message or display_message or source_message,
+            acceptance_item_id=resolved_acceptance_item_id,
+            post_id=post_id,
+        )
+        previous_count = count_normal_packets(session.runtime, regenerated_chain_id, [target_processor])
+        previous_error_ids = {
+            existing_packet.id
+            for existing_packet in get_chain_packets(session.runtime.workspace, regenerated_chain_id)
+            if existing_packet.type == PacketType.ERROR
+        }
+        previous_packet_ids = {
+            existing_packet.id for existing_packet in get_chain_packets(session.runtime.workspace, regenerated_chain_id)
+        }
+        self._dispatch_request(
+            session.runtime,
+            chain_id=regenerated_chain_id,
+            sender_id="user",
+            content=request_message,
+            target_processor=target_processor,
+            acceptance_item_id=resolved_acceptance_item_id,
+            hidden_from_snapshot=True,
+        )
+        reply_packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id=regenerated_chain_id,
+            previous_count=previous_count,
+            timeout=timeout,
+            sender_prefixes=[target_processor],
+            max_total_timeout=max(timeout * 2, timeout + 20.0),
+            existing_error_ids=previous_error_ids,
+        )
+        reply_packet, session = self._follow_agent_mentions(
+            session=session,
+            project_id=project_id,
+            stage=stage,
+            chain_id=regenerated_chain_id,
+            initial_packet=reply_packet,
+            initial_target=target_processor,
+            timeout=timeout,
+            acceptance_item_id=resolved_acceptance_item_id,
+        )
+        reply = str(reply_packet.content)
+        session = self._get_or_create_session(project_id)
+        regenerated_chain_id = self._sync_rollover(project_id, stage, session.runtime, regenerated_chain_id, post_id=post_id)
+        stage_advance = self._extract_stage_advance(session.runtime, regenerated_chain_id, previous_packet_ids)
+        active_room_override = self._extract_active_room_override(session.runtime, regenerated_chain_id, previous_packet_ids)
+        next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
+        if active_room_override:
+            next_stage = active_room_override
+        workflow = self._workflow(project_id)
+        self.backend.services.workflow_state_service.upsert(project_id, workflow, active_room_stage=next_stage)
+        snapshot_stage = post.room_stage if post is not None else next_stage
+        final_chain_id = self._resolve_chain(
+            project_id,
+            snapshot_stage,
+            post_id=post_id,
+        )
+        snapshot = self._snapshot_builder.build_snapshot(
+            runtime=session.runtime,
+            project_id=project_id,
+            chain_id=final_chain_id,
+            current_room_stage=snapshot_stage,
+            current_post_id=post_id,
+        )
+        return {
+            "project_id": project_id,
+            "chain_id": final_chain_id,
+            "post_id": post_id,
+            "acceptance_item_id": resolved_acceptance_item_id,
+            "reply": reply,
+            "regenerated_from_packet_id": packet_id,
+            "snapshot": snapshot,
+        }
 
     def create_chat_job(
         self,

@@ -13,7 +13,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
-import { generateNextChapter } from "@/lib/api";
+import { generateNextChapter, novelizeChapter } from "@/lib/api";
 import {
   buildCharacterLinks,
   chapterLabel,
@@ -27,7 +27,6 @@ import type { ProjectSnapshot } from "@/lib/types";
 import CharacterDetailPanel from "./CharacterDetailPanel";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { ScrollArea } from "./ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 
 interface ChapterDetailProps {
@@ -46,13 +45,23 @@ const ChapterDetail = ({
   onSnapshotChange,
 }: ChapterDetailProps) => {
   const [selectedCharacterId, setSelectedCharacterId] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<"content" | "status">("content");
+  const [detailTab, setDetailTab] = useState<"novel" | "script" | "status">("novel");
 
   const chapterMutation = useMutation({
     mutationFn: () => generateNextChapter(projectId),
     onSuccess: (nextSnapshot) => {
       onSnapshotChange(nextSnapshot);
       toast.success("新章节已经生成并写入项目");
+    },
+    onError: (error: Error) => {
+      toast.error(error.message);
+    },
+  });
+  const novelizeMutation = useMutation({
+    mutationFn: () => novelizeChapter(projectId, activeChapter.chapter_id),
+    onSuccess: (nextSnapshot) => {
+      onSnapshotChange(nextSnapshot);
+      toast.success("已生成小说正文，并保留剧本稿。");
     },
     onError: (error: Error) => {
       toast.error(error.message);
@@ -87,8 +96,11 @@ const ChapterDetail = ({
     );
   }
 
-  const { brief, draft } = findChapterArtifacts(activeChapter, snapshot.artifacts);
-  const sceneMeta = extractSceneMeta(activeChapter, brief, draft);
+  const { brief, draft, novelDraft, scriptDraft, draftLooksLikeScript } = findChapterArtifacts(
+    activeChapter,
+    snapshot.artifacts
+  );
+  const sceneMeta = extractSceneMeta(activeChapter, brief, draft, scriptDraft);
   const chapterCharacters = findChapterCharacters(activeChapter, snapshot.artifacts, snapshot.characters);
   const chapterForeshadows = findChapterForeshadows(activeChapter, snapshot.foreshadows);
   const selectedCharacter =
@@ -96,9 +108,28 @@ const ChapterDetail = ({
   const selectedCharacterLinks = selectedCharacterId
     ? buildCharacterLinks(snapshot, selectedCharacterId)
     : [];
+  const scriptDerivedFromDraft = Boolean(scriptDraft && draft && scriptDraft.artifact_id === draft.artifact_id);
+  const showNovelTab = Boolean(novelDraft) || !scriptDraft;
+  const showScriptTab = Boolean(scriptDraft);
+  const tabGridClass =
+    showNovelTab && showScriptTab ? "max-w-[460px] grid-cols-3" : "max-w-[320px] grid-cols-2";
+
+  useEffect(() => {
+    if (detailTab === "novel" && !showNovelTab) {
+      if (showScriptTab) {
+        setDetailTab("script");
+        return;
+      }
+      setDetailTab("status");
+      return;
+    }
+    if (detailTab === "script" && !showScriptTab) {
+      setDetailTab(showNovelTab ? "novel" : "status");
+    }
+  }, [detailTab, showNovelTab, showScriptTab]);
 
   return (
-    <div className="grid min-h-[74vh] gap-5 xl:grid-cols-[248px_minmax(0,1fr)]">
+    <div className="grid h-full min-h-0 gap-5 xl:grid-cols-[248px_minmax(0,1fr)]">
       <aside className="panel-border min-h-0 overflow-hidden rounded-[28px] bg-white">
         <div className="flex items-center justify-between border-b border-border px-5 py-4">
           <div>
@@ -119,7 +150,7 @@ const ChapterDetail = ({
             )}
           </Button>
         </div>
-        <ScrollArea className="h-[calc(74vh-4.5rem)] px-3 py-3">
+        <div className="h-[calc(100%-4.5rem)] overflow-y-auto px-3 py-3">
           <div className="space-y-2.5">
             {chapters.map((chapter) => {
               const active = chapter.chapter_id === activeChapter.chapter_id;
@@ -145,10 +176,10 @@ const ChapterDetail = ({
               );
             })}
           </div>
-        </ScrollArea>
+        </div>
       </aside>
 
-      <section className="panel-border min-h-0 overflow-hidden rounded-[30px] bg-white">
+      <section className="panel-border flex min-h-0 flex-col overflow-hidden rounded-[30px] bg-white">
         <div className="border-b border-border px-6 py-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
             <div>
@@ -158,6 +189,21 @@ const ChapterDetail = ({
               <h2 className="mt-2 font-serif text-4xl font-semibold">{activeChapter.title}</h2>
             </div>
             <div className="flex flex-wrap gap-2">
+              {scriptDraft && !novelDraft ? (
+                <Button variant="outline" size="sm" onClick={() => novelizeMutation.mutate()} disabled={novelizeMutation.isPending}>
+                  {novelizeMutation.isPending ? (
+                    <>
+                      <LoaderCircle className="mr-2 size-4 animate-spin" />
+                      转换中
+                    </>
+                  ) : (
+                    <>
+                      <BookOpenText className="mr-2 size-4" />
+                      转成小说正文
+                    </>
+                  )}
+                </Button>
+              ) : null}
               <Badge variant="outline">{activeChapter.status}</Badge>
               <Badge variant="outline">{sceneMeta.volume}</Badge>
               <Badge variant="outline">{formatDate(activeChapter.updated_at)}</Badge>
@@ -165,139 +211,171 @@ const ChapterDetail = ({
           </div>
         </div>
 
-        <Tabs value={detailTab} onValueChange={(value) => setDetailTab(value as "content" | "status")} className="flex h-full min-h-[64vh] flex-col">
+        <Tabs
+          value={detailTab}
+          onValueChange={(value) => setDetailTab(value as "novel" | "script" | "status")}
+          className="flex min-h-0 flex-1 flex-col"
+        >
           <div className="flex items-center justify-end border-b border-border px-6 py-4">
-            <TabsList className="grid w-[280px] grid-cols-2 bg-accent/60">
-              <TabsTrigger value="content">正文</TabsTrigger>
+            <TabsList className={`grid w-full bg-accent/60 ${tabGridClass}`}>
+              {showNovelTab ? <TabsTrigger value="novel">小说正文</TabsTrigger> : null}
+              {showScriptTab ? <TabsTrigger value="script">剧本稿</TabsTrigger> : null}
               <TabsTrigger value="status">章节状态</TabsTrigger>
             </TabsList>
           </div>
 
-          <TabsContent value="content" className="min-h-0 flex-1">
-            <ScrollArea className="h-[calc(74vh-10rem)] px-6 py-6">
-              <div className="mx-auto max-w-4xl space-y-5">
-                <div className="rounded-[28px] border border-border bg-white px-8 py-8">
-                  <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                    <BookOpenText className="size-4 text-primary" />
-                    正文 / 草稿
-                  </div>
-                  <div className="story-prose mt-6 whitespace-pre-wrap text-[17px] leading-[2.15] text-foreground">
-                    {draft?.content ?? "这一章还没有正文草稿，可以点击“下一章”继续推进。"}
-                  </div>
+          <TabsContent value="novel" className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="mx-auto w-full max-w-[68rem] space-y-5 pb-8">
+              <div className="surface-gradient rounded-[30px] border border-border/80 bg-white/90 px-6 py-8 sm:px-8 lg:px-12">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-muted-foreground">
+                  <BookOpenText className="size-4 text-primary" />
+                  小说正文
+                  {scriptDraft ? <Badge variant="outline">已保留剧本稿</Badge> : null}
                 </div>
+                {novelDraft ? (
+                  <div className="story-prose mt-6 whitespace-pre-wrap text-[17px] leading-[2.15] text-foreground">
+                    {novelDraft.content}
+                  </div>
+                ) : (
+                  <div className="mt-6 rounded-[24px] border border-amber-200 bg-amber-50/80 p-5 text-sm leading-7 text-amber-900">
+                    {draftLooksLikeScript || scriptDraft
+                      ? "当前这一章还没有独立保存的小说正文，现有内容更接近剧本稿。后续生成会优先把剧本稿与小说正文分开保存。"
+                      : "这一章还没有小说正文，可以点击“下一章”继续推进。"}
+                  </div>
+                )}
               </div>
-            </ScrollArea>
+            </div>
           </TabsContent>
 
-          <TabsContent value="status" className="min-h-0 flex-1">
-            <ScrollArea className="h-[calc(74vh-10rem)] px-6 py-6">
-              <div className="space-y-6">
-                <div className="grid gap-4 xl:grid-cols-4">
-                  <div className="rounded-[24px] border border-border bg-accent/35 p-5">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <MapPinned className="size-4 text-primary" />
-                      地点
-                    </div>
-                    <div className="mt-4 text-sm leading-7 text-muted-foreground">{sceneMeta.location}</div>
-                  </div>
-                  <div className="rounded-[24px] border border-border bg-accent/35 p-5">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <CalendarClock className="size-4 text-primary" />
-                      时间
-                    </div>
-                    <div className="mt-4 text-sm leading-7 text-muted-foreground">{sceneMeta.time}</div>
-                  </div>
-                  <div className="rounded-[24px] border border-border bg-accent/35 p-5">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <Compass className="size-4 text-primary" />
-                      章节焦点
-                    </div>
-                    <div className="mt-4 text-sm leading-7 text-muted-foreground">{sceneMeta.focus}</div>
-                  </div>
-                  <div className="rounded-[24px] border border-border bg-accent/35 p-5">
-                    <div className="text-sm font-medium">素材状态</div>
-                    <div className="mt-4 text-sm leading-7 text-muted-foreground">
-                      {draft ? "草稿已生成" : brief ? "已有 brief" : "待补充"}
-                    </div>
-                  </div>
+          <TabsContent value="script" className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="mx-auto w-full max-w-[68rem] space-y-5 pb-8">
+              <div className="rounded-[30px] border border-border/80 bg-[#fbf8f3] px-6 py-8 sm:px-8 lg:px-12">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-muted-foreground">
+                  <ScrollText className="size-4 text-primary" />
+                  剧本稿
+                  <Badge variant="outline">{scriptDerivedFromDraft ? "从当前草稿识别" : "独立产物"}</Badge>
                 </div>
-
-                {brief ? (
-                  <div className="rounded-[24px] border border-border bg-accent/30 p-5">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <ScrollText className="size-4 text-primary" />
-                      章节 brief
-                    </div>
-                    <div className="mt-4 whitespace-pre-wrap text-sm leading-8 text-muted-foreground">
-                      {brief.content}
-                    </div>
+                {scriptDraft ? (
+                  <div className="mt-6 whitespace-pre-wrap text-[15px] leading-8 text-foreground">
+                    {scriptDraft.content}
                   </div>
-                ) : null}
+                ) : (
+                  <div className="mt-6 rounded-[24px] border border-dashed border-border p-5 text-sm leading-7 text-muted-foreground">
+                    这一章暂时还没有单独保存的剧本稿。
+                  </div>
+                )}
+              </div>
+            </div>
+          </TabsContent>
 
-                <div className="grid gap-6 xl:grid-cols-[1fr_0.95fr]">
-                  <section className="space-y-4">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <Users className="size-4 text-primary" />
-                      出场角色状态
-                    </div>
-                    <div className="space-y-3">
-                      {chapterCharacters.length ? (
-                        chapterCharacters.map((character) => (
-                          <button
-                            key={character.character_id}
-                            className="w-full rounded-[24px] border border-border bg-white p-5 text-left transition hover:border-primary/35"
-                            onClick={() => setSelectedCharacterId(character.character_id)}
-                            type="button"
-                          >
-                            <div className="flex items-center justify-between gap-3">
-                              <div>
-                                <div className="font-semibold">{character.name}</div>
-                                <div className="mt-1 text-xs text-muted-foreground">{character.role}</div>
-                              </div>
-                              <Badge variant="outline">{character.status}</Badge>
-                            </div>
-                            <div className="mt-3 text-sm leading-7 text-muted-foreground">{character.summary}</div>
-                          </button>
-                        ))
-                      ) : (
-                        <div className="rounded-[24px] border border-dashed border-border p-5 text-sm text-muted-foreground">
-                          暂未从 brief 或草稿中识别到角色出场记录。
-                        </div>
-                      )}
-                    </div>
-                  </section>
-
-                  <section className="space-y-4">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <GitBranch className="size-4 text-primary" />
-                      伏笔与推进
-                    </div>
-                    <div className="space-y-3">
-                      {chapterForeshadows.length ? (
-                        chapterForeshadows.map((entry) => (
-                          <div key={entry.foreshadow_id} className="rounded-[24px] border border-border bg-white p-5">
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="font-semibold">{entry.title}</div>
-                              <Badge variant="outline">{entry.status}</Badge>
-                            </div>
-                            <div className="mt-3 text-sm leading-7 text-muted-foreground">
-                              埋设：{entry.setup}
-                            </div>
-                            <div className="mt-2 text-sm leading-7 text-muted-foreground">
-                              计划回收：{entry.payoff_target}
-                            </div>
-                          </div>
-                        ))
-                      ) : (
-                        <div className="rounded-[24px] border border-dashed border-border p-5 text-sm text-muted-foreground">
-                          这一章暂时还没有挂接伏笔记录。
-                        </div>
-                      )}
-                    </div>
-                  </section>
+          <TabsContent value="status" className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="space-y-6 pb-8">
+              <div className="grid gap-4 xl:grid-cols-4">
+                <div className="rounded-[24px] border border-border bg-accent/35 p-5">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <MapPinned className="size-4 text-primary" />
+                    地点
+                  </div>
+                  <div className="mt-4 text-sm leading-7 text-muted-foreground">{sceneMeta.location}</div>
+                </div>
+                <div className="rounded-[24px] border border-border bg-accent/35 p-5">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <CalendarClock className="size-4 text-primary" />
+                    时间
+                  </div>
+                  <div className="mt-4 text-sm leading-7 text-muted-foreground">{sceneMeta.time}</div>
+                </div>
+                <div className="rounded-[24px] border border-border bg-accent/35 p-5">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <Compass className="size-4 text-primary" />
+                    章节焦点
+                  </div>
+                  <div className="mt-4 text-sm leading-7 text-muted-foreground">{sceneMeta.focus}</div>
+                </div>
+                <div className="rounded-[24px] border border-border bg-accent/35 p-5">
+                  <div className="text-sm font-medium">素材状态</div>
+                  <div className="mt-4 text-sm leading-7 text-muted-foreground">
+                    {novelDraft ? "小说正文已生成" : scriptDraft ? "已有剧本稿" : brief ? "已有 brief" : "待补充"}
+                  </div>
                 </div>
               </div>
-            </ScrollArea>
+
+              {brief ? (
+                <div className="rounded-[24px] border border-border bg-accent/30 p-5">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <ScrollText className="size-4 text-primary" />
+                    章节 brief
+                  </div>
+                  <div className="mt-4 whitespace-pre-wrap text-sm leading-8 text-muted-foreground">
+                    {brief.content}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="grid gap-6 xl:grid-cols-[1fr_0.95fr]">
+                <section className="space-y-4">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <Users className="size-4 text-primary" />
+                    出场角色状态
+                  </div>
+                  <div className="space-y-3">
+                    {chapterCharacters.length ? (
+                      chapterCharacters.map((character) => (
+                        <button
+                          key={character.character_id}
+                          className="w-full rounded-[24px] border border-border bg-white p-5 text-left transition hover:border-primary/35"
+                          onClick={() => setSelectedCharacterId(character.character_id)}
+                          type="button"
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <div className="font-semibold">{character.name}</div>
+                              <div className="mt-1 text-xs text-muted-foreground">{character.role}</div>
+                            </div>
+                            <Badge variant="outline">{character.status}</Badge>
+                          </div>
+                          <div className="mt-3 text-sm leading-7 text-muted-foreground">{character.summary}</div>
+                        </button>
+                      ))
+                    ) : (
+                      <div className="rounded-[24px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                        暂未从 brief、剧本稿或正文中识别到角色出场记录。
+                      </div>
+                    )}
+                  </div>
+                </section>
+
+                <section className="space-y-4">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <GitBranch className="size-4 text-primary" />
+                    伏笔与推进
+                  </div>
+                  <div className="space-y-3">
+                    {chapterForeshadows.length ? (
+                      chapterForeshadows.map((entry) => (
+                        <div key={entry.foreshadow_id} className="rounded-[24px] border border-border bg-white p-5">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="font-semibold">{entry.title}</div>
+                            <Badge variant="outline">{entry.status}</Badge>
+                          </div>
+                          <div className="mt-3 text-sm leading-7 text-muted-foreground">
+                            埋设：{entry.setup}
+                          </div>
+                          <div className="mt-2 text-sm leading-7 text-muted-foreground">
+                            计划回收：{entry.payoff_target}
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="rounded-[24px] border border-dashed border-border p-5 text-sm text-muted-foreground">
+                        这一章暂时还没有挂接伏笔记录。
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
+
+            </div>
           </TabsContent>
         </Tabs>
       </section>

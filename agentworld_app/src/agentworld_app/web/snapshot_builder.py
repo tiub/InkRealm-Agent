@@ -297,6 +297,135 @@ class SnapshotBuilder:
             return normalized
         return f"{normalized[:limit].rstrip()}..."
 
+    def _coerce_int(self, value: object, default: int = 0) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _artifact_kind_label(self, kind: str) -> str:
+        mapping = {
+            "outline": "故事大纲",
+            "chapter_plan": "章节细纲",
+            "director_notes": "导演笔记",
+            "chapter_brief": "章节筹备",
+            "chapter_script": "剧本稿",
+            "chapter_draft": "小说正文",
+        }
+        return mapping.get(kind, kind.replace("_", " "))
+
+    def _render_tool_response_summary(self, tool_name: str, content: object) -> str | None:
+        if not isinstance(content, dict):
+            return None
+
+        if tool_name == "publish_canon":
+            category = str(content.get("category") or "设定").strip()
+            title = str(content.get("title") or "未命名设定").strip()
+            status = str(content.get("status") or "proposed").strip().lower()
+            prefix = "已确认设定" if status == "approved" else "已登记设定"
+            return f"{prefix}：[{category}] {title}"
+
+        if tool_name == "approve_canon":
+            approved_count = self._coerce_int(content.get("approved_count"))
+            return f"已确认 {approved_count} 条待确认设定"
+
+        if tool_name == "save_artifact":
+            kind = str(content.get("kind") or "artifact").strip().lower()
+            title = str(content.get("title") or "未命名产物").strip()
+            return f"已保存产物：{self._artifact_kind_label(kind)} · {title}"
+
+        if tool_name == "save_acceptance_result":
+            title = str(content.get("title") or content.get("summary") or "阶段交付").strip()
+            return f"已写入阶段交付：{title}"
+
+        if tool_name == "review_acceptance_result":
+            score = content.get("review_score")
+            passed = bool(content.get("review_passed"))
+            score_text = f"{score} 分" if score is not None else "未打分"
+            return f"阶段评审{'通过' if passed else '未通过'}：{score_text}"
+
+        if tool_name == "complete_acceptance_item":
+            title = str(content.get("title") or "当前讨论项").strip()
+            return f"已完成讨论项：{title}"
+
+        return self._tool_response_summary(tool_name, content)
+
+    def _render_tool_response_conversation(self, tool_name: str, content: object) -> str | None:
+        if not isinstance(content, dict):
+            return None
+
+        if tool_name == "save_artifact":
+            kind = str(content.get("kind") or "artifact").strip().lower()
+            title = str(content.get("title") or "").strip()
+            body = str(content.get("content") or "").strip()
+            if not body:
+                return None
+            header = f"[{self._artifact_kind_label(kind)}] {title}".strip()
+            return f"{header}\n\n{body}" if header else body
+
+        if tool_name == "publish_canon":
+            category = str(content.get("category") or "设定").strip()
+            title = str(content.get("title") or "未命名设定").strip()
+            body = str(content.get("content") or "").strip()
+            header = f"[设定入库][{category}] {title}"
+            return f"{header}\n\n{body}" if body else header
+
+        if tool_name == "approve_canon":
+            approved_count = self._coerce_int(content.get("approved_count"))
+            return f"[设定确认]\n\n本轮已确认 {approved_count} 条待确认设定。"
+
+        if tool_name == "save_acceptance_result":
+            result_type = str(content.get("result_type") or "result").strip()
+            title = str(content.get("title") or content.get("summary") or "阶段交付").strip()
+            summary = str(content.get("summary") or "").strip()
+            body = str(content.get("content") or "").strip()
+            sections = []
+            if summary and summary != title:
+                sections.append(f"摘要：{summary}")
+            if body and body != summary:
+                sections.append(body)
+            header = f"[阶段交付][{result_type}] {title}"
+            return f"{header}\n\n" + "\n\n".join(sections) if sections else header
+
+        if tool_name == "review_acceptance_result":
+            score = content.get("review_score")
+            passed = content.get("review_passed")
+            reason = str(content.get("review_reason") or "").strip()
+            gaps = [str(item).strip() for item in (content.get("review_gaps") or []) if str(item).strip()]
+            title = str(content.get("title") or content.get("summary") or "当前阶段结果").strip()
+            lines = [f"结论：{'通过' if passed else '未通过'}"]
+            if score is not None:
+                lines.append(f"评分：{score}")
+            if reason:
+                lines.append(f"原因：{reason}")
+            if gaps:
+                lines.append(f"待补项：{'；'.join(gaps)}")
+            return f"[阶段评审] {title}\n\n" + "\n".join(lines)
+
+        if tool_name == "complete_acceptance_item":
+            title = str(content.get("title") or "当前讨论项").strip()
+            latest_result = content.get("latest_result")
+            lines = ["该讨论项已完成，可作为本阶段已交付结果继续推进。"]
+            if isinstance(latest_result, dict):
+                summary = str(latest_result.get("summary") or "").strip()
+                review_score = latest_result.get("review_score")
+                review_passed = latest_result.get("review_passed")
+                review_reason = str(latest_result.get("review_reason") or "").strip()
+                if summary:
+                    lines.append(f"结果摘要：{summary}")
+                if review_score is not None:
+                    lines.append(f"评审分数：{review_score}")
+                if review_passed is not None:
+                    lines.append(f"评审结论：{'通过' if review_passed else '未通过'}")
+                if review_reason:
+                    lines.append(f"评审说明：{review_reason}")
+            active_room_stage = str(content.get("active_room_stage") or "").strip()
+            if active_room_stage:
+                lines.append(f"当前流程焦点：{active_room_stage}")
+            return f"[讨论项完成] {title}\n\n" + "\n".join(lines)
+
+        return None
+
     def _tool_response_summary(self, tool_name: str, content: object) -> str | None:
         if not isinstance(content, dict):
             return None
@@ -320,6 +449,7 @@ class SnapshotBuilder:
                 "chapter_plan": "章节计划",
                 "director_notes": "导演笔记",
                 "chapter_brief": "章节 brief",
+                "chapter_script": "剧本稿",
                 "chapter_draft": "章节草稿",
             }
             kind_label = kind_mapping.get(kind, kind.replace("_", " "))
@@ -479,28 +609,23 @@ class SnapshotBuilder:
             # render it as assistant speech in timeline.
             if packet.type == PacketType.RESPONSE:
                 tool_name = packet.get_metadata("tool_name")
-                if tool_name == "save_artifact" and isinstance(packet.content, dict):
-                    kind = str(packet.content.get("kind") or "").strip().lower()
-                    if kind in {"outline", "chapter_plan", "director_notes"}:
-                        title = str(packet.content.get("title") or "").strip()
-                        body = str(packet.content.get("content") or "").strip()
-                        if body:
-                            requester = str(packet.get_metadata("requester") or packet.sender_id)
-                            header = f"[{kind}] {title}".strip()
-                            merged = f"{header}\n\n{body}" if header else body
-                            items.append(
-                                {
-                                    "role": "assistant",
-                                    "content": merged.strip(),
-                                    "label": self._sender_label(project_id, requester),
-                                    "sender": requester,
-                                    "packet_id": packet.id,
-                                    "chain_id": packet.chain_id,
-                                    "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
-                                    "timestamp": packet.timestamp.isoformat(),
-                                }
-                            )
-                    continue
+                if isinstance(tool_name, str):
+                    rendered_tool_response = self._render_tool_response_conversation(tool_name, packet.content)
+                    if rendered_tool_response:
+                        requester = str(packet.get_metadata("requester") or packet.sender_id)
+                        items.append(
+                            {
+                                "role": "assistant",
+                                "content": rendered_tool_response,
+                                "label": self._sender_label(project_id, requester),
+                                "sender": requester,
+                                "packet_id": packet.id,
+                                "chain_id": packet.chain_id,
+                                "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
+                                "timestamp": packet.timestamp.isoformat(),
+                            }
+                        )
+                        continue
                 if not (isinstance(tool_name, str) and tool_name.endswith("_agent")):
                     continue
                 display_content = self._strip_tool_trace_lines(self._display_content(packet))
@@ -544,7 +669,7 @@ class SnapshotBuilder:
                 content = f"{tool_name}"
             elif packet.type == PacketType.RESPONSE and packet.get_metadata("tool_name"):
                 tool_name = str(packet.get_metadata("tool_name"))
-                summary = self._tool_response_summary(tool_name, packet.content)
+                summary = self._render_tool_response_summary(tool_name, packet.content)
                 content = summary or f"{tool_name} completed"
             elif packet.type == PacketType.ERROR and packet.get_metadata("tool_name"):
                 content = f"{packet.get_metadata('tool_name')} failed: {self._compact_error_message(content)}"

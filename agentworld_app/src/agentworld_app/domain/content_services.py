@@ -148,7 +148,7 @@ class ChapterSequenceService:
         chapter_title: Optional[str] = None,
         volume_number: int = 1,
     ) -> Optional[ChapterRecord]:
-        if artifact.kind not in {"chapter_brief", "chapter_draft"}:
+        if artifact.kind not in {"chapter_brief", "chapter_script", "chapter_draft"}:
             return None
         resolved_chapter_number = chapter_number or artifact.chapter_number or _parse_chapter_number(artifact.title)
         if resolved_chapter_number is None:
@@ -158,7 +158,9 @@ class ChapterSequenceService:
         metadata.setdefault("artifact_kinds", [])
         if artifact.kind not in metadata["artifact_kinds"]:
             metadata["artifact_kinds"].append(artifact.kind)
-        status = "briefed" if artifact.kind == "chapter_brief" else "drafted"
+        if artifact.kind == "chapter_script":
+            metadata["script_artifact_id"] = artifact.artifact_id
+        status = "briefed" if artifact.kind in {"chapter_brief", "chapter_script"} else "drafted"
         return self.chapters.save_or_update(
             project_id=project_id,
             volume_number=resolved_volume_number,

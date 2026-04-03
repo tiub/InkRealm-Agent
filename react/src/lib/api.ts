@@ -15,7 +15,9 @@ import type {
   NovelProject,
   PublishChannelPostInput,
   ProjectSnapshot,
+  RegenerateChatReplyInput,
   StoryReviewResponse,
+  TruncateChatHistoryInput,
   UpdateAcceptanceItemInput,
 } from "./types";
 
@@ -244,6 +246,68 @@ export async function closeChannelPost(
   return response.snapshot;
 }
 
+export async function truncateChatHistory(
+  projectId: string,
+  input: TruncateChatHistoryInput
+): Promise<{
+  project_id: string;
+  chain_id: string;
+  post_id?: string | null;
+  packet_id: string;
+  deleted_packet_count: number;
+  snapshot: ProjectSnapshot;
+}> {
+  return request<{
+    project_id: string;
+    chain_id: string;
+    post_id?: string | null;
+    packet_id: string;
+    deleted_packet_count: number;
+    snapshot: ProjectSnapshot;
+  }>(`/api/projects/${projectId}/chat-history/truncate`, {
+    method: "POST",
+    body: JSON.stringify({
+      packet_id: input.packet_id,
+      chain_id: input.chain_id ?? null,
+      room_stage: input.room_stage ?? null,
+      post_id: input.post_id ?? null,
+      inclusive: input.inclusive ?? false,
+    }),
+  });
+}
+
+export async function regenerateChatReply(
+  projectId: string,
+  input: RegenerateChatReplyInput
+): Promise<{
+  project_id: string;
+  chain_id: string;
+  post_id?: string | null;
+  acceptance_item_id?: string | null;
+  regenerated_from_packet_id: string;
+  reply: string;
+  snapshot: ProjectSnapshot;
+}> {
+  return request<{
+    project_id: string;
+    chain_id: string;
+    post_id?: string | null;
+    acceptance_item_id?: string | null;
+    regenerated_from_packet_id: string;
+    reply: string;
+    snapshot: ProjectSnapshot;
+  }>(`/api/projects/${projectId}/chat-regenerate`, {
+    method: "POST",
+    body: JSON.stringify({
+      packet_id: input.packet_id,
+      chain_id: input.chain_id ?? null,
+      room_stage: input.room_stage ?? null,
+      post_id: input.post_id ?? null,
+      timeout: input.timeout ?? null,
+    }),
+  });
+}
+
 export async function resolveMaterialImpact(
   projectId: string,
   materialId: string,
@@ -448,6 +512,16 @@ export async function reviewStory(projectId: string): Promise<StoryReviewRespons
 export async function generateNextChapter(projectId: string): Promise<ProjectSnapshot> {
   const response = await request<{ snapshot: ProjectSnapshot } | { project_id: string; chain_id: string; reply: string; snapshot: ProjectSnapshot }>(
     `/api/projects/${projectId}/next-chapter`,
+    {
+      method: "POST",
+    }
+  );
+  return response.snapshot;
+}
+
+export async function novelizeChapter(projectId: string, chapterId: string): Promise<ProjectSnapshot> {
+  const response = await request<{ snapshot: ProjectSnapshot } | { project_id: string; chain_id: string; reply: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/chapters/${chapterId}/novelize`,
     {
       method: "POST",
     }

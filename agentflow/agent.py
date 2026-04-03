@@ -298,15 +298,21 @@ class Agent(Processor):
     def _build_messages(self, packet: InfoPacket) -> List[ChatMessage]:
         messages = []
         
-        if self.system_prompt:
+        if self.system_prompt and self.system_prompt.strip():
             messages.append(ChatMessage(role=MessageRole.SYSTEM, content=self.system_prompt))
 
         for history_packet in self._get_chain_packets_for_messages(packet):
             message = self._packet_to_message(history_packet)
-            if message is not None:
+            if self._should_include_message(message):
                 messages.append(message)
         
         return messages
+
+    def _should_include_message(self, message: Optional[ChatMessage]) -> bool:
+        if message is None:
+            return False
+        content = message.content if isinstance(message.content, str) else str(message.content)
+        return bool(content.strip())
 
     def _should_force_tool_choice(
         self,

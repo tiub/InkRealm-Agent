@@ -388,3 +388,18 @@
 - decide whether the new post workspace should absorb more of the older `ChannelDiscussion` power-user affordances over time
 - decide whether public-material impact targets should gain richer object-detail jump surfaces for `canon`, `artifact`, and `chapter` beyond the current structured links
 - decide whether objection close / restore should later gain a dedicated reviewer-driven path rather than staying a direct operator action
+
+## 2026-04-02 Addendum: Chat History Rewind / Truncate
+- Added a real chat-history rewind path instead of UI-only hiding.
+- Completed in this slice:
+- added `InfoManager.truncate_chain_after_packet(...)` so a chain can be truncated after a concrete `packet_id`
+- added `POST /api/projects/{project_id}/chat-history/truncate`
+- added `AgentWorldStudio.truncate_chat_history(...)` with validation that the selected packet must belong to the current room/post chain
+- added UI actions in both `ChannelDiscussion` and `ChannelPostWorkspace` so users can click `回退到这里`
+- Current behavior:
+- keeps the selected message itself
+- deletes later packets on that same active chain
+- does not allow using a packet from another chain to truncate the current chain
+- Remaining likely follow-ups:
+- decide whether v2 should also support “从这里一起删除” (inclusive delete)
+- decide whether older visible rollover/previous-chain messages should expose a different rewind affordance or stay current-chain-only

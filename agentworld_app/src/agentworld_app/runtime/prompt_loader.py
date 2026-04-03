@@ -97,6 +97,7 @@ def resolve_registered_owner_prompt(profile_label: str, prompt_dir: str | Path |
         prompt_dir=prompt_dir,
         profile_label=profile_label,
         owner_coordination_guide=load_prompt_text(OWNER_COORDINATION_GUIDE_FILE, prompt_dir),
+        owner_staffing_guide=load_prompt_text(OWNER_STAFFING_GUIDE_FILE, prompt_dir),
     )
 
 

@@ -171,6 +171,11 @@ def _is_visible_normal(packet: InfoPacket) -> bool:
         return False
     if isinstance(packet.content, dict) and packet.content.get("mode") == "all":
         return False
+    if isinstance(packet.content, bytes):
+        if not packet.content.decode("utf-8", errors="replace").strip():
+            return False
+    elif not str(packet.content).strip():
+        return False
     hidden_from_snapshot = bool(packet.get_metadata("hidden_from_snapshot"))
     target_processor = packet.get_metadata("target_processor")
     sender_id = str(packet.sender_id)
@@ -202,17 +207,23 @@ def wait_for_next_normal_packet(
     timeout: float = 20.0,
     sender_prefixes: Optional[Iterable[str]] = None,
     max_total_timeout: Optional[float] = None,
+    existing_error_ids: Optional[Iterable[str]] = None,
 ):
     idle_timeout = max(timeout, 1.0)
     absolute_timeout = max_total_timeout if max_total_timeout is not None else max(idle_timeout * 3, idle_timeout + 30.0)
     idle_deadline = time.time() + idle_timeout
     absolute_deadline = time.time() + absolute_timeout
     last_packet_id: Optional[str] = None
+    ignored_error_ids = set(existing_error_ids or [])
 
     while time.time() < absolute_deadline and time.time() < idle_deadline:
         chain_packets = get_chain_packets(runtime.workspace, chain_id)
 
-        errors = [packet for packet in chain_packets if packet.type == PacketType.ERROR]
+        errors = [
+            packet
+            for packet in chain_packets
+            if packet.type == PacketType.ERROR and packet.id not in ignored_error_ids
+        ]
         if errors:
             raise RuntimeError(errors[-1].content)
 
@@ -241,6 +252,7 @@ def wait_for_next_normal_reply(
     timeout: float = 20.0,
     sender_prefixes: Optional[Iterable[str]] = None,
     max_total_timeout: Optional[float] = None,
+    existing_error_ids: Optional[Iterable[str]] = None,
 ) -> str:
     return str(
         wait_for_next_normal_packet(
@@ -250,5 +262,6 @@ def wait_for_next_normal_reply(
             timeout=timeout,
             sender_prefixes=sender_prefixes,
             max_total_timeout=max_total_timeout,
+            existing_error_ids=existing_error_ids,
         ).content
     )

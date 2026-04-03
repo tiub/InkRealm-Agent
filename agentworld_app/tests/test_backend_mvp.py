@@ -86,3 +86,65 @@ def test_workflow_advances_room_stage_without_regressing(tmp_path: Path):
         assert state.active_room_stage == "stage2_outline"
     finally:
         backend.close()
+
+
+def test_chapter_script_artifact_is_tracked_alongside_novel_draft(tmp_path: Path):
+    config = AppConfig.from_data_dir(tmp_path / "agentworld-data")
+
+    backend = AgentWorldBackend(config)
+    try:
+        project = backend.create_project(
+            title="霸王塾师",
+            genre="历史穿越",
+            premise="现代历史老师穿越到楚汉时期，成为项羽的老师。",
+        )
+
+        script = backend.services.artifact_service.save_artifact(
+            project.project_id,
+            kind="chapter_script",
+            title="第一章剧本稿",
+            content="场景一：书院门口\n项羽：先生，你真能改命吗？",
+            source_chain_id=None,
+            created_by="chapter_writer_agent",
+            chapter_number=1,
+            volume_number=1,
+            room_stage="stage3_director",
+        )
+        chapter = backend.services.chapter_sequence_service.record_artifact(
+            project.project_id,
+            script,
+            chapter_number=1,
+            chapter_title="第一章 霸王问策",
+            volume_number=1,
+        )
+
+        assert chapter is not None
+        assert chapter.status == "briefed"
+        assert chapter.metadata["script_artifact_id"] == script.artifact_id
+        assert "chapter_script" in chapter.metadata["artifact_kinds"]
+
+        draft = backend.services.artifact_service.save_artifact(
+            project.project_id,
+            kind="chapter_draft",
+            title="第一章正文",
+            content="书院门前晨雾未散，项羽勒住战马，翻身而下。",
+            source_chain_id=None,
+            created_by="chapter_writer_agent",
+            chapter_number=1,
+            volume_number=1,
+            room_stage="stage3_director",
+        )
+        chapter = backend.services.chapter_sequence_service.record_artifact(
+            project.project_id,
+            draft,
+            chapter_number=1,
+            chapter_title="第一章 霸王问策",
+            volume_number=1,
+        )
+
+        assert chapter is not None
+        assert chapter.status == "drafted"
+        assert chapter.draft_artifact_id == draft.artifact_id
+        assert chapter.metadata["script_artifact_id"] == script.artifact_id
+    finally:
+        backend.close()

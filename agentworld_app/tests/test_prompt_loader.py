@@ -150,7 +150,7 @@ def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Pa
         encoding="utf-8",
     )
     (prompt_dir / "registered_owner_fallback.md").write_text(
-        "Owner fallback :: {profile_label} :: {owner_coordination_guide}",
+        "Owner fallback :: {profile_label} :: {owner_coordination_guide} :: {owner_staffing_guide}",
         encoding="utf-8",
     )
     (prompt_dir / "registered_specialist_fallback.md").write_text(
@@ -190,7 +190,7 @@ def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Pa
             kind="specialist",
         )
     )
-    assert owner_prompt == "Owner fallback :: Custom Owner :: COORDINATION"
+    assert owner_prompt == "Owner fallback :: Custom Owner :: COORDINATION :: STAFFING"
     assert specialist_prompt == "Specialist fallback :: Custom Specialist"
 
 

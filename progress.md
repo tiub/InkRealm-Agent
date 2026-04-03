@@ -614,3 +614,33 @@
 ### Notes
 - The previously documented gap “objection concludes with no content change, restore the active material instead of publishing a new revision” is no longer open in code.
 - The current React workspace is intentionally `v1`: it covers the new dual-layer structure and key actions, but it does not yet inherit every advanced behavior from the older monolithic discussion surface.
+
+## 2026-04-02 Implementation Track: Chat History Rewind / Truncate
+
+### Completed
+- Added `truncate_chain_after_packet()` to `agentflow/manager.py` so workspace history can be truncated after a concrete message anchor.
+- Added `POST /api/projects/{project_id}/chat-history/truncate` plus `AgentWorldStudio.truncate_chat_history(...)`.
+- Added current-chain rewind actions in:
+- `react/src/components/ChannelDiscussion.tsx`
+- `react/src/components/ChannelPostWorkspace.tsx`
+- Added backend regression coverage in `agentworld_app/tests/test_api.py` for:
+- room-chain rewind
+- post-chain rewind
+- rejecting packets from another chain
+- Added rendered frontend coverage in:
+- `react/src/components/ChannelDiscussion.rollback.test.tsx`
+- `react/src/components/PostMaterialViews.test.tsx`
+
+### Verification
+- `python -m pytest agentworld_app/tests/test_api.py -k "truncate_chat_history" -q` -> `3 passed`
+- `python -m pytest agentworld_app/tests -q` -> `74 passed`
+- `npm run test -- src/components/PostMaterialViews.test.tsx src/components/ChannelDiscussion.rollback.test.tsx` -> `11 passed`
+- `npm run test` in `d:\V2\react` -> `21 passed`
+- `npm run build` in `d:\V2\react` -> success, generated `index-BqpYmvas.js` and `index-CYACBYtP.css`
+
+### Notes
+- `npm run lint` in `d:\V2\react` is still failing, but on pre-existing unrelated files:
+- `react/src/components/ChapterDetail.tsx`
+- `react/src/lib/story.ts`
+- `react/src/pages/WorkDetail.tsx`
+- This slice did not touch those files.
