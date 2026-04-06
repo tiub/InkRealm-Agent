@@ -99,6 +99,26 @@ class OpenAIAdapter(BaseLLM):
         return self._client
 
     @staticmethod
+    def _invalid_response_error(status: Any, message: Any) -> RuntimeError:
+        status_text = str(status) if status is not None else ""
+        message_text = str(message) if message is not None else ""
+        normalized_message = message_text.lower()
+        if status_text == "439" or "api token has expired" in normalized_message:
+            return RuntimeError("模型服务 API Token 已过期，请更新 `.env` 中的 `API_KEY`。")
+
+        detail_parts = []
+        if status is not None:
+            detail_parts.append(f"status={status}")
+        if message:
+            detail_parts.append(f"message={message}")
+        if detail_parts:
+            return RuntimeError(
+                "OpenAI-compatible API returned an invalid completion response: "
+                + ", ".join(detail_parts)
+            )
+        return RuntimeError("OpenAI-compatible API returned no completion choices.")
+
+    @staticmethod
     def _raise_for_invalid_response(response: Any) -> None:
         choices = getattr(response, "choices", None)
         if choices:
@@ -106,19 +126,7 @@ class OpenAIAdapter(BaseLLM):
 
         status = getattr(response, "status", None)
         message = getattr(response, "msg", None) or getattr(response, "message", None)
-
-        if status is not None or message:
-            detail_parts = []
-            if status is not None:
-                detail_parts.append(f"status={status}")
-            if message:
-                detail_parts.append(f"message={message}")
-            raise RuntimeError(
-                "OpenAI-compatible API returned an invalid completion response: "
-                + ", ".join(detail_parts)
-            )
-
-        raise RuntimeError("OpenAI-compatible API returned no completion choices.")
+        raise OpenAIAdapter._invalid_response_error(status, message)
 
     @staticmethod
     def _coerce_tool_arguments(arguments_text: str) -> Union[str, Dict[str, Any]]:
@@ -139,7 +147,7 @@ class OpenAIAdapter(BaseLLM):
 
     @classmethod
     def _extract_text_tool_calls(cls, content: str) -> Optional[List[ToolCall]]:
-        pattern = re.compile(r"^\[Tool Call\]\s+([A-Za-z0-9_.-]+)\s+arguments=(.+)$")
+        pattern = re.compile(r"^\[Tool Call\]\s+([A-Za-z0-9_.-]+)(?::\d+)?\s+arguments=(.+)$")
         tool_calls: List[ToolCall] = []
         for index, raw_line in enumerate(content.splitlines()):
             line = raw_line.strip()
@@ -344,7 +352,17 @@ class OpenAIAdapter(BaseLLM):
             tool_calls_list = self._extract_text_tool_calls(full_content)
             if tool_calls_list:
                 has_tool_calls = True
-        
+
+        if not has_tool_calls and not full_content.strip():
+            fallback_response = await self.chat(messages, tools=tools, **kwargs)
+            if fallback_response.has_tool_calls():
+                return fallback_response
+            if fallback_response.content.strip():
+                if on_token:
+                    on_token(fallback_response.content)
+                return fallback_response
+            raise RuntimeError("OpenAI-compatible API returned an empty completion response.")
+
         return LLMResponse(
             content=full_content,
             finish_reason="tool_calls" if has_tool_calls else "stop",

@@ -382,6 +382,20 @@ const ChannelPostWorkspace = ({
     onSnapshotChange,
   });
   const activeConversation = streamPreview?.conversation ?? snapshot.conversation;
+  const regeneratablePacketIds = useMemo(() => {
+    const packetIds = new Set<string>();
+    let latestUserPacketId: string | null = null;
+    for (const item of activeConversation) {
+      if (item.role === "user") {
+        latestUserPacketId = item.packet_id ?? null;
+        continue;
+      }
+      if (item.role === "assistant" && latestUserPacketId) {
+        packetIds.add(latestUserPacketId);
+      }
+    }
+    return packetIds;
+  }, [activeConversation]);
   const activeStreamPreview = useMemo(
     () =>
       (streamPreview?.stream_preview ?? snapshot.stream_preview).filter((item) => item.content.trim() || item.label.trim()),
@@ -400,23 +414,6 @@ const ChannelPostWorkspace = ({
       lastStreamItem?.content.length ?? 0,
     ].join("|");
   }, [activeConversation, activeStreamPreview]);
-  const regeneratablePacketIds = useMemo(() => {
-    const packetIds = new Set<string>();
-    let seenUserMessage = false;
-    for (const item of activeConversation) {
-      if (!item.packet_id) {
-        continue;
-      }
-      if (item.role === "user") {
-        seenUserMessage = true;
-        continue;
-      }
-      if (item.role === "assistant" && seenUserMessage) {
-        packetIds.add(item.packet_id);
-      }
-    }
-    return packetIds;
-  }, [activeConversation]);
 
   useEffect(() => {
     if (!roomMembers.length) {
@@ -1033,13 +1030,13 @@ const ChannelPostWorkspace = ({
     }
 
     const regenerateTarget = pendingRegenerateTarget;
+    setPendingRegenerateTarget(null);
     const result = await regenerate({
       packetId: regenerateTarget.packetId,
       chainId: regenerateTarget.chainId ?? snapshot.chain_id,
     });
     if (result) {
       onSelectPost(result.snapshot.current_post?.post_id ?? null);
-      setPendingRegenerateTarget(null);
     }
   };
 
@@ -1431,7 +1428,7 @@ const ChannelPostWorkspace = ({
                     <>
                       {activeConversation.map((item) => {
                         const isUser = item.role === "user";
-                        const canRegenerate = !isUser && Boolean(item.packet_id) && regeneratablePacketIds.has(item.packet_id);
+                        const canRegenerate = isUser && Boolean(item.packet_id) && regeneratablePacketIds.has(item.packet_id);
                         return (
                           <div
                             key={item.packet_id ?? `${item.timestamp}-${item.label}`}
@@ -1484,8 +1481,8 @@ const ChannelPostWorkspace = ({
                                       type="button"
                                       variant="ghost"
                                       size="icon"
-                                      title="重新回答"
-                                      aria-label="重新回答"
+                                      title="从这里重新回答"
+                                      aria-label="从这里重新回答"
                                       className="h-8 w-8 rounded-full border border-border/70 bg-background/90 backdrop-blur hover:bg-accent"
                                       disabled={sending || isTruncatingHistory || isRegeneratingReply}
                                       onClick={() => {
@@ -2218,13 +2215,13 @@ const ChannelPostWorkspace = ({
       >
         <AlertDialogContent className="border-border bg-white sm:max-w-[520px]">
           <AlertDialogHeader className="space-y-3 text-left">
-            <AlertDialogTitle className="text-xl font-semibold">确认重新生成这条回复？</AlertDialogTitle>
+            <AlertDialogTitle className="text-xl font-semibold">确认从这条用户消息重新回答？</AlertDialogTitle>
             <AlertDialogDescription className="text-sm leading-7 text-muted-foreground">
-              这会删除当前选中的这条 AI 回复以及它后面的消息，然后基于上一条用户消息重新回答。
+              这会删除这条用户消息之后的内容，并基于这条用户消息重新生成后续回答。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="rounded-[22px] border border-border bg-accent/18 p-4">
-            <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">目标回复</div>
+            <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">目标用户消息</div>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
               <span className="font-medium text-foreground">{pendingRegenerateTarget?.label ?? "当前消息"}</span>
               <span>{pendingRegenerateTarget ? formatDate(pendingRegenerateTarget.timestamp) : ""}</span>
@@ -2244,7 +2241,7 @@ const ChannelPostWorkspace = ({
               disabled={isRegeneratingReply}
             >
               {isRegeneratingReply ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCcw className="size-4" />}
-              确认重新生成
+              确认重新回答
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

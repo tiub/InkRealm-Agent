@@ -84,6 +84,9 @@ export interface ActivityItem {
   kind: string;
   label: string;
   content: string;
+  tool_name?: string | null;
+  signal?: string | null;
+  structured_content?: unknown;
   timestamp: string;
 }
 

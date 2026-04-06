@@ -507,6 +507,10 @@ def _recommended_action(
     return "当前已有章节草稿，可以继续推进下一章或安排修订。"
 
 
+def workflow_recommended_action(*, stage: str, chapter_gate: dict[str, Any]) -> str:
+    return _recommended_action(stage=stage, chapter_gate=chapter_gate)
+
+
 def build_workflow_state(
     approved_canon: int,
     proposed_canon: int,

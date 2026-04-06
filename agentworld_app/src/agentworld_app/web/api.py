@@ -761,6 +761,79 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             },
         )
 
+    @app.post("/api/projects/{project_id}/chat-regenerate-stream")
+    async def chat_regenerate_stream(
+        request: Request,
+        project_id: str,
+        payload: RegenerateChatReplyRequest,
+    ) -> StreamingResponse:
+        try:
+            initial_job = studio(request).create_regenerate_job(
+                project_id=project_id,
+                packet_id=payload.packet_id,
+                chain_id=payload.chain_id,
+                room_stage=payload.room_stage,
+                post_id=payload.post_id,
+                timeout=payload.timeout or 60.0,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        def to_sse(event: str, data: dict) -> str:
+            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+        def signature_for(event_payload: dict) -> str:
+            preview = event_payload.get("preview") or {}
+            return json.dumps(
+                {
+                    "status": event_payload.get("status"),
+                    "error": event_payload.get("error"),
+                    "conversation_len": len(preview.get("conversation", [])),
+                    "activity_len": len(preview.get("activity", [])),
+                    "stream_preview": preview.get("stream_preview", []),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+
+        async def event_generator():
+            yield to_sse(
+                "job",
+                studio(request).get_chat_job_stream_payload(initial_job["job_id"], include_snapshot=False),
+            )
+            last_signature = None
+            while True:
+                job = studio(request).get_chat_job_stream_payload(initial_job["job_id"], include_snapshot=False)
+                signature = signature_for(job)
+                if signature != last_signature:
+                    yield to_sse("update", job)
+                    last_signature = signature
+
+                if job["status"] == "completed":
+                    yield to_sse(
+                        "complete",
+                        studio(request).get_chat_job_stream_payload(initial_job["job_id"], include_snapshot=True),
+                    )
+                    break
+                if job["status"] == "failed":
+                    yield to_sse(
+                        "error",
+                        studio(request).get_chat_job_stream_payload(initial_job["job_id"], include_snapshot=True),
+                    )
+                    break
+
+                await asyncio.sleep(0.35)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.get("/api/chat-jobs/{job_id}")
     async def get_chat_job(request: Request, job_id: str) -> dict:
         try:

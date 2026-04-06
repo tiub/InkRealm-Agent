@@ -8,9 +8,9 @@ import {
   createChannelPostObjection,
   fetchProjectSnapshot,
   publishChannelPost,
-  regenerateChatReply,
   requestChannelPostReview,
   resolveMaterialImpact,
+  streamRegenerateChatReply,
   streamChat,
   truncateChatHistory,
 } from "@/lib/api";
@@ -28,9 +28,9 @@ vi.mock("@/lib/api", () => ({
   createChannelPostObjection: vi.fn(),
   fetchProjectSnapshot: vi.fn(),
   publishChannelPost: vi.fn(),
-  regenerateChatReply: vi.fn(),
   requestChannelPostReview: vi.fn(),
   resolveMaterialImpact: vi.fn(),
+  streamRegenerateChatReply: vi.fn(),
   streamChat: vi.fn(),
   truncateChatHistory: vi.fn(),
 }));
@@ -569,14 +569,41 @@ describe("ChannelPostWorkspace", () => {
         },
       ],
     });
-    vi.mocked(regenerateChatReply).mockResolvedValue({
+    vi.mocked(truncateChatHistory).mockResolvedValue({
       project_id: "project-1",
       chain_id: currentPost.current_chain_id,
       post_id: currentPost.post_id,
-      acceptance_item_id: null,
-      regenerated_from_packet_id: "packet-reply",
-      reply: "A regenerated reply",
-      snapshot: nextSnapshot,
+      packet_id: "packet-user",
+      deleted_packet_count: 1,
+      snapshot: createSnapshot({
+        current_post: currentPost,
+        chain_id: currentPost.current_chain_id,
+        conversation: [
+          {
+            role: "user",
+            content: "Please answer again.",
+            label: "鐢ㄦ埛",
+            sender: "user",
+            packet_id: "packet-user",
+            chain_id: currentPost.current_chain_id,
+            acceptance_item_id: null,
+            timestamp: "2026-04-02T10:00:00Z",
+          },
+        ],
+      }),
+    } as never);
+    vi.mocked(streamRegenerateChatReply).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({
+        project_id: "project-1",
+        chain_id: currentPost.current_chain_id,
+        message: "",
+        status: "completed",
+        error: null,
+        created_at: "2026-04-02T10:00:00Z",
+        updated_at: "2026-04-02T10:01:00Z",
+        result: null,
+        snapshot: nextSnapshot,
+      } as never);
     });
     vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
 
@@ -618,16 +645,27 @@ describe("ChannelPostWorkspace", () => {
       />
     );
 
-    await user.click(screen.getByRole("button", { name: "重新回答" }));
-    await user.click(screen.getByRole("button", { name: "确认重新生成" }));
+    await user.click(screen.getByRole("button", { name: "从这里重新回答" }));
+    await user.click(screen.getByRole("button", { name: "确认重新回答" }));
 
     await waitFor(() => {
-      expect(regenerateChatReply).toHaveBeenCalledWith("project-1", {
-        packet_id: "packet-reply",
+      expect(screen.queryByRole("button", { name: "纭閲嶆柊鍥炵瓟" })).toBeNull();
+      expect(truncateChatHistory).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-user",
         chain_id: currentPost.current_chain_id,
         room_stage: "stage1_world",
         post_id: currentPost.post_id,
       });
+      expect(streamRegenerateChatReply).toHaveBeenCalledWith(
+        "project-1",
+        {
+          packet_id: "packet-user",
+          chain_id: currentPost.current_chain_id,
+          room_stage: "stage1_world",
+          post_id: currentPost.post_id,
+        },
+        expect.any(Object)
+      );
     });
   });
 
@@ -665,8 +703,8 @@ describe("ChannelPostWorkspace", () => {
     await user.click(screen.getByRole("button", { name: "引用这条消息" }));
 
     const composer = screen.getByPlaceholderText("围绕当前帖子继续讨论...");
-    expect((composer as HTMLTextAreaElement).value).toContain("引用消息（世界主理");
-    expect((composer as HTMLTextAreaElement).value).toContain("请基于这条消息继续细化人物冲突。");
+    expect((composer as HTMLTextAreaElement).value).toContain("引用消息：世界主理");
+    expect((composer as HTMLTextAreaElement).value).toContain("请围绕这条消息继续：");
   });
 
   it("keeps the post composer empty when the user message was already persisted before a stream error", async () => {

@@ -17,7 +17,13 @@ from .content_services import (
 from .models import AcceptanceItem, AcceptanceItemResult, Artifact, BackgroundJob, ChapterRecord, WorkflowStateRecord
 from .rollback_services import RollbackRequestService
 from .room_services import RoomService, RoomThreadService, WorkflowStateService, room_stage_rank
-from .workflow import WorkflowState, build_room_workflows, build_workflow_state, room_gate_summary, workflow_room_stage
+from .workflow import (
+    WorkflowState,
+    build_room_workflows,
+    build_workflow_state,
+    room_gate_summary,
+    workflow_room_stage,
+)
 from ..storage.repositories import BackgroundJobRepository
 
 
@@ -106,6 +112,31 @@ class ServiceContainer:
         room_stage_reviews = self._workflow_quality_reviews(persisted)
         return approved_canon, proposed_canon, artifacts, chapters, custom_required_items, room_stage_reviews, persisted
 
+    def _should_hold_room_focus(self, project_id: str, room_stage: str) -> bool:
+        current_item = self.acceptance_checklist_service.current_item_for_room(project_id, room_stage)
+        return current_item is not None and current_item.status in {"discussing", "review_pending"}
+
+    def _select_active_room_stage(
+        self,
+        project_id: str,
+        workflow: WorkflowState,
+        persisted: Optional[WorkflowStateRecord],
+    ) -> str:
+        target_stage = workflow_room_stage(workflow)
+        if persisted is None:
+            return target_stage
+
+        persisted_stage = str(persisted.active_room_stage or "").strip()
+        if not persisted_stage:
+            return target_stage
+        if self.room_service.get_room_by_stage(project_id, persisted_stage) is None:
+            return target_stage
+        if self._should_hold_room_focus(project_id, persisted_stage):
+            return persisted_stage
+        if room_stage_rank(persisted_stage) >= room_stage_rank(target_stage):
+            return persisted_stage
+        return target_stage
+
     def compute_workflow(self, project_id: str) -> WorkflowState:
         (
             approved_canon,
@@ -128,9 +159,24 @@ class ServiceContainer:
             quality_score=int(quality_score) if quality_score is not None else None,
             quality_reason=str(quality_reason) if quality_reason is not None else None,
         )
-        active_room_stage = workflow_room_stage(workflow)
-        if persisted is not None and room_stage_rank(persisted.active_room_stage) >= room_stage_rank(active_room_stage):
-            active_room_stage = persisted.active_room_stage
+        room_workflows = build_room_workflows(
+            approved_canon,
+            proposed_canon,
+            artifacts,
+            chapters,
+            custom_required_items=custom_required_items,
+            quality_reviews_by_stage=room_stage_reviews,
+        )
+        self.acceptance_checklist_service.sync_system_items(
+            project_id,
+            room_workflows,
+            custom_required_items=custom_required_items,
+        )
+        target_room_stage = workflow_room_stage(workflow)
+        if target_room_stage in room_workflows:
+            workflow.stage_gate = dict(room_workflows[target_room_stage].stage_gate)
+
+        active_room_stage = self._select_active_room_stage(project_id, workflow, persisted)
         rollback_focus_stage = self.rollback_request_service.focus_room_stage(project_id)
         if rollback_focus_stage:
             active_room_stage = rollback_focus_stage

@@ -1,13 +1,9 @@
 import { useCallback, useState } from "react";
 import { toast } from "sonner";
 
-import {
-  regenerateChatReply,
-  streamChat,
-  truncateChatHistory,
-} from "@/lib/api";
-import type { ChatJobPreview, ProjectSnapshot } from "@/lib/types";
+import { streamChat, streamRegenerateChatReply, truncateChatHistory } from "@/lib/api";
 import { formatDate } from "@/lib/story";
+import type { ChatJobPreview, ProjectSnapshot } from "@/lib/types";
 
 export type ConversationStatus =
   | "idle"
@@ -55,7 +51,7 @@ function buildQuotedReplyDraft(label: string, timestamp: string, content: string
     .split("\n")
     .map((line) => `> ${line}`)
     .join("\n");
-  const quoteBlock = `引用消息（${label}，${formatDate(timestamp)}）\n${quotedLines}\n\n请围绕这条消息继续：`;
+  const quoteBlock = `引用消息：${label}（${formatDate(timestamp)}）\n${quotedLines}\n\n请围绕这条消息继续：`;
   const trimmedExisting = existingDraft.trim();
   if (!trimmedExisting) {
     return quoteBlock;
@@ -123,6 +119,7 @@ export function useConversationController({
                 didSyncSnapshot = true;
               }
               setStreamPreview(null);
+              setStatus("idle");
             },
             onError: (payload) => {
               if (payload.snapshot) {
@@ -131,22 +128,32 @@ export function useConversationController({
               }
               setStreamPreview(null);
               streamErrorMessage = payload.error ?? "发送失败。";
+              setStatus(payload.snapshot ? "sync_failed_but_persisted" : "failed_not_persisted");
               toast.error(streamErrorMessage);
             },
           }
         );
 
         if (streamErrorMessage) {
+          if (didSyncSnapshot) {
+            try {
+              const latestSnapshot = await fetchLatestSnapshot();
+              onSnapshotChange(latestSnapshot);
+              didSyncSnapshot = true;
+            } catch {
+              // Keep the snapshot from the terminal stream event when the refresh fails.
+            }
+          }
           finalStatus = didSyncSnapshot ? "sync_failed_but_persisted" : "failed_not_persisted";
           throw new Error(streamErrorMessage);
         }
 
-        if (!didSyncSnapshot) {
-          try {
-            const latestSnapshot = await fetchLatestSnapshot();
-            onSnapshotChange(latestSnapshot);
-            didSyncSnapshot = true;
-          } catch {
+        try {
+          const latestSnapshot = await fetchLatestSnapshot();
+          onSnapshotChange(latestSnapshot);
+          didSyncSnapshot = true;
+        } catch {
+          if (!didSyncSnapshot) {
             finalStatus = "sync_failed_but_persisted";
             toast.error("消息已发送，但同步最新快照失败。");
           }
@@ -228,34 +235,97 @@ export function useConversationController({
         return null;
       }
 
+      const effectiveChainId = targetChainId ?? chainId;
+      let didSyncSnapshot = false;
+      let finalStatus: ConversationStatus = "sending";
+      let streamErrorMessage: string | null = null;
+
       try {
         setIsRegenerating(true);
         setStreamPreview(null);
-        const result = await regenerateChatReply(projectId, {
+        setStatus("sending");
+
+        const truncateResult = await truncateChatHistory(projectId, {
           packet_id: packetId,
-          chain_id: targetChainId ?? chainId,
+          chain_id: effectiveChainId,
           room_stage: roomStage,
           ...(postId ? { post_id: postId } : {}),
         });
+        onSnapshotChange(truncateResult.snapshot);
+        didSyncSnapshot = true;
 
-        let nextSnapshot = result.snapshot;
+        await streamRegenerateChatReply(
+          projectId,
+          {
+            packet_id: packetId,
+            chain_id: effectiveChainId,
+            room_stage: roomStage,
+            ...(postId ? { post_id: postId } : {}),
+          },
+          {
+            onUpdate: (payload) => {
+              if (payload.preview) {
+                setStreamPreview(payload.preview);
+                setStatus("streaming");
+              }
+            },
+            onComplete: (payload) => {
+              if (payload.snapshot) {
+                onSnapshotChange(payload.snapshot);
+                didSyncSnapshot = true;
+              }
+              setStreamPreview(null);
+              setStatus("idle");
+            },
+            onError: (payload) => {
+              if (payload.snapshot) {
+                onSnapshotChange(payload.snapshot);
+                didSyncSnapshot = true;
+              }
+              setStreamPreview(null);
+              streamErrorMessage = payload.error ?? "重新生成回复失败。";
+              setStatus(payload.snapshot ? "sync_failed_but_persisted" : "failed_not_persisted");
+              toast.error(streamErrorMessage);
+            },
+          }
+        );
+
+        if (streamErrorMessage) {
+          if (didSyncSnapshot) {
+            try {
+              const latestSnapshot = await fetchLatestSnapshot();
+              onSnapshotChange(latestSnapshot);
+            } catch {
+              // Keep the latest synced snapshot when refresh fails.
+            }
+          }
+          finalStatus = didSyncSnapshot ? "sync_failed_but_persisted" : "failed_not_persisted";
+          throw new Error(streamErrorMessage);
+        }
+
+        let nextSnapshot = truncateResult.snapshot;
         try {
           const refreshedSnapshot = await fetchLatestSnapshot();
           if (refreshedSnapshot) {
             nextSnapshot = refreshedSnapshot;
+            onSnapshotChange(refreshedSnapshot);
           }
         } catch {
-          // Fall back to the mutation response snapshot when refresh fails.
+          // Fall back to the best available snapshot when refresh fails.
         }
 
-        onSnapshotChange(nextSnapshot);
-        toast.success("已重新生成这条回复。");
-        setStatus("idle");
-        return { ...result, snapshot: nextSnapshot };
+        toast.success("已从这条用户消息重新回答。");
+        finalStatus = "idle";
+        return { ...truncateResult, snapshot: nextSnapshot };
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "重新生成回复失败。");
+        if (!streamErrorMessage) {
+          finalStatus = didSyncSnapshot ? "sync_failed_but_persisted" : "failed_not_persisted";
+          toast.error(error instanceof Error ? error.message : "重新生成回复失败。");
+        }
         return null;
       } finally {
+        setStreamPreview(null);
+        setStatus(finalStatus);
         setIsRegenerating(false);
       }
     },

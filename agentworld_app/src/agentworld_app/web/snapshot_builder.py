@@ -39,6 +39,21 @@ class SnapshotBuilder:
     def __init__(self, services: ServiceContainer):
         self.services = services
 
+    LOW_SIGNAL_TOOL_NAMES = {
+        "list_project_agents",
+        "list_project_rooms",
+        "summarize_project_state",
+        "query_history",
+        "query_canon",
+        "query_character_profiles",
+        "query_foreshadows",
+        "load_latest_artifact",
+        "review_story_state",
+        "create_project_agent",
+        "invite_agent_to_room",
+        "ensure_specialist_agent",
+    }
+
     def _is_internal_rollover_text(self, content: str) -> bool:
         normalized = str(content or "").strip()
         return normalized.startswith("[Rollover] Continue on chain ")
@@ -296,6 +311,43 @@ class SnapshotBuilder:
         if len(normalized) <= limit:
             return normalized
         return f"{normalized[:limit].rstrip()}..."
+
+    def _activity_sender_label(self, project_id: str, packet) -> str:
+        requester = packet.get_metadata("requester")
+        if isinstance(requester, str) and requester.strip():
+            return self._sender_label(project_id, requester)
+        return self._sender_label(project_id, str(packet.sender_id))
+
+    def _tool_call_summary(self, tool_name: str, content: object) -> str:
+        arguments = content.get("arguments") if isinstance(content, dict) else None
+        if tool_name == "create_project_agent" and isinstance(arguments, dict):
+            label = str(arguments.get("label") or arguments.get("name") or "").strip()
+            return f"{tool_name}: {label}" if label else tool_name
+        if tool_name == "invite_agent_to_room" and isinstance(arguments, dict):
+            label = str(arguments.get("agent_name") or arguments.get("agent_id") or "").strip()
+            return f"{tool_name}: {label}" if label else tool_name
+        return tool_name
+
+    def _activity_detail_payload(self, packet, tool_name: str | None) -> object | None:
+        if packet.type == PacketType.CALL and isinstance(packet.content, dict):
+            arguments = packet.content.get("arguments")
+            return arguments if arguments is not None else packet.content
+        if packet.type in {PacketType.RESPONSE, PacketType.ERROR}:
+            return packet.content
+        return None
+
+    def _activity_signal(self, packet, tool_name: str | None) -> str:
+        if packet.type == PacketType.ERROR:
+            return "error"
+        if packet.type == PacketType.INTERRUPT:
+            return "interrupt"
+        if tool_name and tool_name.endswith("_agent"):
+            return "agent"
+        if tool_name and tool_name in self.LOW_SIGNAL_TOOL_NAMES:
+            return "low"
+        if tool_name:
+            return "tool"
+        return "default"
 
     def _coerce_int(self, value: object, default: int = 0) -> int:
         try:
@@ -626,9 +678,14 @@ class SnapshotBuilder:
                             }
                         )
                         continue
-                if not (isinstance(tool_name, str) and tool_name.endswith("_agent")):
+                    if not tool_name.endswith("_agent"):
+                        continue
+                else:
                     continue
-                display_content = self._strip_tool_trace_lines(self._display_content(packet))
+                raw_response = str(packet.content).strip()
+                if self._is_internal_rollover_text(raw_response):
+                    continue
+                display_content = self._strip_tool_trace_lines(raw_response)
                 if not display_content:
                     continue
                 sender_id = str(packet.sender_id)
@@ -663,16 +720,18 @@ class SnapshotBuilder:
                 continue
             if packet.get_metadata("rollover_summary") or packet.get_metadata("rollover_handoff"):
                 continue
+            tool_name: str | None = None
             content = self._display_content(packet)
             if packet.type == PacketType.CALL and isinstance(packet.content, dict):
-                tool_name = packet.content.get("tool_name") or packet.get_metadata("tool_name") or "call"
-                content = f"{tool_name}"
+                tool_name = str(packet.content.get("tool_name") or packet.get_metadata("tool_name") or "call")
+                content = self._tool_call_summary(tool_name, packet.content)
             elif packet.type == PacketType.RESPONSE and packet.get_metadata("tool_name"):
                 tool_name = str(packet.get_metadata("tool_name"))
                 summary = self._render_tool_response_summary(tool_name, packet.content)
                 content = summary or f"{tool_name} completed"
             elif packet.type == PacketType.ERROR and packet.get_metadata("tool_name"):
-                content = f"{packet.get_metadata('tool_name')} failed: {self._compact_error_message(content)}"
+                tool_name = str(packet.get_metadata("tool_name"))
+                content = f"{tool_name} failed: {self._compact_error_message(content)}"
             elif packet.type == PacketType.INTERRUPT:
                 content = self._truncate_text(content, 140)
             else:
@@ -686,8 +745,11 @@ class SnapshotBuilder:
                     "chain_id": packet.chain_id,
                     "acceptance_item_id": packet.get_metadata("acceptance_item_id"),
                     "kind": packet.type.value,
-                    "label": self._sender_label(project_id, str(packet.sender_id)),
+                    "label": self._activity_sender_label(project_id, packet),
                     "content": content,
+                    "tool_name": tool_name,
+                    "signal": self._activity_signal(packet, tool_name),
+                    "structured_content": self._activity_detail_payload(packet, tool_name),
                     "timestamp": packet.timestamp.isoformat(),
                 }
             )

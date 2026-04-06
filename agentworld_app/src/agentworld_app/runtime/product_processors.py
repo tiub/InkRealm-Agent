@@ -39,6 +39,14 @@ def _resolve_acceptance_item_id(packet: InfoPacket, args: Dict[str, Any]) -> str
     return str(item_id)
 
 
+def _require_fresh_acceptance_review(packet: InfoPacket) -> None:
+    if not bool(packet.get_metadata("acceptance_requires_review_refresh")):
+        return
+    if bool(packet.get_metadata("acceptance_review_refreshed_for_request")):
+        return
+    raise ValueError("当前有新的用户反馈，本轮必须先重新调用 review_acceptance_result，再决定是否完结或推进阶段。")
+
+
 OWNER_GOVERNANCE_CALL_TOOLS = (
     "list_project_agents",
     "ensure_specialist_agent",
@@ -375,11 +383,14 @@ class ReviewAcceptanceResultProcessor(Processor):
             review_reason=str(args["review_reason"]),
             review_gaps=[str(item) for item in (args.get("review_gaps") or []) if str(item).strip()],
         )
-        return packet.create_child(
+        response = packet.create_child(
             sender_id=self.sender_id,
             content=result.to_dict(),
             packet_type=PacketType.RESPONSE,
         )
+        response.add_metadata("acceptance_review_refreshed_for_request", True)
+        response.add_metadata("acceptance_review_refreshed_item_id", item_id)
+        return response
 
 
 class CompleteAcceptanceItemProcessor(Processor):
@@ -399,6 +410,7 @@ class CompleteAcceptanceItemProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        _require_fresh_acceptance_review(packet)
         item_id = _resolve_acceptance_item_id(packet, args)
         item = self.services.acceptance_checklist_service.complete_item(item_id)
         payload = item.to_dict()
@@ -782,6 +794,7 @@ class AdvanceStoryStageProcessor(Processor):
         reason = str(args["reason"]).strip()
         quality_score = int(args.get("quality_score", 0))
         quality_reason = str(args.get("quality_reason", "")).strip()
+        _require_fresh_acceptance_review(packet)
 
         rooms = {room.stage: room for room in self.services.room_service.list_rooms(self.project_id)}
         canon_entries = self.services.canon_service.query_entries(project_id=self.project_id, limit=200)
@@ -803,6 +816,27 @@ class AdvanceStoryStageProcessor(Processor):
             quality_reason=quality_reason,
         )
         checks = list(stage_gate["checks"])
+        current_acceptance_item = self.services.acceptance_checklist_service.current_item_for_room(
+            self.project_id,
+            current_stage,
+        )
+        acceptance_open = current_acceptance_item is not None
+        checks.append(
+            {
+                "key": "acceptance.current_item_completed",
+                "label": "当前验收项",
+                "passed": not acceptance_open,
+                "category": "acceptance",
+                "reason": (
+                    "当前频道没有未完结验收项，可进入下一阶段。"
+                    if not acceptance_open
+                    else f"当前频道仍有未完结验收项：{current_acceptance_item.title}"
+                ),
+                "expected": "completed",
+                "actual": current_acceptance_item.status if acceptance_open else "completed",
+                "action": current_stage,
+            }
+        )
 
         if target_stage not in rooms:
             checks.append(
@@ -832,7 +866,7 @@ class AdvanceStoryStageProcessor(Processor):
             )
 
         room_exists = target_stage in rooms
-        allowed = bool(stage_gate["allowed"]) and room_exists
+        allowed = bool(stage_gate["allowed"]) and room_exists and not acceptance_open
 
         return packet.create_child(
             sender_id=self.sender_id,
@@ -905,7 +939,7 @@ class CreateProjectAgentProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
-        agent = self.services.agent_registry_service.create_agent(
+        agent, created = self.services.agent_registry_service.get_or_create_agent(
             project_id=self.project_id,
             name=str(args["name"]),
             label=str(args["label"]),
@@ -927,8 +961,13 @@ class CreateProjectAgentProcessor(Processor):
             sender_id=self.sender_id,
             content={
                 "agent": agent.to_dict(),
+                "created": created,
                 "invited_room": invited,
-                "note": "The new agent is registered for future turns. If it was just created, the next turn will pick it up reliably.",
+                "note": (
+                    "The requested agent already existed, so the tool reused it. It can still be mentioned in the current turn."
+                    if not created
+                    else "The new agent is registered now. It can be mentioned in the current turn, and the next turn will also pick it up reliably."
+                ),
             },
             packet_type=PacketType.RESPONSE,
         )

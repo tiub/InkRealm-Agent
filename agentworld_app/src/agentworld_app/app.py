@@ -208,13 +208,18 @@ def wait_for_next_normal_packet(
     sender_prefixes: Optional[Iterable[str]] = None,
     max_total_timeout: Optional[float] = None,
     existing_error_ids: Optional[Iterable[str]] = None,
+    existing_packet_ids: Optional[Iterable[str]] = None,
 ):
     idle_timeout = max(timeout, 1.0)
     absolute_timeout = max_total_timeout if max_total_timeout is not None else max(idle_timeout * 3, idle_timeout + 30.0)
-    idle_deadline = time.time() + idle_timeout
-    absolute_deadline = time.time() + absolute_timeout
+    started_at = time.time()
+    idle_deadline = started_at + idle_timeout
+    absolute_deadline = started_at + absolute_timeout
+    max_absolute_deadline = started_at + max(absolute_timeout * 3, absolute_timeout + idle_timeout * 4)
     last_packet_id: Optional[str] = None
     ignored_error_ids = set(existing_error_ids or [])
+    seen_packet_ids = set(existing_packet_ids or [])
+    detect_empty_replies = existing_packet_ids is not None
 
     while time.time() < absolute_deadline and time.time() < idle_deadline:
         chain_packets = get_chain_packets(runtime.workspace, chain_id)
@@ -235,10 +240,26 @@ def wait_for_next_normal_packet(
         if len(normals) > previous_count:
             return normals[-1]
 
+        if detect_empty_replies:
+            matching_normals = [
+                packet
+                for packet in chain_packets
+                if packet.type == PacketType.NORMAL
+                and _matches_sender(packet, sender_prefixes)
+                and packet.id not in seen_packet_ids
+            ]
+            if matching_normals and not _is_visible_normal(matching_normals[-1]):
+                raise RuntimeError("智能体返回了空回复。")
+
         current_last_id = chain_packets[-1].id if chain_packets else None
         if current_last_id != last_packet_id:
             last_packet_id = current_last_id
-            idle_deadline = time.time() + idle_timeout
+            now = time.time()
+            idle_deadline = now + idle_timeout
+            if max_total_timeout is not None:
+                # Keep waiting while the chain is actively progressing, but
+                # still preserve an upper bound to avoid indefinite loops.
+                absolute_deadline = min(max_absolute_deadline, max(absolute_deadline, now + idle_timeout * 2))
 
         time.sleep(0.1)
 
@@ -253,6 +274,7 @@ def wait_for_next_normal_reply(
     sender_prefixes: Optional[Iterable[str]] = None,
     max_total_timeout: Optional[float] = None,
     existing_error_ids: Optional[Iterable[str]] = None,
+    existing_packet_ids: Optional[Iterable[str]] = None,
 ) -> str:
     return str(
         wait_for_next_normal_packet(
@@ -263,5 +285,6 @@ def wait_for_next_normal_reply(
             sender_prefixes=sender_prefixes,
             max_total_timeout=max_total_timeout,
             existing_error_ids=existing_error_ids,
+            existing_packet_ids=existing_packet_ids,
         ).content
     )

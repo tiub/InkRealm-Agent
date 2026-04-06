@@ -5,9 +5,9 @@ import "@/test/setup";
 import {
   fetchProjectSnapshot,
   listExperiencePacks,
-  regenerateChatReply,
   reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
+  streamRegenerateChatReply,
   streamChat,
   truncateChatHistory,
   updateAgentExperiencePacks,
@@ -38,13 +38,13 @@ vi.mock("@/lib/api", () => ({
   generateNextChapter: vi.fn(),
   inviteAgentToRoom: vi.fn(),
   listExperiencePacks: vi.fn(async () => []),
-  regenerateChatReply: vi.fn(),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
   reviewAgentBasePromptProposal: vi.fn(),
   reviewAgentExperiencePackProposal: vi.fn(),
   reopenAcceptanceItem: vi.fn(),
   restoreAcceptanceItem: vi.fn(),
+  streamRegenerateChatReply: vi.fn(),
   streamChat: vi.fn(),
   truncateChatHistory: vi.fn(),
   updateAgentExperiencePacks: vi.fn(),
@@ -419,6 +419,14 @@ async function openOwnerAgentDialog(user: ReturnType<typeof userEvent.setup>, la
   return screen.findByRole("dialog", { name: UI.agentDetail });
 }
 
+async function openAgentDetailSection(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: Awaited<ReturnType<typeof openOwnerAgentDialog>>,
+  label: string | RegExp
+) {
+  await user.click(within(dialog).getByRole("button", { name: label }));
+}
+
 describe("ChannelDiscussion rollback interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -621,6 +629,74 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(composer.value).toBe("");
   });
 
+  it("uses responsive pane heights so the composer is not covered by the sidebar below xl", () => {
+    const { container } = render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const root = container.firstElementChild as HTMLElement | null;
+    const centerSection = container.querySelector("section");
+    const panes = Array.from(container.querySelectorAll("aside"));
+
+    expect(root).toBeTruthy();
+    expect(root?.classList.contains("max-xl:auto-rows-max")).toBe(true);
+    expect(root?.classList.contains("max-xl:h-auto")).toBe(true);
+    expect(root?.classList.contains("xl:grid-rows-1")).toBe(true);
+
+    expect(centerSection).toBeTruthy();
+    expect(centerSection?.classList.contains("h-full")).toBe(false);
+    expect(centerSection?.classList.contains("max-xl:min-h-[40rem]")).toBe(true);
+    expect(centerSection?.classList.contains("xl:h-full")).toBe(true);
+
+    const conversationShell = container.querySelector(".max-xl\\:grid-rows-\\[24rem_auto\\]");
+    expect(conversationShell).toBeTruthy();
+    expect(conversationShell?.classList.contains("xl:flex-1")).toBe(true);
+
+    expect(panes).toHaveLength(2);
+    for (const pane of panes) {
+      expect(pane.classList.contains("h-full")).toBe(false);
+      expect(pane.classList.contains("xl:h-full")).toBe(true);
+    }
+  });
+
+  it("shows a pending assistant placeholder as soon as the message starts sending", async () => {
+    const user = userEvent.setup();
+    let releaseStream: (() => void) | null = null;
+
+    vi.mocked(streamChat).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseStream = resolve;
+        })
+    );
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const composer = screen.getByRole("textbox");
+    await user.type(composer, "check pending feedback");
+    await user.click(screen.getByRole("button", { name: /发送/ }));
+
+    expect(await screen.findByText(`${OWNER_LABEL} 正在整理回复`)).toBeTruthy();
+
+    releaseStream?.();
+  });
+
   it("can regenerate an assistant reply", async () => {
     const user = userEvent.setup();
     const nextSnapshot = {
@@ -648,14 +724,39 @@ describe("ChannelDiscussion rollback interactions", () => {
         },
       ],
     };
-    vi.mocked(regenerateChatReply).mockResolvedValue({
+    vi.mocked(truncateChatHistory).mockResolvedValue({
       project_id: "project-1",
       chain_id: "chain-stage3",
-      post_id: null,
-      acceptance_item_id: null,
-      regenerated_from_packet_id: "packet-reply",
-      reply: "A regenerated reply",
-      snapshot: nextSnapshot,
+      packet_id: "packet-user",
+      deleted_packet_count: 1,
+      snapshot: {
+        ...createSnapshot(),
+        conversation: [
+          {
+            role: "user" as const,
+            content: "Please answer again.",
+            label: "鐢ㄦ埛",
+            sender: "user",
+            packet_id: "packet-user",
+            chain_id: "chain-stage3",
+            acceptance_item_id: null,
+            timestamp: "2026-04-02T10:00:00Z",
+          },
+        ],
+      },
+    } as never);
+    vi.mocked(streamRegenerateChatReply).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({
+        project_id: "project-1",
+        chain_id: "chain-stage3",
+        message: "",
+        status: "completed",
+        error: null,
+        created_at: "2026-04-02T10:00:00Z",
+        updated_at: "2026-04-02T10:01:00Z",
+        result: null,
+        snapshot: nextSnapshot,
+      } as never);
     });
     vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
 
@@ -696,15 +797,25 @@ describe("ChannelDiscussion rollback interactions", () => {
       />
     );
 
-    await user.click(screen.getByRole("button", { name: "重新回答" }));
-    await user.click(screen.getByRole("button", { name: "确认重新生成" }));
+    await user.click(screen.getByRole("button", { name: "从这里重新回答" }));
+    await user.click(screen.getByRole("button", { name: "确认重新回答" }));
 
     await waitFor(() => {
-      expect(regenerateChatReply).toHaveBeenCalledWith("project-1", {
-        packet_id: "packet-reply",
+      expect(screen.queryByRole("button", { name: "纭閲嶆柊鍥炵瓟" })).toBeNull();
+      expect(truncateChatHistory).toHaveBeenCalledWith("project-1", {
+        packet_id: "packet-user",
         chain_id: "chain-stage3",
         room_stage: "stage3_director",
       });
+      expect(streamRegenerateChatReply).toHaveBeenCalledWith(
+        "project-1",
+        {
+          packet_id: "packet-user",
+          chain_id: "chain-stage3",
+          room_stage: "stage3_director",
+        },
+        expect.any(Object)
+      );
     });
   });
 
@@ -1036,12 +1147,16 @@ describe("ChannelDiscussion rollback interactions", () => {
 
     const dialog = await openOwnerAgentDialog(user, OWNER_LABEL);
 
+    await openAgentDetailSection(user, dialog, /基础 Prompt 复核/);
     expect(within(dialog).getByText("base_prompt_curator")).toBeTruthy();
     expect(within(dialog).getAllByText(/stable role contract explicit/i).length).toBeGreaterThan(0);
+    await openAgentDetailSection(user, dialog, /项目优化补丁/);
     expect(within(dialog).getByText(UI.projectPatch)).toBeTruthy();
     expect(within(dialog).getByText(/Keep staffing decisions visible in the room/)).toBeTruthy();
+    await openAgentDetailSection(user, dialog, /经验包\s*\/\s*方法论/);
     expect(within(dialog).getByText(UI.experienceLayer)).toBeTruthy();
     expect(within(dialog).getByText("Collaboration First")).toBeTruthy();
+    await openAgentDetailSection(user, dialog, /独立优化层报告/);
     expect(within(dialog).getByText(UI.optimizerReport)).toBeTruthy();
     expect(within(dialog).getAllByText("agent_optimizer_layer").length).toBeGreaterThan(0);
     expect(within(dialog).getByText(UI.optimizerLayerProposal)).toBeTruthy();
@@ -1050,14 +1165,13 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(within(dialog).getByText(UI.codeLayer)).toBeTruthy();
     expect(within(dialog).getByText(UI.codeRoute)).toBeTruthy();
     expect(within(dialog).getAllByText(/silent collaboration skip/i).length).toBeGreaterThan(0);
+    await openAgentDetailSection(user, dialog, /协作治理信号/);
     expect(within(dialog).getByText(UI.governanceSignals)).toBeTruthy();
     expect(within(dialog).getByText("补专用协作者 2")).toBeTruthy();
     expect(within(dialog).getByText("邀请进频道 1")).toBeTruthy();
     expect(within(dialog).getByText("review 未通过 1")).toBeTruthy();
     expect(within(dialog).getByText("收到 rollback 2")).toBeTruthy();
-    expect(within(dialog).getByText(UI.readableResources)).toBeTruthy();
-    expect(within(dialog).getByText(UI.resourceDetail)).toBeTruthy();
-
+    await user.click(within(dialog).getByRole("button", { name: /Canon Entries/i }));
     expect(await within(dialog).findByText("Empire Law")).toBeTruthy();
 
     await user.click(within(dialog).getByRole("button", { name: /Project Artifacts/i }));
@@ -1134,6 +1248,7 @@ describe("ChannelDiscussion rollback interactions", () => {
     );
 
     const dialog = await openOwnerAgentDialog(user);
+    await openAgentDetailSection(user, dialog, /经验包\s*\/\s*方法论/);
     const packButton = await within(dialog).findByRole("button", { name: /Acceptance Evidence Gate/i });
 
     await user.click(packButton);
@@ -1262,6 +1377,7 @@ describe("ChannelDiscussion rollback interactions", () => {
     );
 
     const dialog = await openOwnerAgentDialog(user);
+    await openAgentDetailSection(user, dialog, /经验包\s*\/\s*方法论/);
     expect(await within(dialog).findByText(UI.pendingReview)).toBeTruthy();
     expect(within(dialog).getAllByText("Structured Methodology Checklist").length).toBeGreaterThan(0);
 
@@ -1369,6 +1485,7 @@ describe("ChannelDiscussion rollback interactions", () => {
     );
 
     const dialog = await openOwnerAgentDialog(user);
+    await openAgentDetailSection(user, dialog, /基础 Prompt 复核/);
     expect(await within(dialog).findByText("agent_optimizer_layer")).toBeTruthy();
     expect(within(dialog).getAllByText(appliedLine).length).toBeGreaterThan(0);
 

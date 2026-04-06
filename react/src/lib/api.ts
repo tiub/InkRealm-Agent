@@ -611,13 +611,13 @@ function parseEventBlock(block: string): { event: string; data: string } | null 
   };
 }
 
-export async function streamChat(projectId: string, input: ChatInput, handlers: StreamHandlers): Promise<void> {
-  const response = await fetch(`/api/projects/${projectId}/chat-stream`, {
+async function streamRequest(path: string, body: unknown, handlers: StreamHandlers): Promise<void> {
+  const response = await fetch(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
     },
-    body: JSON.stringify(input),
+    body: JSON.stringify(body),
   });
 
   if (!response.ok) {
@@ -631,6 +631,7 @@ export async function streamChat(projectId: string, input: ChatInput, handlers: 
 
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminalEventSeen = false;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -646,6 +647,19 @@ export async function streamChat(projectId: string, input: ChatInput, handlers: 
       }
       const payload = JSON.parse(parsed.data) as ChatJobResponse;
       dispatchStreamEvent(parsed.event, payload, handlers);
+      if (parsed.event === "complete" || parsed.event === "error") {
+        terminalEventSeen = true;
+        break;
+      }
+    }
+
+    if (terminalEventSeen) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream may already be closed by the server.
+      }
+      break;
     }
 
     if (done) {
@@ -653,9 +667,21 @@ export async function streamChat(projectId: string, input: ChatInput, handlers: 
     }
   }
 
-  const tail = parseEventBlock(buffer);
+  const tail = terminalEventSeen ? null : parseEventBlock(buffer);
   if (tail) {
     const payload = JSON.parse(tail.data) as ChatJobResponse;
     dispatchStreamEvent(tail.event, payload, handlers);
   }
+}
+
+export async function streamChat(projectId: string, input: ChatInput, handlers: StreamHandlers): Promise<void> {
+  return streamRequest(`/api/projects/${projectId}/chat-stream`, input, handlers);
+}
+
+export async function streamRegenerateChatReply(
+  projectId: string,
+  input: RegenerateChatReplyInput,
+  handlers: StreamHandlers
+): Promise<void> {
+  return streamRequest(`/api/projects/${projectId}/chat-regenerate-stream`, input, handlers);
 }

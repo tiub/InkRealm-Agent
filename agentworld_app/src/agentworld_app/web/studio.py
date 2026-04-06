@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 from datetime import datetime
 from pathlib import Path
@@ -106,16 +107,21 @@ class AgentWorldStudio:
         if session.runtime.workspace.get_processor(processor_name) is not None:
             return session
 
-        with self._lock:
-            current = self._sessions.get(project_id)
-            if current is session:
-                session.runtime.workspace.close()
-                self._sessions.pop(project_id, None)
+        refreshed = session
+        for attempt in range(4):
+            with self._lock:
+                current = self._sessions.get(project_id)
+                if current is refreshed:
+                    refreshed.runtime.workspace.close()
+                    self._sessions.pop(project_id, None)
 
-        refreshed = self._get_or_create_session(project_id)
-        if refreshed.runtime.workspace.get_processor(processor_name) is None:
-            raise RuntimeError(f"Target processor is not available in runtime: {processor_name}")
-        return refreshed
+            refreshed = self._get_or_create_session(project_id)
+            if refreshed.runtime.workspace.get_processor(processor_name) is not None:
+                return refreshed
+            if attempt < 3:
+                time.sleep(0.15)
+
+        raise RuntimeError(f"Target processor is not available in runtime: {processor_name}")
 
     def _workflow(self, project_id: str) -> WorkflowState:
         return self.backend.services.compute_workflow(project_id)
@@ -265,6 +271,8 @@ class AgentWorldStudio:
         stage: str,
         *,
         allow_project_agents: bool,
+        runtime: NovelRuntime | None = None,
+        chain_id: str | None = None,
     ) -> dict[str, str]:
         target_map = dict(AGENT_ALIASES)
         room = self.backend.services.room_service.get_room_by_stage(project_id, stage)
@@ -282,6 +290,47 @@ class AgentWorldStudio:
                 continue
             for candidate in self._mention_candidates_for_agent(profile.name, profile.label):
                 target_map.setdefault(candidate, profile.name)
+        for candidate, target in self._recent_mention_target_map(runtime, chain_id).items():
+            target_map.setdefault(candidate, target)
+        return target_map
+
+    def _register_recent_agent_target(self, target_map: dict[str, str], payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        agent_name = str(payload.get("name") or "").strip()
+        if not agent_name:
+            return
+        agent_label = str(payload.get("label") or "").strip()
+        for candidate in self._mention_candidates_for_agent(agent_name, agent_label or None):
+            target_map.setdefault(candidate, agent_name)
+
+    def _recent_mention_target_map(
+        self,
+        runtime: NovelRuntime | None,
+        chain_id: str | None,
+    ) -> dict[str, str]:
+        if runtime is None or not chain_id:
+            return {}
+
+        target_map: dict[str, str] = {}
+        for packet in get_chain_packets(runtime.workspace, chain_id)[-80:]:
+            if packet.type != PacketType.RESPONSE:
+                continue
+            tool_name = packet.get_metadata("tool_name")
+            if not isinstance(tool_name, str):
+                continue
+            if tool_name in {"create_project_agent", "invite_agent_to_room"}:
+                if isinstance(packet.content, dict):
+                    self._register_recent_agent_target(target_map, packet.content.get("agent"))
+                continue
+            if tool_name != "ensure_specialist_agent" or not isinstance(packet.content, dict):
+                continue
+            for key in ("created_agents", "invited_agents", "already_member_agents"):
+                raw_agents = packet.content.get(key)
+                if not isinstance(raw_agents, list):
+                    continue
+                for candidate in raw_agents:
+                    self._register_recent_agent_target(target_map, candidate)
         return target_map
 
     def _resolve_target_mention(
@@ -291,12 +340,20 @@ class AgentWorldStudio:
         message: str,
         *,
         allow_project_agents: bool,
+        runtime: NovelRuntime | None = None,
+        chain_id: str | None = None,
     ) -> tuple[str | None, str, str]:
         stripped = message.strip()
         if not stripped:
             return None, "", ""
 
-        target_map = self._mention_target_map(project_id, stage, allow_project_agents=allow_project_agents)
+        target_map = self._mention_target_map(
+            project_id,
+            stage,
+            allow_project_agents=allow_project_agents,
+            runtime=runtime,
+            chain_id=chain_id,
+        )
         for match in MENTION_PATTERN.finditer(stripped):
             alias = self._normalize_mention_key(match.group(1))
             target = target_map.get(alias)
@@ -307,6 +364,61 @@ class AgentWorldStudio:
             return target, dispatch_message or stripped, stripped
 
         return None, stripped, stripped
+
+    def _extract_relay_requests(
+        self,
+        project_id: str,
+        stage: str,
+        message: str,
+        *,
+        runtime: NovelRuntime | None = None,
+        chain_id: str | None = None,
+    ) -> list[tuple[str, str]]:
+        stripped = str(message or "").strip()
+        if not stripped:
+            return []
+
+        target_map = self._mention_target_map(
+            project_id,
+            stage,
+            allow_project_agents=True,
+            runtime=runtime,
+            chain_id=chain_id,
+        )
+        lines = [line.strip() for line in stripped.splitlines()]
+        relay_lines: list[tuple[int, str, str, str]] = []
+
+        for index, line in enumerate(lines):
+            if not line.startswith("@"):
+                continue
+            match = MENTION_PATTERN.match(line)
+            if match is None:
+                continue
+            alias = self._normalize_mention_key(match.group(1))
+            target = target_map.get(alias)
+            if target is None:
+                continue
+            inline_message = re.sub(r"\s+", " ", line[match.end() :].strip())
+            relay_lines.append((index, target, inline_message, line))
+
+        if not relay_lines:
+            return []
+
+        first_index = relay_lines[0][0]
+        last_index = relay_lines[-1][0]
+        relay_block_is_contiguous = all(
+            not lines[index] or lines[index].startswith("@") for index in range(first_index, last_index + 1)
+        )
+        shared_message = ""
+        if relay_block_is_contiguous:
+            shared_lines = [line for line in lines[last_index + 1 :] if line]
+            shared_message = re.sub(r"\s+", " ", " ".join(shared_lines)).strip()
+
+        requests: list[tuple[str, str]] = []
+        for _, target, inline_message, raw_line in relay_lines:
+            relay_message = inline_message or shared_message or raw_line
+            requests.append((target, relay_message))
+        return requests
 
     def _owner_for_stage(self, project_id: str, stage: str) -> str:
         room = self.backend.services.room_service.get_room_by_stage(project_id, stage)
@@ -321,6 +433,7 @@ class AgentWorldStudio:
         room_stage: str,
         acceptance_item_id: str | None = None,
         post_id: str | None = None,
+        allow_room_default: bool = True,
     ) -> dict | None:
         acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
         room_items = acceptance_state["items_by_room"].get(room_stage, [])
@@ -340,6 +453,9 @@ class AgentWorldStudio:
                     return item
             return None
 
+        if not allow_room_default:
+            return None
+
         current_item_id = acceptance_state["summary_by_room"].get(room_stage, {}).get("current_item_id")
         if not current_item_id:
             return None
@@ -348,6 +464,23 @@ class AgentWorldStudio:
                 return item
         return None
 
+    def _acceptance_request_metadata(self, acceptance_item: dict | None) -> dict[str, object]:
+        if acceptance_item is None:
+            return {}
+        if str(acceptance_item.get("source_type") or "").strip() == "rollback":
+            return {}
+        latest_result = acceptance_item.get("latest_result")
+        if not isinstance(latest_result, dict):
+            return {}
+        result_id = str(latest_result.get("result_id") or "").strip()
+        if not result_id:
+            return {}
+        return {
+            "acceptance_requires_review_refresh": True,
+            "acceptance_review_basis_result_id": result_id,
+            "acceptance_review_basis_created_at": str(latest_result.get("created_at") or "").strip(),
+        }
+
     def _build_internal_message(
         self,
         project_id: str,
@@ -355,10 +488,22 @@ class AgentWorldStudio:
         user_message: str,
         acceptance_item_id: str | None = None,
         post_id: str | None = None,
+        allow_room_default: bool = True,
     ) -> str:
         project = self.backend.get_project(project_id)
         room = self.backend.services.room_service.get_room_by_stage(project_id, room_stage)
         workflow = self._workflow(project_id)
+        persisted = self.backend.services.workflow_state_service.get(project_id)
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        room_acceptance_summary = acceptance_state["summary_by_room"].get(room_stage, {})
+        project_acceptance_summary = acceptance_state["project_summary"]
+        rollback_summary = self.backend.services.rollback_request_service.summarize_project_requests(project_id)
+        workflow_target_room_stage = workflow_room_stage(workflow)
+        current_focus_room_stage = (
+            persisted.active_room_stage
+            if persisted is not None and str(persisted.active_room_stage or "").strip()
+            else workflow_target_room_stage
+        )
         room_title = room.title if room is not None else room_stage
         room_description = room.description if room is not None else ""
         acceptance_item = self._resolve_acceptance_item(
@@ -366,6 +511,7 @@ class AgentWorldStudio:
             room_stage,
             acceptance_item_id=acceptance_item_id,
             post_id=post_id,
+            allow_room_default=allow_room_default,
         )
         selected_post = self._get_post(project_id, post_id)
         acceptance_block = ""
@@ -384,6 +530,11 @@ class AgentWorldStudio:
                 f"discussion_direction={acceptance_item.get('discussion_direction', '')}\n"
                 f"latest_result_summary={latest_result.get('summary', '')}\n"
             )
+            if latest_result.get("result_id") and str(acceptance_item.get("source_type") or "").strip() != "rollback":
+                acceptance_block += (
+                    "fresh_review_required_before_complete=true\n"
+                    "fresh_review_rule=当前这一轮用户反馈还没有自动纳入最新评审；若要完结该验收项或推进阶段，必须先重新 review_acceptance_result。\n"
+                )
             if criteria_lines:
                 acceptance_block += f"acceptance_criteria=\n{criteria_lines}\n"
             acceptance_block += "<<END_ACCEPTANCE_ITEM>>"
@@ -427,7 +578,15 @@ class AgentWorldStudio:
             f"project_genre={project.genre if project else ''} "
             f"project_premise={project.premise if project else ''} "
             f"room_stage={room_stage} room_title={room_title} room_description={room_description} "
-            f"workflow_stage={workflow.stage}{acceptance_block}{post_block}{materials_block}{posts_block}\n\n"
+            f"workflow_stage={workflow.stage} "
+            f"workflow_target_room_stage={workflow_target_room_stage} "
+            f"current_focus_room_stage={current_focus_room_stage} "
+            f"room_acceptance_open_items={room_acceptance_summary.get('open_items', 0)} "
+            f"room_acceptance_current_item_id={room_acceptance_summary.get('current_item_id', '')} "
+            f"room_acceptance_completed={room_acceptance_summary.get('is_completed', False)} "
+            f"project_pending_acceptance_rooms={','.join(project_acceptance_summary.get('pending_room_stages', []))} "
+            f"rollback_blocking_room_stage={rollback_summary.get('blocking_target_room_stage') or ''}"
+            f"{acceptance_block}{post_block}{materials_block}{posts_block}\n\n"
             f"{user_message.strip()}"
         )
 
@@ -442,6 +601,7 @@ class AgentWorldStudio:
         acceptance_item_id: str | None = None,
         display_content: str | None = None,
         hidden_from_snapshot: bool = False,
+        extra_metadata: dict[str, object] | None = None,
     ) -> None:
         from agentflow import InfoPacket
 
@@ -461,6 +621,10 @@ class AgentWorldStudio:
             packet.add_metadata("display_content", display_content)
         if hidden_from_snapshot:
             packet.add_metadata("hidden_from_snapshot", True)
+        for key, value in (extra_metadata or {}).items():
+            if value is None:
+                continue
+            packet.add_metadata(str(key), value)
         runtime.workspace.input(packet)
 
     def _follow_agent_mentions(
@@ -478,18 +642,28 @@ class AgentWorldStudio:
         current_packet = initial_packet
         current_target = initial_target
         visited_targets = {initial_target}
-
-        for _ in range(3):
-            agent_message = str(current_packet.content).strip()
-            if not agent_message.startswith("@"):
-                break
-            relay_target, relay_message, _ = self._resolve_target_mention(
+        relay_queue = deque(
+            self._extract_relay_requests(
                 project_id,
                 stage,
-                agent_message,
-                allow_project_agents=False,
+                str(current_packet.content),
+                runtime=session.runtime,
+                chain_id=chain_id,
             )
-            if relay_target is None or relay_target == current_target or relay_target in visited_targets:
+        )
+
+        for _ in range(3):
+            relay_target = None
+            relay_message = ""
+            while relay_queue:
+                candidate_target, candidate_message = relay_queue.popleft()
+                if candidate_target == current_target or candidate_target in visited_targets:
+                    continue
+                relay_target = candidate_target
+                relay_message = candidate_message
+                break
+
+            if relay_target is None:
                 break
 
             session = self._ensure_session_has_processor(project_id, session, relay_target)
@@ -499,11 +673,15 @@ class AgentWorldStudio:
                 for packet in get_chain_packets(session.runtime.workspace, chain_id)
                 if packet.type == PacketType.ERROR
             }
+            previous_packet_ids = {
+                packet.id for packet in get_chain_packets(session.runtime.workspace, chain_id)
+            }
             relay_request = self._build_internal_message(
                 project_id,
                 stage,
                 relay_message,
                 acceptance_item_id=acceptance_item_id,
+                allow_room_default=acceptance_item_id is not None,
             )
             self._dispatch_request(
                 session.runtime,
@@ -522,9 +700,19 @@ class AgentWorldStudio:
                 sender_prefixes=[relay_target],
                 max_total_timeout=max(timeout * 2, timeout + 20.0),
                 existing_error_ids=previous_error_ids,
+                existing_packet_ids=previous_packet_ids,
             )
             current_target = relay_target
             visited_targets.add(relay_target)
+            relay_queue.extend(
+                self._extract_relay_requests(
+                    project_id,
+                    stage,
+                    str(current_packet.content),
+                    runtime=session.runtime,
+                    chain_id=chain_id,
+                )
+            )
 
         return current_packet, session
 
@@ -620,13 +808,16 @@ class AgentWorldStudio:
             allow_project_agents=True,
         )
         target_processor = explicit_target or self._owner_for_stage(project_id, stage)
+        allow_room_default_acceptance = acceptance_item_id is not None or post_id is not None
         resolved_acceptance_item = self._resolve_acceptance_item(
             project_id,
             stage,
             acceptance_item_id=acceptance_item_id,
             post_id=post_id,
+            allow_room_default=allow_room_default_acceptance,
         )
         resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
+        acceptance_request_metadata = self._acceptance_request_metadata(resolved_acceptance_item)
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
         request_message = self._build_internal_message(
@@ -635,6 +826,7 @@ class AgentWorldStudio:
             cleaned_message or display_message,
             acceptance_item_id=resolved_acceptance_item_id,
             post_id=post_id,
+            allow_room_default=allow_room_default_acceptance,
         )
         previous_count = count_normal_packets(session.runtime, active_chain_id, [target_processor])
         previous_error_ids = {
@@ -651,6 +843,7 @@ class AgentWorldStudio:
             target_processor=target_processor,
             acceptance_item_id=resolved_acceptance_item_id,
             display_content=display_message or message.strip(),
+            extra_metadata=acceptance_request_metadata,
         )
         reply_packet = wait_for_next_normal_packet(
             session.runtime,
@@ -660,6 +853,7 @@ class AgentWorldStudio:
             sender_prefixes=[target_processor],
             max_total_timeout=max(timeout * 2, timeout + 20.0),
             existing_error_ids=previous_error_ids,
+            existing_packet_ids=previous_packet_ids,
         )
         reply_packet, session = self._follow_agent_mentions(
             session=session,
@@ -673,9 +867,13 @@ class AgentWorldStudio:
         )
         reply = str(reply_packet.content)
         session = self._get_or_create_session(project_id)
-        active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id, post_id=post_id)
         stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
         active_room_override = self._extract_active_room_override(session.runtime, active_chain_id, previous_packet_ids)
+        active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id, post_id=post_id)
+        if stage_advance is None:
+            stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
+        if active_room_override is None:
+            active_room_override = self._extract_active_room_override(session.runtime, active_chain_id, previous_packet_ids)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
         if active_room_override:
             next_stage = active_room_override
@@ -1013,6 +1211,9 @@ class AgentWorldStudio:
             for packet in get_chain_packets(runtime.workspace, active_chain_id)
             if packet.type == PacketType.ERROR
         }
+        previous_packet_ids = {
+            packet.id for packet in get_chain_packets(runtime.workspace, active_chain_id)
+        }
         planning_prompt = self._build_user_proxy_prompt(
             project_id=project_id,
             workflow=workflow,
@@ -1040,6 +1241,7 @@ class AgentWorldStudio:
                 sender_prefixes=["user_proxy_agent"],
                 max_total_timeout=max(proxy_timeout + 10.0, proxy_timeout * 2),
                 existing_error_ids=previous_error_ids,
+                existing_packet_ids=previous_packet_ids,
             )
             instruction, instruction_source = self._extract_user_proxy_request(proxy_reply, fallback_instruction)
             proxy_ms = int((time.perf_counter() - proxy_started) * 1000)
@@ -2209,30 +2411,38 @@ class AgentWorldStudio:
         if selected_index < 0:
             raise ValueError("Selected message does not belong to the current visible conversation.")
         selected_item = conversation[selected_index]
-        if str(selected_item.get("role") or "") != "assistant":
-            raise ValueError("Only assistant messages can be regenerated.")
-        previous_user_item = next(
-            (item for item in reversed(conversation[:selected_index]) if str(item.get("role") or "") == "user"),
-            None,
-        )
-        if previous_user_item is None:
-            raise ValueError("No preceding user message was found for regeneration.")
+        selected_role = str(selected_item.get("role") or "")
+        if selected_role == "assistant":
+            source_user_item = next(
+                (item for item in reversed(conversation[:selected_index]) if str(item.get("role") or "") == "user"),
+                None,
+            )
+            if source_user_item is None:
+                raise ValueError("No preceding user message was found for regeneration.")
+            truncate_packet_id = packet_id
+            truncate_inclusive = True
+        elif selected_role == "user":
+            source_user_item = selected_item
+            truncate_packet_id = packet_id
+            truncate_inclusive = False
+        else:
+            raise ValueError("Only user or assistant messages can be regenerated.")
 
         truncate_result = self.truncate_chat_history(
             project_id,
-            packet_id,
+            truncate_packet_id,
             chain_id=target_chain_id,
             room_stage=stage,
             post_id=post_id,
-            inclusive=True,
+            inclusive=truncate_inclusive,
         )
 
         session = self._get_or_create_session(project_id)
         post = self._get_post(project_id, post_id)
         regenerated_chain_id = str(truncate_result["snapshot"]["chain_id"] or target_chain_id)
-        source_message = str(previous_user_item.get("content") or "").strip()
+        source_message = str(source_user_item.get("content") or "").strip()
         if not source_message:
-            raise ValueError("The preceding user message is empty and cannot be regenerated.")
+            raise ValueError("The selected user message is empty and cannot be regenerated.")
         explicit_target, cleaned_message, display_message = self._resolve_target_mention(
             project_id,
             stage,
@@ -2240,13 +2450,16 @@ class AgentWorldStudio:
             allow_project_agents=True,
         )
         target_processor = explicit_target or self._owner_for_stage(project_id, stage)
+        allow_room_default_acceptance = source_user_item.get("acceptance_item_id") is not None or post_id is not None
         resolved_acceptance_item = self._resolve_acceptance_item(
             project_id,
             stage,
-            acceptance_item_id=selected_item.get("acceptance_item_id"),
+            acceptance_item_id=source_user_item.get("acceptance_item_id"),
             post_id=post_id,
+            allow_room_default=allow_room_default_acceptance,
         )
         resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
+        acceptance_request_metadata = self._acceptance_request_metadata(resolved_acceptance_item)
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
         request_message = self._build_internal_message(
@@ -2255,6 +2468,7 @@ class AgentWorldStudio:
             cleaned_message or display_message or source_message,
             acceptance_item_id=resolved_acceptance_item_id,
             post_id=post_id,
+            allow_room_default=allow_room_default_acceptance,
         )
         previous_count = count_normal_packets(session.runtime, regenerated_chain_id, [target_processor])
         previous_error_ids = {
@@ -2273,6 +2487,7 @@ class AgentWorldStudio:
             target_processor=target_processor,
             acceptance_item_id=resolved_acceptance_item_id,
             hidden_from_snapshot=True,
+            extra_metadata=acceptance_request_metadata,
         )
         reply_packet = wait_for_next_normal_packet(
             session.runtime,
@@ -2295,9 +2510,13 @@ class AgentWorldStudio:
         )
         reply = str(reply_packet.content)
         session = self._get_or_create_session(project_id)
-        regenerated_chain_id = self._sync_rollover(project_id, stage, session.runtime, regenerated_chain_id, post_id=post_id)
         stage_advance = self._extract_stage_advance(session.runtime, regenerated_chain_id, previous_packet_ids)
         active_room_override = self._extract_active_room_override(session.runtime, regenerated_chain_id, previous_packet_ids)
+        regenerated_chain_id = self._sync_rollover(project_id, stage, session.runtime, regenerated_chain_id, post_id=post_id)
+        if stage_advance is None:
+            stage_advance = self._extract_stage_advance(session.runtime, regenerated_chain_id, previous_packet_ids)
+        if active_room_override is None:
+            active_room_override = self._extract_active_room_override(session.runtime, regenerated_chain_id, previous_packet_ids)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
         if active_room_override:
             next_stage = active_room_override
@@ -2414,9 +2633,96 @@ class AgentWorldStudio:
         threading.Thread(target=worker, daemon=True).start()
         return self.get_chat_job(job_id)
 
+    def create_regenerate_job(
+        self,
+        project_id: str,
+        packet_id: str,
+        *,
+        chain_id: str | None = None,
+        timeout: float = 60.0,
+        room_stage: str | None = None,
+        post_id: str | None = None,
+    ) -> dict:
+        stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
+        resolved_chain_id = self._resolve_chain(project_id, stage, chain_id, post_id=post_id)
+        job_id = f"job-{uuid.uuid4().hex[:12]}"
+        self.backend.services.background_job_service.upsert(
+            job_id=job_id,
+            project_id=project_id,
+            kind="chat_regenerate",
+            chain_id=resolved_chain_id,
+            status="running",
+            payload={
+                "message": "",
+                "packet_id": packet_id,
+                "timeout": timeout,
+                "room_stage": room_stage,
+                "post_id": post_id,
+            },
+            steps=[],
+        )
+
+        def worker() -> None:
+            heartbeat_stop = threading.Event()
+
+            def heartbeat() -> None:
+                while not heartbeat_stop.wait(10.0):
+                    self._heartbeat_background_job(job_id)
+
+            heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
+            heartbeat_thread.start()
+
+            try:
+                result = self.regenerate_chat_reply(
+                    project_id=project_id,
+                    packet_id=packet_id,
+                    chain_id=resolved_chain_id,
+                    room_stage=room_stage,
+                    post_id=post_id,
+                    timeout=timeout,
+                )
+                self.backend.services.background_job_service.upsert(
+                    job_id=job_id,
+                    project_id=project_id,
+                    kind="chat_regenerate",
+                    chain_id=result["chain_id"],
+                    status="completed",
+                    payload={
+                        "message": "",
+                        "packet_id": packet_id,
+                        "timeout": timeout,
+                        "room_stage": room_stage,
+                        "post_id": post_id,
+                    },
+                    result=result,
+                    steps=[],
+                )
+            except Exception as exc:  # pragma: no cover - defensive background path
+                self.backend.services.background_job_service.upsert(
+                    job_id=job_id,
+                    project_id=project_id,
+                    kind="chat_regenerate",
+                    chain_id=resolved_chain_id,
+                    status="failed",
+                    payload={
+                        "message": "",
+                        "packet_id": packet_id,
+                        "timeout": timeout,
+                        "room_stage": room_stage,
+                        "post_id": post_id,
+                    },
+                    steps=[],
+                    error=str(exc),
+                )
+            finally:
+                heartbeat_stop.set()
+
+        threading.Thread(target=worker, daemon=True).start()
+        return self.get_chat_job(job_id)
+
     def get_chat_job(self, job_id: str) -> dict:
         job = self.backend.services.background_job_service.get(job_id)
-        if job is None or job.kind != "chat":
+        if job is None or job.kind not in {"chat", "chat_regenerate"}:
             raise ValueError(f"Unknown job_id: {job_id}")
         payload = self._mark_stale_job_if_needed(job.to_dict(), stale_after_seconds=max(90.0, float(job.payload.get("timeout", 60.0)) + 20.0))
         payload["snapshot"] = self.get_snapshot(

@@ -62,6 +62,13 @@ class AgentRegistryService:
     def __init__(self, agents: AgentProfileRepository):
         self.agents = agents
 
+    @staticmethod
+    def normalize_agent_name(name: str) -> str:
+        normalized_name = name.strip().lower().replace(" ", "_")
+        if not normalized_name:
+            raise ValueError("Agent name cannot be empty.")
+        return normalized_name if normalized_name.endswith("_agent") else f"{normalized_name}_agent"
+
     def ensure_builtin_agents(self, project_id: str) -> list[AgentProfile]:
         existing_names = {agent.name for agent in self.agents.list_by_project(project_id)}
         created: list[AgentProfile] = []
@@ -104,10 +111,7 @@ class AgentRegistryService:
         system_prompt: Optional[str] = None,
         metadata: Optional[dict] = None,
     ) -> AgentProfile:
-        normalized_name = name.strip().lower().replace(" ", "_")
-        if not normalized_name:
-            raise ValueError("Agent name cannot be empty.")
-        logical_name = normalized_name if normalized_name.endswith("_agent") else f"{normalized_name}_agent"
+        logical_name = self.normalize_agent_name(name)
         existing = self.agents.get_by_project_name(project_id, logical_name)
         if existing is not None:
             raise ValueError(f"Agent already exists: {logical_name}")
@@ -126,6 +130,31 @@ class AgentRegistryService:
                 **(metadata or {}),
             },
         )
+
+    def get_or_create_agent(
+        self,
+        project_id: str,
+        name: str,
+        label: str,
+        description: str,
+        kind: str = "specialist",
+        system_prompt: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> tuple[AgentProfile, bool]:
+        logical_name = self.normalize_agent_name(name)
+        existing = self.agents.get_by_project_name(project_id, logical_name)
+        if existing is not None:
+            return existing, False
+        created = self.create_agent(
+            project_id=project_id,
+            name=logical_name,
+            label=label,
+            description=description,
+            kind=kind,
+            system_prompt=system_prompt,
+            metadata=metadata,
+        )
+        return created, True
 
     def update_agent(self, agent_id: str, **kwargs) -> Optional[AgentProfile]:
         return self.agents.update(agent_id, **kwargs)

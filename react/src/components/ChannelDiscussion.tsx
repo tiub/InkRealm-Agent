@@ -3,6 +3,7 @@
   ArrowUpRight,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   CircleAlert,
   GripVertical,
@@ -165,6 +166,9 @@ type FeedItem =
       acceptanceItemId?: string | null;
       timestamp: string;
       kind: string;
+      toolName?: string | null;
+      signal?: string | null;
+      structuredContent?: unknown;
     }
   | {
       id: string;
@@ -188,6 +192,29 @@ interface ComposerMentionState {
   end: number;
   query: string;
 }
+
+type AgentProfileDetailSection =
+  | "overview"
+  | "prompt"
+  | "base_prompt"
+  | "prompt_patch"
+  | "experience"
+  | "optimizer"
+  | "governance"
+  | "tools"
+  | "delegations"
+  | "readable"
+  | "writable"
+  | "files";
+
+type AgentProfileDetailView =
+  | { kind: "section"; id: AgentProfileDetailSection }
+  | { kind: "tool"; id: string }
+  | { kind: "delegation"; id: string }
+  | { kind: "readable"; id: string }
+  | { kind: "writable"; id: string };
+
+type AgentProfileNavGroup = "tools" | "delegations" | "readable" | "writable";
 
 interface MentionableAgent {
   agent_id: string;
@@ -294,6 +321,57 @@ const FALLBACK_AGENT_PERMISSIONS: AgentPermissionProfile = {
   file_access_scope: ["当前未开放本地文件系统读写能力。"],
 };
 
+const EMPTY_PERMISSION_ITEMS: string[] = [];
+const EMPTY_PERMISSION_RESOURCES: AgentPermissionResource[] = [];
+
+const AGENT_KIND_LABELS: Record<string, string> = {
+  owner: "负责人",
+  specialist: "专项",
+  meta: "流程",
+  reviewer: "评审",
+  optimizer: "优化",
+};
+
+const AGENT_SOURCE_LABELS: Record<string, string> = {
+  builtin: "内置",
+  project: "项目",
+  user_created: "用户创建",
+};
+
+const AGENT_STATUS_LABELS: Record<string, string> = {
+  active: "启用",
+  inactive: "停用",
+  paused: "暂停",
+  disabled: "禁用",
+  archived: "归档",
+  pending: "待启用",
+};
+
+const RESOURCE_SCOPE_LABELS: Record<string, string> = {
+  project: "项目级",
+  room: "房间级",
+  workflow: "流程级",
+  generic: "通用",
+};
+
+const RESOURCE_KIND_LABELS: Record<string, string> = {
+  canon: "设定",
+  artifact: "产物",
+  character: "角色",
+  foreshadow: "伏笔",
+  workflow: "流程",
+  chapter: "章节",
+  generic: "通用",
+};
+
+const DEFAULT_AGENT_PROFILE_DETAIL_VIEW: AgentProfileDetailView = { kind: "section", id: "overview" };
+const DEFAULT_AGENT_PROFILE_NAV_OPEN: Record<AgentProfileNavGroup, boolean> = {
+  tools: true,
+  delegations: true,
+  readable: true,
+  writable: true,
+};
+
 const TOOL_DESCRIPTION_MAP: Record<string, string> = {
   query_canon: "查询项目中的设定条目，适合先核对世界观、规则、人物或历史共识。",
   load_latest_artifact: "读取某类最新产物，例如大纲、chapter plan、director notes、brief 或草稿。",
@@ -330,6 +408,37 @@ function describeDelegationPermission(target: string): string {
     return `可把部分任务委托给 ${target}，由对应角色继续处理。`;
   }
   return `可把部分任务委托给 ${target}。`;
+}
+
+function localizeAgentKind(kind: string): string {
+  return AGENT_KIND_LABELS[kind] ?? kind;
+}
+
+function localizeAgentSource(source: string): string {
+  return AGENT_SOURCE_LABELS[source] ?? source;
+}
+
+function localizeAgentStatus(status: string): string {
+  return AGENT_STATUS_LABELS[status] ?? status;
+}
+
+function localizeResourceScope(scope: string): string {
+  return RESOURCE_SCOPE_LABELS[scope] ?? scope;
+}
+
+function localizeResourceKind(kind: string): string {
+  return RESOURCE_KIND_LABELS[kind] ?? kind;
+}
+
+function findResourceByKey(resources: AgentPermissionResource[], key: string): AgentPermissionResource | null {
+  return resources.find((resource) => resource.key === key) ?? null;
+}
+
+function resolveAgentPromptPreview(agent: AgentProfile | null): string {
+  if (!agent) {
+    return "";
+  }
+  return agent.effective_system_prompt?.trim() || agent.system_prompt?.trim() || "当前还没有可展示的提示词内容。";
 }
 
 function HoverHintBadge({
@@ -499,17 +608,98 @@ function splitThinkingSegments(content: string): Array<{ kind: "text" | "thinkin
   return segments;
 }
 
-function shouldShowActivityInFeed(item: { kind: string; content: string }): boolean {
-  if (item.kind === "error" || item.kind === "interrupt") {
-    return true;
+function shouldShowActivityInFeed(item: { kind: string; content: string; signal?: string | null }): boolean {
+  return item.kind === "response" || item.kind === "error" || item.kind === "interrupt";
+}
+
+function normalizeStructuredPayload(value: unknown): unknown {
+  if (typeof value !== "string") {
+    return value;
   }
-  if (!FEED_EVENT_KINDS.has(item.kind)) {
-    return false;
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "";
   }
-  if (item.kind !== "response") {
-    return true;
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
   }
-  return FEED_EVENT_KEYWORDS.some((keyword) => item.content.includes(keyword));
+  return trimmed;
+}
+
+function stringifyStructuredPayload(value: unknown): string {
+  const normalized = normalizeStructuredPayload(value);
+  if (normalized == null) {
+    return "";
+  }
+  if (typeof normalized === "string") {
+    return normalized;
+  }
+  try {
+    return JSON.stringify(normalized, null, 2);
+  } catch {
+    return String(normalized);
+  }
+}
+
+function formatStructuredValueInline(value: unknown): string {
+  if (value == null) {
+    return "空";
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed || "空字符串";
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return value.length ? `${value.length} 项` : "空数组";
+  }
+  if (typeof value === "object") {
+    const keys = Object.keys(value as Record<string, unknown>);
+    return keys.length ? `${keys.length} 个字段` : "空对象";
+  }
+  return String(value);
+}
+
+function StructuredPayloadView({ value }: { value: unknown }) {
+  const normalized = normalizeStructuredPayload(value);
+
+  if (normalized == null || (typeof normalized === "string" && !normalized.trim())) {
+    return <div className="text-[11px] text-muted-foreground">没有更多详细数据。</div>;
+  }
+
+  if (normalized && typeof normalized === "object" && !Array.isArray(normalized)) {
+    return (
+      <div className="space-y-2">
+        {Object.entries(normalized as Record<string, unknown>).map(([key, entryValue]) => {
+          const nested = Array.isArray(entryValue) || (entryValue !== null && typeof entryValue === "object");
+          return (
+            <div key={key} className="rounded-2xl border border-border/70 bg-white/80 px-3 py-2.5">
+              <div className="text-[11px] font-medium uppercase tracking-[0.16em] text-muted-foreground">{key}</div>
+              {nested ? (
+                <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words text-xs leading-6 text-foreground">
+                  {stringifyStructuredPayload(entryValue)}
+                </pre>
+              ) : (
+                <div className="mt-2 text-sm leading-6 text-foreground">{formatStructuredValueInline(entryValue)}</div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <pre className="overflow-x-auto whitespace-pre-wrap break-words text-xs leading-6 text-foreground">
+      {stringifyStructuredPayload(normalized)}
+    </pre>
+  );
 }
 
 function initials(label: string): string {
@@ -1238,6 +1428,104 @@ function compactEventHeadline(label: string, kind: string, content: string): str
   return truncateInline(firstLine, 90);
 }
 
+type ActivityFeedItem = Extract<FeedItem, { type: "event" }>;
+
+function resolveEventIcon(item: ActivityFeedItem) {
+  if (item.kind === "error" || item.signal === "error") {
+    return CircleAlert;
+  }
+  if (item.toolName === "create_project_agent" || item.toolName === "invite_agent_to_room") {
+    return UserPlus;
+  }
+  return Wrench;
+}
+
+function EventCard({
+  item,
+  acceptanceTitle,
+  expanded,
+  onToggle,
+  compact = false,
+}: {
+  item: ActivityFeedItem;
+  acceptanceTitle?: string | null;
+  expanded: boolean;
+  onToggle: () => void;
+  compact?: boolean;
+}) {
+  const headline = compactEventHeadline(item.label, item.kind, item.content);
+  const payload = normalizeStructuredPayload(item.structuredContent);
+  const hasPayload =
+    payload != null &&
+    (!(typeof payload === "string") || payload.trim().length > 0) &&
+    (!(Array.isArray(payload)) || payload.length > 0) &&
+    (!(payload && typeof payload === "object" && !Array.isArray(payload)) ||
+      Object.keys(payload as Record<string, unknown>).length > 0);
+  const fallbackText = item.content.trim() && item.content.trim() !== headline ? item.content.trim() : "";
+  const canExpand = (hasPayload || Boolean(fallbackText)) && !ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
+  const Icon = resolveEventIcon(item);
+  const compactMode = compact || item.signal === "low" || LOW_SIGNAL_EVENT_KINDS.has(item.kind);
+
+  return (
+    <div className="flex justify-center">
+      <div
+        className={
+          compactMode
+            ? "flex w-full max-w-[92%] items-start gap-2 rounded-2xl border border-border/70 bg-white/78 px-3 py-2.5"
+            : "flex w-full max-w-[92%] items-start gap-3 rounded-[20px] border border-dashed border-border bg-accent/35 px-4 py-3"
+        }
+      >
+        <div
+          className={
+            compactMode
+              ? "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-2xl bg-accent/55 text-primary"
+              : "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-2xl bg-white text-primary"
+          }
+        >
+          <Icon className={compactMode ? "size-3.5" : "size-4"} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className={compactMode ? "text-xs font-medium text-foreground" : "text-sm font-medium text-foreground"}>
+                {headline}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                {item.toolName ? <Badge variant="outline">{item.toolName}</Badge> : <Badge variant="outline">{item.kind}</Badge>}
+                <span>{item.label}</span>
+                <span>{formatDate(item.timestamp)}</span>
+                {acceptanceTitle ? <Badge variant="outline">{acceptanceTitle}</Badge> : null}
+              </div>
+            </div>
+            {canExpand ? (
+              <button
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/80 bg-white/80 px-2 py-1 text-[11px] text-muted-foreground transition hover:border-primary/35 hover:text-foreground"
+                onClick={onToggle}
+                type="button"
+              >
+                {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                {expanded ? "收起" : "展开"}
+              </button>
+            ) : null}
+          </div>
+          {expanded ? (
+            <div className="mt-3 space-y-3">
+              {hasPayload ? <StructuredPayloadView value={payload} /> : null}
+              {fallbackText ? (
+                <div className="rounded-2xl border border-dashed border-border bg-background/70 px-3 py-2.5 text-xs leading-6 text-muted-foreground">
+                  {fallbackText}
+                </div>
+              ) : null}
+            </div>
+          ) : !compactMode && fallbackText ? (
+            <div className="mt-2 text-sm leading-6 text-muted-foreground">{truncateInline(fallbackText, 140)}</div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 type StructuredMessageSummary = {
   title: string;
   highlights: string[];
@@ -1613,6 +1901,7 @@ function ThinkingAwareContent({
                 collapsedHeightClassName="max-h-[8rem]"
                 contentClassName="whitespace-pre-wrap break-words text-[12px] leading-6 text-muted-foreground"
                 buttonClassName="bg-white"
+                defaultExpanded={defaultExpanded}
               />
             </div>
           </div>
@@ -1722,7 +2011,12 @@ const ChannelDiscussion = ({
   const [isMutatingAgent, setIsMutatingAgent] = useState(false);
   const [agentProfileOpen, setAgentProfileOpen] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<AgentProfile | null>(null);
-  const [selectedAgentResource, setSelectedAgentResource] = useState<AgentPermissionResource | null>(null);
+  const [agentProfileDetailView, setAgentProfileDetailView] = useState<AgentProfileDetailView>(
+    DEFAULT_AGENT_PROFILE_DETAIL_VIEW
+  );
+  const [agentProfileNavOpen, setAgentProfileNavOpen] = useState<Record<AgentProfileNavGroup, boolean>>(
+    DEFAULT_AGENT_PROFILE_NAV_OPEN
+  );
   const [availableExperiencePacks, setAvailableExperiencePacks] = useState<AgentExperiencePack[]>([]);
   const [basePromptReviewSelections, setBasePromptReviewSelections] = useState<Record<string, string[]>>({});
   const [selectedExperiencePackNames, setSelectedExperiencePackNames] = useState<string[]>([]);
@@ -1764,7 +2058,7 @@ const ChannelDiscussion = ({
   } = useConversationController({
     projectId,
     roomStage: currentRoom?.stage ?? "",
-    chainId: currentRoom?.chain_id ?? incomingSnapshot.chain_id,
+    chainId: incomingSnapshot.chain_id ?? currentRoom?.chain_id ?? "",
     fetchLatestSnapshot: () => fetchProjectSnapshot(projectId, currentRoom?.stage ?? "", null),
     onSnapshotChange,
   });
@@ -1772,17 +2066,14 @@ const ChannelDiscussion = ({
   const activeActivity = streamPreview?.activity ?? incomingSnapshot.activity;
   const regeneratablePacketIds = useMemo(() => {
     const packetIds = new Set<string>();
-    let seenUserMessage = false;
+    let latestUserPacketId: string | null = null;
     for (const item of activeConversation) {
-      if (!item.packet_id) {
-        continue;
-      }
       if (item.role === "user") {
-        seenUserMessage = true;
+        latestUserPacketId = item.packet_id ?? null;
         continue;
       }
-      if (item.role === "assistant" && seenUserMessage) {
-        packetIds.add(item.packet_id);
+      if (item.role === "assistant" && latestUserPacketId) {
+        packetIds.add(latestUserPacketId);
       }
     }
     return packetIds;
@@ -1822,6 +2113,7 @@ const ChannelDiscussion = ({
         }),
     [incomingSnapshot.stream_preview, latestAssistantMessageBySender, streamPreview?.stream_preview]
   );
+  const pendingStreamLabel = currentRoom?.owner_agent_label ?? "频道主";
 
   const approvedCanon = useMemo(
     () =>
@@ -2043,6 +2335,18 @@ const ChannelDiscussion = ({
     [acceptanceItemsByRoom, acceptanceSummaryByRoom, snapshot.rooms]
   );
   const selectedAgentPermissions = selectedAgent ? resolveAgentPermissions(selectedAgent) : FALLBACK_AGENT_PERMISSIONS;
+  const selectedToolPermissions = selectedAgentPermissions.tool_permissions ?? EMPTY_PERMISSION_ITEMS;
+  const selectedDelegationPermissions = selectedAgentPermissions.delegation_permissions ?? EMPTY_PERMISSION_ITEMS;
+  const selectedReadableResources = selectedAgentPermissions.readable_resources ?? EMPTY_PERMISSION_RESOURCES;
+  const selectedWritableResources = selectedAgentPermissions.writable_resources ?? EMPTY_PERMISSION_RESOURCES;
+  const selectedReadableResource =
+    agentProfileDetailView.kind === "readable"
+      ? findResourceByKey(selectedReadableResources, agentProfileDetailView.id)
+      : null;
+  const selectedWritableResource =
+    agentProfileDetailView.kind === "writable"
+      ? findResourceByKey(selectedWritableResources, agentProfileDetailView.id)
+      : null;
   const selectedAgentBasePrompt = selectedAgent
     ? resolveAgentBasePromptSupplement(selectedAgent)
     : { text: null, source: null, updatedAt: null };
@@ -2237,18 +2541,35 @@ const ChannelDiscussion = ({
 
   useEffect(() => {
     if (!agentProfileOpen || !selectedAgent) {
-      setSelectedAgentResource(null);
       return;
     }
-    const permissions = resolveAgentPermissions(selectedAgent);
-    const allResources = [...permissions.readable_resources, ...permissions.writable_resources];
-    setSelectedAgentResource((current) => {
-      if (current && allResources.some((resource) => resource.key === current.key)) {
-        return current;
-      }
-      return allResources.find((resource) => resource.supports_detail) ?? allResources[0] ?? null;
-    });
-  }, [agentProfileOpen, selectedAgent]);
+    if (agentProfileDetailView.kind === "tool" && !selectedToolPermissions.includes(agentProfileDetailView.id)) {
+      setAgentProfileDetailView({ kind: "section", id: "tools" });
+      return;
+    }
+    if (
+      agentProfileDetailView.kind === "delegation" &&
+      !selectedDelegationPermissions.includes(agentProfileDetailView.id)
+    ) {
+      setAgentProfileDetailView({ kind: "section", id: "delegations" });
+      return;
+    }
+    if (agentProfileDetailView.kind === "readable" && !selectedReadableResource) {
+      setAgentProfileDetailView({ kind: "section", id: "readable" });
+      return;
+    }
+    if (agentProfileDetailView.kind === "writable" && !selectedWritableResource) {
+      setAgentProfileDetailView({ kind: "section", id: "writable" });
+    }
+  }, [
+    agentProfileDetailView,
+    agentProfileOpen,
+    selectedAgent,
+    selectedDelegationPermissions,
+    selectedReadableResource,
+    selectedToolPermissions,
+    selectedWritableResource,
+  ]);
 
   useEffect(() => {
     if (!agentProfileOpen || !selectedAgent) {
@@ -2360,22 +2681,35 @@ const ChannelDiscussion = ({
         acceptanceItemId: item.acceptance_item_id,
         timestamp: item.timestamp,
         kind: item.kind,
+        toolName: item.tool_name,
+        signal: item.signal,
+        structuredContent: item.structured_content,
       }));
 
     const merged: TimedFeedItem[] = [...messageItems, ...eventItems].sort((left, right) =>
       left.timestamp.localeCompare(right.timestamp)
     );
 
-      return [
-        ...merged,
-        ...activeStreamPreview.map((item, index) => ({
+    const streamItems: FeedItem[] = activeStreamPreview.length
+      ? activeStreamPreview.map((item, index) => ({
           id: `stream-${item.sender}-${index}`,
           type: "stream" as const,
           label: item.label,
           content: item.content,
-        })),
-      ];
-  }, [activeActivity, activeConversation, activeStreamPreview]);
+        }))
+      : isSending
+        ? [
+            {
+              id: `stream-pending-${roomStage}`,
+              type: "stream" as const,
+              label: pendingStreamLabel,
+              content: "",
+            },
+          ]
+        : [];
+
+    return [...merged, ...streamItems];
+  }, [activeActivity, activeConversation, activeStreamPreview, isSending, pendingStreamLabel, roomStage]);
   const conversationScrollSignature = useMemo(() => {
     const lastFeedItem = feed[feed.length - 1];
     const lastAutoRunStep = roomAutoRunSteps[roomAutoRunSteps.length - 1];
@@ -2527,7 +2861,7 @@ const ChannelDiscussion = ({
     if (!nextMessage || !currentRoom) {
       return;
     }
-    const resolvedAcceptanceItemId = acceptanceItemId ?? activeComposerAcceptanceItemId;
+    const resolvedAcceptanceItemId = acceptanceItemId ?? null;
     const restoreDraftOnError = !customMessage;
     if (restoreDraftOnError) {
       setComposerCursor(0);
@@ -2604,12 +2938,13 @@ const ChannelDiscussion = ({
     }
 
     const regenerateTarget = pendingRegenerateTarget;
+    setPendingRegenerateTarget(null);
     const result = await regenerate({
       packetId: regenerateTarget.packetId,
       chainId: regenerateTarget.chainId ?? incomingSnapshot.chain_id,
     });
-    if (result) {
-      setPendingRegenerateTarget(null);
+    if (!result) {
+      return;
     }
   }
 
@@ -2692,6 +3027,8 @@ const ChannelDiscussion = ({
 
   function handleOpenAgentProfile(agent: AgentProfile) {
     setSelectedAgent(agent);
+    setAgentProfileDetailView(DEFAULT_AGENT_PROFILE_DETAIL_VIEW);
+    setAgentProfileNavOpen({ ...DEFAULT_AGENT_PROFILE_NAV_OPEN });
     setAgentProfileOpen(true);
   }
 
@@ -2807,8 +3144,35 @@ const ChannelDiscussion = ({
     }
   }
 
+  function handleToggleAgentProfileNavGroup(group: AgentProfileNavGroup) {
+    setAgentProfileNavOpen((current) => ({
+      ...current,
+      [group]: !current[group],
+    }));
+  }
+
+  const isAgentProfileSectionSelected = (section: AgentProfileDetailSection) =>
+    agentProfileDetailView.kind === "section" && agentProfileDetailView.id === section;
+  const isAgentToolSelected = (tool: string) =>
+    agentProfileDetailView.kind === "tool" && agentProfileDetailView.id === tool;
+  const isAgentDelegationSelected = (item: string) =>
+    agentProfileDetailView.kind === "delegation" && agentProfileDetailView.id === item;
+  const isAgentReadableSelected = (key: string) =>
+    agentProfileDetailView.kind === "readable" && agentProfileDetailView.id === key;
+  const isAgentWritableSelected = (key: string) =>
+    agentProfileDetailView.kind === "writable" && agentProfileDetailView.id === key;
+  const agentNavItemClass = (active: boolean, nested = false) =>
+    [
+      "w-full rounded-[18px] border text-left transition",
+      nested ? "px-3 py-2.5 text-sm" : "px-3 py-3 text-sm font-medium",
+      active
+        ? "border-foreground bg-accent/45 text-foreground shadow-sm"
+        : "border-border bg-white text-muted-foreground hover:border-foreground/25 hover:bg-accent/15 hover:text-foreground",
+    ].join(" ");
+
   function renderPermissionResourceCard(resource: AgentPermissionResource, tone: "read" | "write") {
-    const isActive = selectedAgentResource?.key === resource.key;
+    const isActive =
+      tone === "read" ? isAgentReadableSelected(resource.key) : isAgentWritableSelected(resource.key);
     const content = (
       <>
         <div className="flex items-start justify-between gap-3">
@@ -2818,11 +3182,11 @@ const ChannelDiscussion = ({
           </div>
           <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
             <Badge variant="outline">{tone === "read" ? "可读" : "可写"}</Badge>
-            <Badge variant="outline">{resource.scope}</Badge>
+            <Badge variant="outline">{localizeResourceScope(resource.scope)}</Badge>
           </div>
         </div>
         <div className="mt-2 flex flex-wrap gap-1.5">
-          <Badge variant="outline">{resource.resource_kind}</Badge>
+          <Badge variant="outline">{localizeResourceKind(resource.resource_kind)}</Badge>
           <span className={cn("text-[11px]", resource.supports_detail ? "text-primary" : "text-muted-foreground")}>
             {resource.supports_detail ? "点击查看当前详情" : "当前仅展示权限说明"}
           </span>
@@ -2842,7 +3206,9 @@ const ChannelDiscussion = ({
       <button
         key={resource.key}
         type="button"
-        onClick={() => setSelectedAgentResource(resource)}
+        onClick={() =>
+          setAgentProfileDetailView({ kind: tone === "read" ? "readable" : "writable", id: resource.key })
+        }
         className={cn(
           "w-full rounded-2xl border px-3 py-3 text-left transition hover:border-primary/35 hover:bg-primary/5 hover:shadow-sm",
           isActive ? "border-primary/45 bg-primary/5 shadow-sm" : "border-border bg-accent/20"
@@ -2853,27 +3219,35 @@ const ChannelDiscussion = ({
     );
   }
 
-  function renderAgentResourceDetail() {
-    if (!selectedAgentResource) {
+  function renderAgentResourceDetail(
+    selectedResource: AgentPermissionResource | null =
+      agentProfileDetailView.kind === "readable"
+        ? selectedReadableResource
+        : agentProfileDetailView.kind === "writable"
+          ? selectedWritableResource
+          : null,
+    emptyText = "选择一项资料后，这里会显示当前项目里的具体内容、最近结果和可跳转入口。"
+  ) {
+    if (!selectedResource) {
       return (
         <div className="rounded-[22px] border border-dashed border-border p-5 text-sm leading-7 text-muted-foreground">
-          选择一项资料后，这里会显示当前项目里的具体内容、最近结果和可跳转入口。
+          {emptyText}
         </div>
       );
     }
 
-    const detailKey = selectedAgentResource.detail_key ?? selectedAgentResource.key;
+    const detailKey = selectedResource.detail_key ?? selectedResource.key;
     const panelHeader = (
       <div className="rounded-[20px] border border-border bg-accent/20 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="text-sm font-semibold text-foreground">{selectedAgentResource.label}</div>
-            <div className="mt-1 text-sm leading-6 text-muted-foreground">{selectedAgentResource.description}</div>
+            <div className="text-sm font-semibold text-foreground">{selectedResource.label}</div>
+            <div className="mt-1 text-sm leading-6 text-muted-foreground">{selectedResource.description}</div>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Badge variant="outline">{selectedAgentResource.scope}</Badge>
-            <Badge variant="outline">{selectedAgentResource.resource_kind}</Badge>
-            <Badge variant="outline">{selectedAgentResource.supports_detail ? "可查看详情" : "权限说明"}</Badge>
+            <Badge variant="outline">{localizeResourceScope(selectedResource.scope)}</Badge>
+            <Badge variant="outline">{localizeResourceKind(selectedResource.resource_kind)}</Badge>
+            <Badge variant="outline">{selectedResource.supports_detail ? "可查看详情" : "权限说明"}</Badge>
           </div>
         </div>
       </div>
@@ -3154,6 +3528,988 @@ const ChannelDiscussion = ({
         </div>
       </div>
     );
+  }
+
+  function renderAgentProfileDetailContent() {
+    if (!selectedAgent) {
+      return null;
+    }
+
+    if (agentProfileDetailView.kind === "section") {
+      switch (agentProfileDetailView.id) {
+        case "overview":
+          return (
+            <div className="space-y-5">
+              <div className="rounded-[24px] border border-border bg-gradient-to-br from-white via-white to-accent/30 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-2xl font-semibold tracking-tight text-foreground">{selectedAgent.label}</div>
+                    <div className="mt-1 text-sm text-muted-foreground">
+                      {selectedAgent.name} / {localizeAgentKind(selectedAgent.kind)} /{" "}
+                      {localizeAgentSource(selectedAgent.source)}
+                    </div>
+                  </div>
+                  <Badge variant="outline">{localizeAgentStatus(selectedAgent.status)}</Badge>
+                </div>
+                <div className="mt-4 text-sm leading-7 text-foreground">
+                  {selectedAgent.description || "当前还没有配置说明。"}
+                </div>
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {[
+                  { label: "工具数", value: selectedToolPermissions.length },
+                  { label: "委托目标", value: selectedDelegationPermissions.length },
+                  { label: "可读资料数", value: selectedReadableResources.length },
+                  { label: "可写资料数", value: selectedWritableResources.length },
+                  {
+                    label: "待审基础规则",
+                    value: selectedAgentBasePromptReviews.filter((review) => review.status === "pending_review").length,
+                  },
+                  { label: "待审经验包", value: pendingExperiencePackReviews.length },
+                ].map((item) => (
+                  <div key={item.label} className="rounded-[20px] border border-border bg-white p-4 shadow-sm">
+                    <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">{item.label}</div>
+                    <div className="mt-3 text-3xl font-semibold tracking-tight text-foreground">{item.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)]">
+                <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">提示词预览</div>
+                  <div className="mt-3 max-h-[32vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                    {resolveAgentPromptPreview(selectedAgent)}
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">权限说明</div>
+                    <div className="mt-3 text-sm leading-7 text-muted-foreground">
+                      {selectedAgentPermissions.permission_note || "当前没有额外的权限说明。"}
+                    </div>
+                  </div>
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">资料详情</div>
+                    <div className="mt-3 text-sm leading-7 text-muted-foreground">
+                      左侧的可读资料和可写资料都可以点开查看当前项目里的具体内容、最近结果和跳转入口。
+                    </div>
+                  </div>
+                  <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">文件访问范围</div>
+                    <div className="mt-3 space-y-2">
+                      {selectedAgentPermissions.file_access_scope.length ? (
+                        selectedAgentPermissions.file_access_scope.map((scope) => (
+                          <div
+                            key={scope}
+                            className="rounded-[16px] border border-border bg-accent/10 px-3 py-2 text-sm leading-6 text-foreground"
+                          >
+                            {scope}
+                          </div>
+                        ))
+                      ) : (
+                        <div className="text-sm text-muted-foreground">当前没有记录文件访问范围。</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+          </div>
+            </div>
+          );
+        case "prompt":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">提示词</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{selectedAgent.label}</div>
+                <div className="mt-1 text-sm text-muted-foreground">当前频道内该智能体生效的提示词内容。</div>
+              </div>
+              <div className="rounded-[24px] border border-border bg-white p-4 shadow-sm">
+                <div className="max-h-[56vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                  {resolveAgentPromptPreview(selectedAgent)}
+                </div>
+              </div>
+            </div>
+          );
+        case "base_prompt":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">基础 Prompt 复核层</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">角色级稳定规则</div>
+                <div className="mt-1 text-sm text-muted-foreground">
+                  optimizer 可以提出建议，但真正进入基础层仍然要经过人工审核。
+                </div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">当前状态</div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedAgentBasePrompt.source ? (
+                      <Badge variant="outline">{selectedAgentBasePrompt.source}</Badge>
+                    ) : null}
+                    {selectedAgentBasePrompt.updatedAt ? (
+                      <Badge variant="outline">{formatDate(selectedAgentBasePrompt.updatedAt)}</Badge>
+                    ) : null}
+                  </div>
+                </div>
+                {selectedAgentBasePromptReviews.length ? (
+                  <div className="mt-3 space-y-3 rounded-2xl border border-border bg-accent/15 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium text-foreground">待审核提案</div>
+                        <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                          optimizer 认为这类问题已经上升到基础 Prompt 层，但真正落地仍需要 curator 人工审核。
+                        </div>
+                      </div>
+                      <Badge variant="outline">{selectedAgentBasePromptReviews.length} 条</Badge>
+                    </div>
+                    {selectedAgentBasePromptReviews.map((review) => {
+                      const selectedLines =
+                        basePromptReviewSelections[review.proposal_id] ??
+                        review.selected_prompt_lines ??
+                        review.suggested_prompt_lines ??
+                        [];
+                      const isPending = review.status === "pending_review";
+                      const displayedLines =
+                        review.status === "applied"
+                          ? review.applied_prompt_lines ?? []
+                          : review.status === "rejected"
+                            ? review.selected_prompt_lines ?? []
+                            : selectedLines;
+                      return (
+                        <div key={review.proposal_id} className="rounded-2xl border border-border bg-white p-3">
+                          <div className="flex flex-wrap gap-2">
+                            <Badge variant="outline">{BASE_PROMPT_REVIEW_STATUS_LABELS[review.status]}</Badge>
+                            {review.optimizer_source ? <Badge variant="outline">{review.optimizer_source}</Badge> : null}
+                            {review.updated_at ? <Badge variant="outline">{formatDate(review.updated_at)}</Badge> : null}
+                          </div>
+                          <div className="mt-2 text-sm leading-6 text-foreground">{review.summary}</div>
+                          {review.reason ? (
+                            <div className="mt-2 text-xs leading-5 text-muted-foreground">{review.reason}</div>
+                          ) : null}
+                          {review.source_family_labels?.length ? (
+                            <div className="mt-2 flex flex-wrap gap-2">
+                              {review.source_family_labels.map((label) => (
+                                <Badge key={label} variant="outline">
+                                  {label}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : null}
+                          {review.recommendation_summaries?.length ? (
+                            <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+                              {review.recommendation_summaries.map((summary) => (
+                                <div key={summary}>- {summary}</div>
+                              ))}
+                            </div>
+                          ) : null}
+                          {isPending && review.suggested_prompt_lines?.length ? (
+                            <div className="mt-3 grid gap-2">
+                              {review.suggested_prompt_lines.map((line) => {
+                                const isSelected = selectedLines.includes(line);
+                                return (
+                                  <button
+                                    key={`${review.proposal_id}-${line}`}
+                                    type="button"
+                                    aria-pressed={isSelected}
+                                    onClick={() => handleToggleBasePromptReviewLine(review.proposal_id, line)}
+                                    className={cn(
+                                      "rounded-2xl border px-3 py-3 text-left text-sm leading-6 transition",
+                                      isSelected
+                                        ? "border-primary bg-primary/5 shadow-sm"
+                                        : "border-border bg-accent/10 hover:border-primary/35"
+                                    )}
+                                  >
+                                    <div className="flex items-start justify-between gap-3">
+                                      <div className="min-w-0 text-foreground">{line}</div>
+                                      <Badge variant="outline">{isSelected ? "已选" : "可选"}</Badge>
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : displayedLines.length ? (
+                            <div className="mt-3 space-y-2">
+                              {displayedLines.map((line) => (
+                                <div
+                                  key={`${review.proposal_id}-${line}`}
+                                  className="rounded-2xl border border-border bg-accent/15 px-3 py-3 text-sm leading-6 text-foreground"
+                                >
+                                  {line}
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                          {isPending ? (
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                className="h-8 rounded-full px-3 text-xs"
+                                disabled={reviewingBasePromptProposalId === review.proposal_id}
+                                onClick={() => {
+                                  void handleReviewBasePromptProposal(review, "reject");
+                                }}
+                              >
+                                驳回提案
+                              </Button>
+                              <Button
+                                type="button"
+                                className="h-8 rounded-full px-3 text-xs"
+                                disabled={
+                                  reviewingBasePromptProposalId === review.proposal_id || selectedLines.length === 0
+                                }
+                                onClick={() => {
+                                  void handleReviewBasePromptProposal(review, "apply");
+                                }}
+                              >
+                                {reviewingBasePromptProposalId === review.proposal_id ? "处理中..." : "审核并应用"}
+                              </Button>
+                            </div>
+                          ) : null}
+                          {review.review_note ? (
+                            <div className="mt-2 text-xs leading-5 text-muted-foreground">{review.review_note}</div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <div className="mt-3 max-h-[28vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                  {selectedAgentBasePrompt.text?.trim() ||
+                    "当前还没有人工应用的基础 Prompt 补充。这层适合沉淀稳定的角色级规则，但仍保持人工审核。"}
+                </div>
+              </div>
+            </div>
+          );
+        case "prompt_patch":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">项目级补丁说明</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">当前项目对该角色的补丁</div>
+                <div className="mt-1 text-sm text-muted-foreground">
+                  这层更偏项目局部优化，不直接覆盖基础 Prompt 的稳定规则。
+                </div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">补丁内容</div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedAgentPromptPatch.source ? <Badge variant="outline">{selectedAgentPromptPatch.source}</Badge> : null}
+                    {selectedAgentPromptPatch.updatedAt ? (
+                      <Badge variant="outline">{formatDate(selectedAgentPromptPatch.updatedAt)}</Badge>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="mt-3 max-h-[52vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-accent/15 p-4 text-sm leading-7 text-foreground">
+                  {selectedAgentPromptPatch.text?.trim() || "当前还没有记录项目级优化补丁。"}
+                </div>
+              </div>
+            </div>
+          );
+        case "experience":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">经验层 / 方法论</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">可复用经验与人工策展</div>
+                <div className="mt-1 text-sm text-muted-foreground">
+                  这里承载方法论、checklist、few-shot 经验，以及 optimizer 推上来的经验包层提案。
+                </div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">当前状态</div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedAgentExperience.source ? <Badge variant="outline">{selectedAgentExperience.source}</Badge> : null}
+                    {selectedAgentExperience.updatedAt ? (
+                      <Badge variant="outline">{formatDate(selectedAgentExperience.updatedAt)}</Badge>
+                    ) : null}
+                  </div>
+                </div>
+                {selectedAgentExperienceReviews.length ? (
+                  <div className="mt-3 space-y-3 rounded-2xl border border-border bg-accent/15 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium text-foreground">待审核提案</div>
+                        <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                          optimizer 已经把这类问题提升为经验包层提案。这里是 curator 的审核与应用入口。
+                        </div>
+                      </div>
+                      <Badge variant="outline">{selectedAgentExperienceReviews.length} 条</Badge>
+                    </div>
+                    {selectedAgentExperienceReviews.map((review) => {
+                      const selectedNames =
+                        experienceReviewSelections[review.proposal_id] ??
+                        review.selected_pack_names ??
+                        review.suggested_pack_names ??
+                        [];
+                      const isPending = review.status === "pending_review";
+                      const displayedNames =
+                        review.status === "applied"
+                          ? review.applied_pack_names ?? []
+                          : review.status === "rejected"
+                            ? review.selected_pack_names ?? []
+                            : selectedNames;
+                      return (
+                        <div key={review.proposal_id} className="rounded-2xl border border-border bg-white p-3">
+                          <div className="flex flex-wrap gap-2">
+                            <Badge variant="outline">{EXPERIENCE_PACK_REVIEW_STATUS_LABELS[review.status]}</Badge>
+                            {review.optimizer_source ? <Badge variant="outline">{review.optimizer_source}</Badge> : null}
+                            {review.updated_at ? <Badge variant="outline">{formatDate(review.updated_at)}</Badge> : null}
+                          </div>
+                          <div className="mt-2 text-sm leading-6 text-foreground">{review.summary}</div>
+                          {review.reason ? (
+                            <div className="mt-2 text-xs leading-5 text-muted-foreground">{review.reason}</div>
+                          ) : null}
+                          {review.source_family_labels?.length ? (
+                            <div className="mt-2 flex flex-wrap gap-2">
+                              {review.source_family_labels.map((label) => (
+                                <Badge key={label} variant="outline">
+                                  {label}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : null}
+                          {review.recommendation_summaries?.length ? (
+                            <div className="mt-2 space-y-1 text-xs leading-5 text-muted-foreground">
+                              {review.recommendation_summaries.map((summary) => (
+                                <div key={summary}>- {summary}</div>
+                              ))}
+                            </div>
+                          ) : null}
+                          {review.suggested_pack_names?.length ? (
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              {review.suggested_pack_names.map((name) => (
+                                <Badge key={name} variant="outline">
+                                  建议：{availableExperiencePackByName[name]?.title ?? name}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : null}
+                          {isPending ? (
+                            <>
+                              {isExperiencePackLoading ? (
+                                <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                                  正在加载可选经验包...
+                                </div>
+                              ) : availableExperiencePacks.length ? (
+                                <div className="mt-3 grid gap-2 md:grid-cols-2">
+                                  {availableExperiencePacks.map((pack) => {
+                                    const isSelected = selectedNames.includes(pack.name);
+                                    return (
+                                      <button
+                                        key={`${review.proposal_id}-${pack.name}`}
+                                        type="button"
+                                        aria-pressed={isSelected}
+                                        onClick={() => handleToggleExperienceReviewPack(review.proposal_id, pack.name)}
+                                        className={cn(
+                                          "rounded-2xl border px-3 py-3 text-left transition",
+                                          isSelected
+                                            ? "border-primary bg-primary/5 shadow-sm"
+                                            : "border-border bg-accent/10 hover:border-primary/35"
+                                        )}
+                                      >
+                                        <div className="flex items-start justify-between gap-2">
+                                          <div className="min-w-0">
+                                            <div className="text-sm font-medium text-foreground">{pack.title}</div>
+                                            <div className="mt-1 text-[11px] leading-5 text-muted-foreground">
+                                              {pack.name}
+                                            </div>
+                                          </div>
+                                          <Badge variant="outline">{isSelected ? "已选" : "可选"}</Badge>
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+                              <div className="mt-3 flex flex-wrap gap-2">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  className="h-8 rounded-full px-3 text-xs"
+                                  disabled={reviewingExperienceProposalId === review.proposal_id}
+                                  onClick={() => {
+                                    void handleReviewExperienceProposal(review, "reject");
+                                  }}
+                                >
+                                  驳回提案
+                                </Button>
+                                <Button
+                                  type="button"
+                                  className="h-8 rounded-full px-3 text-xs"
+                                  disabled={
+                                    reviewingExperienceProposalId === review.proposal_id || selectedNames.length === 0
+                                  }
+                                  onClick={() => {
+                                    void handleReviewExperienceProposal(review, "apply");
+                                  }}
+                                >
+                                  {reviewingExperienceProposalId === review.proposal_id ? "处理中..." : "审核并应用"}
+                                </Button>
+                              </div>
+                            </>
+                          ) : displayedNames.length ? (
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              {displayedNames.map((name) => (
+                                <Badge key={`${review.proposal_id}-${name}`} variant="outline">
+                                  {availableExperiencePackByName[name]?.title ?? name}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : null}
+                          {review.review_note ? (
+                            <div className="mt-2 text-xs leading-5 text-muted-foreground">{review.review_note}</div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <div className="mt-3 rounded-2xl border border-dashed border-border bg-white p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-medium text-foreground">人工挂载</div>
+                      <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                        选择需要启用的经验包。保存时会覆盖当前挂载集合，便于后续人工策展和治理。
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {hasPendingExperiencePackChanges ? <Badge variant="outline">未保存选择</Badge> : null}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-8 rounded-full px-3 text-xs"
+                        disabled={!selectedExperiencePackNames.length || isExperiencePackSaving}
+                        onClick={() => setSelectedExperiencePackNames([])}
+                      >
+                        清空
+                      </Button>
+                      <Button
+                        type="button"
+                        className="h-8 rounded-full px-3 text-xs"
+                        disabled={
+                          isExperiencePackLoading ||
+                          isExperiencePackSaving ||
+                          !selectedAgent ||
+                          !hasPendingExperiencePackChanges
+                        }
+                        onClick={() => {
+                          void handleSaveExperiencePacks();
+                        }}
+                      >
+                        {isExperiencePackSaving ? "保存中..." : "保存到 Agent"}
+                      </Button>
+                    </div>
+                  </div>
+                  {isExperiencePackLoading ? (
+                    <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                      正在加载可用经验包...
+                    </div>
+                  ) : experiencePackLoadError ? (
+                    <div className="mt-3 rounded-2xl border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm leading-6 text-destructive">
+                      {experiencePackLoadError}
+                    </div>
+                  ) : availableExperiencePacks.length ? (
+                    <div className="mt-3 grid gap-2 md:grid-cols-2">
+                      {availableExperiencePacks.map((pack) => {
+                        const isSelected = selectedExperiencePackNames.includes(pack.name);
+                        return (
+                          <button
+                            key={pack.name}
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={() => handleToggleExperiencePack(pack.name)}
+                            className={cn(
+                              "rounded-2xl border px-3 py-3 text-left transition",
+                              isSelected
+                                ? "border-primary bg-primary/5 shadow-sm"
+                                : "border-border bg-accent/10 hover:border-primary/35"
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-sm font-medium text-foreground">{pack.title}</div>
+                                <div className="mt-1 text-[11px] leading-5 text-muted-foreground">{pack.name}</div>
+                              </div>
+                              <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+                                <Badge variant="outline">{isSelected ? "已启用" : "可启用"}</Badge>
+                                {pack.source ? <Badge variant="outline">{pack.source}</Badge> : null}
+                              </div>
+                            </div>
+                            {pack.description ? (
+                              <div className="mt-2 text-xs leading-5 text-muted-foreground">{pack.description}</div>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                      当前运行时还没有可用经验包。
+                    </div>
+                  )}
+                </div>
+                {selectedAgentExperience.packs.length ? (
+                  <div className="mt-3 space-y-3">
+                    <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">当前生效内容</div>
+                    {selectedAgentExperience.packs.map((pack) => (
+                      <div key={pack.name} className="rounded-2xl border border-border bg-accent/15 p-3">
+                        <div className="flex flex-wrap gap-2">
+                          <Badge variant="outline">{pack.title}</Badge>
+                          <Badge variant="outline">{pack.name}</Badge>
+                          {pack.source ? <Badge variant="outline">{pack.source}</Badge> : null}
+                        </div>
+                        {pack.description ? (
+                          <div className="mt-2 text-sm leading-6 text-muted-foreground">{pack.description}</div>
+                        ) : null}
+                        {pack.content?.trim() ? (
+                          <div className="mt-2 max-h-[18vh] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-border bg-white p-3 text-sm leading-6 text-foreground">
+                            {pack.content}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-4 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                    当前还没有启用经验包。后续这层适合承载可复用的方法论、checklist 和 few-shot 经验。
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        case "optimizer":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">优化报告摘要</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">优化路由与问题聚类</div>
+                <div className="mt-1 text-sm text-muted-foreground">
+                  这里不是直接改 Prompt，而是先判断问题该落到哪一层，再给出 agent / code / human 的建议。
+                </div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">报告摘要</div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedAgentOptimizer.source ? <Badge variant="outline">{selectedAgentOptimizer.source}</Badge> : null}
+                    {selectedAgentOptimizer.updatedAt ? (
+                      <Badge variant="outline">{formatDate(selectedAgentOptimizer.updatedAt)}</Badge>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {selectedAgentOptimizer.report?.optimizer_type ? (
+                    <Badge variant="outline">{selectedAgentOptimizer.report.optimizer_type}</Badge>
+                  ) : null}
+                  {typeof selectedAgentOptimizer.report?.low_score_summary?.low_score_count === "number" ? (
+                    <Badge variant="outline">
+                      低分评估 {selectedAgentOptimizer.report.low_score_summary.low_score_count}
+                    </Badge>
+                  ) : null}
+                  {typeof selectedAgentOptimizer.report?.low_score_summary?.repeated_family_count === "number" ? (
+                    <Badge variant="outline">
+                      重复问题族 {selectedAgentOptimizer.report.low_score_summary.repeated_family_count}
+                    </Badge>
+                  ) : null}
+                  {selectedAgentOptimizer.report?.prompt_patch_status ? (
+                    <Badge variant="outline">Patch {selectedAgentOptimizer.report.prompt_patch_status}</Badge>
+                  ) : null}
+                </div>
+                {selectedAgentOptimizer.report?.hold_reason ? (
+                  <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                    {selectedAgentOptimizer.report.hold_reason}
+                  </div>
+                ) : null}
+                <div className="mt-3 space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                  <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                    建议改动层级
+                  </div>
+                  {selectedAgentOptimizerLayerProposals.length ? (
+                    <div className="space-y-2">
+                      {selectedAgentOptimizerLayerProposals.map((proposal, index) => (
+                        <div key={`${proposal.layer}-${index}`} className="rounded-2xl border border-border bg-white px-3 py-3">
+                          <div className="flex flex-wrap gap-2">
+                            <Badge variant="outline">{OPTIMIZER_LAYER_LABELS[proposal.layer] ?? proposal.layer}</Badge>
+                            {proposal.status ? (
+                              <Badge variant="outline">
+                                {OPTIMIZER_LAYER_STATUS_LABELS[proposal.status] ?? proposal.status}
+                              </Badge>
+                            ) : null}
+                            {proposal.mode ? (
+                              <Badge variant="outline">
+                                {OPTIMIZER_LAYER_MODE_LABELS[proposal.mode] ?? proposal.mode}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <div className="mt-2 text-sm leading-6 text-foreground">{proposal.summary}</div>
+                          {proposal.reason ? (
+                            <div className="mt-2 text-xs leading-5 text-muted-foreground">{proposal.reason}</div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">当前还没有明确的层级路由建议。</span>
+                  )}
+                </div>
+                {([
+                  ["agent", selectedAgentOptimizerAgentItems],
+                  ["code", selectedAgentOptimizerCodeItems],
+                  ["human", selectedAgentOptimizerHumanItems],
+                ] as const).map(([target, items]) => (
+                  <div key={target} className="mt-3 space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                    <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                      {OPTIMIZER_TARGET_LABELS[target]}
+                    </div>
+                    {items.length ? (
+                      <div className="space-y-2">
+                        {items.map((item, index) => (
+                          <div key={`${target}-${index}`} className="rounded-2xl border border-border bg-white px-3 py-3">
+                            <div className="flex flex-wrap gap-2">
+                              <Badge variant="outline">{item.priority}</Badge>
+                              {item.family_label ? <Badge variant="outline">{item.family_label}</Badge> : null}
+                              {typeof item.repeat_count === "number" ? (
+                                <Badge variant="outline">重复 {item.repeat_count}</Badge>
+                              ) : null}
+                            </div>
+                            <div className="mt-2 text-sm leading-6 text-foreground">{item.summary}</div>
+                            {item.rationale ? (
+                              <div className="mt-2 text-xs leading-5 text-muted-foreground">{item.rationale}</div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">当前还没有该路由的优化建议。</span>
+                    )}
+                  </div>
+                ))}
+                <div className="mt-3 space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                  <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                    重复低分问题族
+                  </div>
+                  {selectedAgentOptimizerIssueFamilies.length ? (
+                    <div className="space-y-2">
+                      {selectedAgentOptimizerIssueFamilies.map((family) => (
+                        <div key={family.family} className="rounded-2xl border border-border bg-white px-3 py-3">
+                          <div className="flex flex-wrap gap-2">
+                            <Badge variant="outline">{family.label}</Badge>
+                            <Badge variant="outline">重复 {family.repeat_count}</Badge>
+                            {typeof family.average_score === "number" ? (
+                              <Badge variant="outline">均分 {family.average_score}</Badge>
+                            ) : null}
+                          </div>
+                          {family.evidence?.length ? (
+                            <div className="mt-2 space-y-2">
+                              {family.evidence.map((entry) => (
+                                <div
+                                  key={entry.evaluation_id}
+                                  className="rounded-2xl border border-border bg-accent/20 px-3 py-2 text-xs leading-5 text-muted-foreground"
+                                >
+                                  <div>score {entry.score}</div>
+                                  {entry.weaknesses_excerpt ? <div>{entry.weaknesses_excerpt}</div> : null}
+                                  {entry.recommendations_excerpt ? <div>{entry.recommendations_excerpt}</div> : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">当前还没有达到晋升阈值的重复低分问题。</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        case "governance":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">治理信号摘要</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">运行中的协作与风险侧写</div>
+                <div className="mt-1 text-sm text-muted-foreground">
+                  这里展示真实协作过程里采到的动作与风险信号，帮助判断问题是否属于行为层而不只是文案层。
+                </div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">信号摘要</div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedAgentGovernanceSignals?.source ? (
+                      <Badge variant="outline">{selectedAgentGovernanceSignals.source}</Badge>
+                    ) : null}
+                    {selectedAgentGovernanceUpdatedAt ? (
+                      <Badge variant="outline">{formatDate(selectedAgentGovernanceUpdatedAt)}</Badge>
+                    ) : null}
+                  </div>
+                </div>
+                {selectedAgentGovernanceSignals ? (
+                  <div className="mt-3 space-y-3">
+                    <div className="flex flex-wrap gap-2">
+                      {selectedAgentGovernanceSignals.target_room_stages?.length ? (
+                        selectedAgentGovernanceSignals.target_room_stages.map((stage) => (
+                          <Badge key={stage} variant="outline">
+                            {stageNames[stage] ?? stage}
+                          </Badge>
+                        ))
+                      ) : (
+                        <span className="text-xs text-muted-foreground">当前还没有绑定的治理频道信号。</span>
+                      )}
+                    </div>
+                    <div className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                      <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                        协作动作
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentGovernanceToolEntries.length ? (
+                          selectedAgentGovernanceToolEntries.map(([tool, count]) => (
+                            <Badge key={tool} variant="outline">
+                              {(GOVERNANCE_TOOL_LABELS[tool] ?? tool) + ` ${count}`}
+                            </Badge>
+                          ))
+                        ) : (
+                          <span className="text-xs text-muted-foreground">当前还没有采到显式协作动作。</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="space-y-2 rounded-2xl border border-border bg-accent/15 p-3">
+                      <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+                        风险结果
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedAgentGovernanceOutcomeEntries.length ? (
+                          selectedAgentGovernanceOutcomeEntries.map(([key, count]) => (
+                            <Badge key={key} variant="outline">
+                              {(GOVERNANCE_OUTCOME_LABELS[key] ?? key) + ` ${count}`}
+                            </Badge>
+                          ))
+                        ) : (
+                          <span className="text-xs text-muted-foreground">当前还没有采到负向治理结果。</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                      {typeof selectedAgentGovernanceSignals.packet_scan_count === "number" ? (
+                        <Badge variant="outline">扫描包 {selectedAgentGovernanceSignals.packet_scan_count}</Badge>
+                      ) : null}
+                      {typeof selectedAgentGovernanceSignals.relevant_packet_count === "number" ? (
+                        <Badge variant="outline">相关包 {selectedAgentGovernanceSignals.relevant_packet_count}</Badge>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-4 py-3 text-sm leading-6 text-muted-foreground">
+                    当前还没有记录这位 Agent 的协作治理信号。
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        case "tools":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">工具权限</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">
+                  可用工具 {selectedToolPermissions.length} 项
+                </div>
+                <div className="mt-1 text-sm text-muted-foreground">从左侧选择具体工具，右侧查看它的用途与说明。</div>
+              </div>
+              <div className="grid gap-3 lg:grid-cols-2">
+                {selectedToolPermissions.length ? (
+                  selectedToolPermissions.map((tool) => (
+                    <button
+                      key={tool}
+                      type="button"
+                      onClick={() => setAgentProfileDetailView({ kind: "tool", id: tool })}
+                      className="rounded-[20px] border border-border bg-white p-4 text-left shadow-sm transition hover:border-foreground/25 hover:bg-accent/10"
+                    >
+                      <div className="text-sm font-semibold text-foreground">{tool}</div>
+                      <div className="mt-2 text-sm leading-6 text-muted-foreground">{describeToolPermission(tool)}</div>
+                    </button>
+                  ))
+                ) : (
+                  <div className="text-sm text-muted-foreground">当前没有记录工具权限。</div>
+                )}
+              </div>
+            </div>
+          );
+        case "delegations":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">委托权限</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">
+                  可委托对象 {selectedDelegationPermissions.length} 项
+                </div>
+                <div className="mt-1 text-sm text-muted-foreground">
+                  这些规则决定该智能体在什么情况下可以把任务继续委托给谁。
+                </div>
+              </div>
+              <div className="space-y-3">
+                {selectedDelegationPermissions.length ? (
+                  selectedDelegationPermissions.map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      onClick={() => setAgentProfileDetailView({ kind: "delegation", id: item })}
+                      className="w-full rounded-[20px] border border-border bg-white p-4 text-left shadow-sm transition hover:border-foreground/25 hover:bg-accent/10"
+                    >
+                      <div className="text-sm font-semibold text-foreground">{item}</div>
+                      <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                        {describeDelegationPermission(item)}
+                      </div>
+                    </button>
+                  ))
+                ) : (
+                  <div className="text-sm text-muted-foreground">当前没有记录委托权限。</div>
+                )}
+              </div>
+            </div>
+          );
+        case "readable":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">可读资料清单</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">
+                  可读资料 {selectedReadableResources.length} 项
+                </div>
+                <div className="mt-1 text-sm text-muted-foreground">从左侧选择资料项，右侧查看范围、类型和用途。</div>
+              </div>
+              <div className="space-y-3">
+                {selectedReadableResources.length ? (
+                  selectedReadableResources.map((resource) => (
+                    <button
+                      key={resource.key}
+                      type="button"
+                      onClick={() => setAgentProfileDetailView({ kind: "readable", id: resource.key })}
+                      className="w-full rounded-[20px] border border-border bg-white p-4 text-left shadow-sm transition hover:border-foreground/25 hover:bg-accent/10"
+                    >
+                      <div className="text-sm font-semibold text-foreground">{resource.label}</div>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        {localizeResourceScope(resource.scope)} / {localizeResourceKind(resource.resource_kind)}
+                      </div>
+                      <div className="mt-2 text-sm leading-6 text-muted-foreground">{resource.description}</div>
+                    </button>
+                  ))
+                ) : (
+                  <div className="text-sm text-muted-foreground">当前没有记录可读资料。</div>
+                )}
+              </div>
+            </div>
+          );
+        case "writable":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">可写资料清单</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">
+                  可写资料 {selectedWritableResources.length} 项
+                </div>
+                <div className="mt-1 text-sm text-muted-foreground">从左侧选择资料项，右侧查看该智能体允许写入什么。</div>
+              </div>
+              <div className="space-y-3">
+                {selectedWritableResources.length ? (
+                  selectedWritableResources.map((resource) => (
+                    <button
+                      key={resource.key}
+                      type="button"
+                      onClick={() => setAgentProfileDetailView({ kind: "writable", id: resource.key })}
+                      className="w-full rounded-[20px] border border-border bg-white p-4 text-left shadow-sm transition hover:border-foreground/25 hover:bg-accent/10"
+                    >
+                      <div className="text-sm font-semibold text-foreground">{resource.label}</div>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        {localizeResourceScope(resource.scope)} / {localizeResourceKind(resource.resource_kind)}
+                      </div>
+                      <div className="mt-2 text-sm leading-6 text-muted-foreground">{resource.description}</div>
+                    </button>
+                  ))
+                ) : (
+                  <div className="text-sm text-muted-foreground">当前没有记录可写资料。</div>
+                )}
+              </div>
+            </div>
+          );
+        case "files":
+          return (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">文件访问范围</div>
+                <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">本地文件与权限边界</div>
+                <div className="mt-1 text-sm text-muted-foreground">这里展示该智能体当前声明的文件访问说明与额外权限备注。</div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">权限说明</div>
+                <div className="mt-3 text-sm leading-7 text-muted-foreground">
+                  {selectedAgentPermissions.permission_note || "当前没有额外的权限说明。"}
+                </div>
+              </div>
+              <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">文件访问条目</div>
+                <div className="mt-3 space-y-2">
+                  {selectedAgentPermissions.file_access_scope.length ? (
+                    selectedAgentPermissions.file_access_scope.map((item) => (
+                      <div key={item} className="rounded-2xl border border-border bg-accent/20 px-3 py-2 text-sm leading-6 text-foreground">
+                        {item}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="text-sm text-muted-foreground">当前没有记录文件访问范围。</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+      }
+    }
+
+    if (agentProfileDetailView.kind === "tool") {
+      return (
+        <div className="space-y-4">
+          <div>
+            <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">工具详情</div>
+            <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{agentProfileDetailView.id}</div>
+            <div className="mt-1 text-sm text-muted-foreground">这是该智能体具备的一项具体工具能力。</div>
+          </div>
+          <div className="rounded-[24px] border border-border bg-white p-5 shadow-sm">
+            <div className="text-sm leading-7 text-foreground">{describeToolPermission(agentProfileDetailView.id)}</div>
+          </div>
+        </div>
+      );
+    }
+
+    if (agentProfileDetailView.kind === "delegation") {
+      return (
+        <div className="space-y-4">
+          <div>
+            <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">委托详情</div>
+            <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{agentProfileDetailView.id}</div>
+          </div>
+          <div className="rounded-[24px] border border-border bg-white p-5 shadow-sm">
+            <div className="text-sm leading-7 text-foreground">{describeDelegationPermission(agentProfileDetailView.id)}</div>
+          </div>
+        </div>
+      );
+    }
+
+    if (agentProfileDetailView.kind === "readable") {
+      return renderAgentResourceDetail(selectedReadableResource);
+    }
+
+    if (agentProfileDetailView.kind === "writable") {
+      return renderAgentResourceDetail(selectedWritableResource);
+    }
+
+    return <div className="text-sm text-muted-foreground">当前选中的条目已经不存在。</div>;
   }
 
   function handleOpenArtifactDetail(artifact: ArtifactRecord) {
@@ -3443,15 +4799,18 @@ const ChannelDiscussion = ({
 
   async function handleChecklistAction(action: "outline" | "chapter_plan" | "director_notes" | "generate_next_chapter") {
     if (action === "outline") {
-      await handleSend("请基于当前已确认设定，生成一份正式故事大纲。");
+      await handleSend("请基于当前已确认设定，生成一份正式故事大纲。", activeComposerAcceptanceItemId);
       return;
     }
     if (action === "chapter_plan") {
-      await handleSend("请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。");
+      await handleSend(
+        "请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。",
+        activeComposerAcceptanceItemId
+      );
       return;
     }
     if (action === "director_notes") {
-      await handleSend("请先生成下一章的 director notes，并说明还缺哪些信息。");
+      await handleSend("请先生成下一章的 director notes，并说明还缺哪些信息。", activeComposerAcceptanceItemId);
       return;
     }
     await handleGenerateNextChapter();
@@ -3499,7 +4858,7 @@ const ChannelDiscussion = ({
   return (
     <div
       ref={containerRef}
-      className="grid h-full min-h-0 gap-2 xl:grid-cols-[var(--left-width)_8px_minmax(0,1fr)_8px_var(--right-width)]"
+      className="grid min-h-0 gap-2 max-xl:auto-rows-max max-xl:h-auto xl:h-full xl:grid-cols-[var(--left-width)_8px_minmax(0,1fr)_8px_var(--right-width)] xl:grid-rows-1"
       style={
         {
           "--left-width": `${leftWidth}px`,
@@ -3507,7 +4866,7 @@ const ChannelDiscussion = ({
         } as CSSProperties
       }
     >
-      <aside className="panel-border flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] bg-white">
+      <aside className="panel-border flex min-h-0 max-xl:min-h-[11rem] max-xl:max-h-[16rem] flex-col overflow-hidden rounded-[20px] bg-white xl:h-full">
         <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
           <div>
             <div className="text-xs font-semibold tracking-[0.14em] text-muted-foreground">频道</div>
@@ -3667,8 +5026,8 @@ const ChannelDiscussion = ({
         onMouseDown={() => setDragging("left")}
       />
 
-      <section className="panel-border h-full min-h-0 overflow-hidden rounded-[26px] bg-white">
-        <div className="flex h-full min-h-0 flex-col">
+      <section className="panel-border min-h-0 overflow-hidden rounded-[26px] bg-white max-xl:min-h-[40rem] xl:h-full">
+        <div className="flex min-h-0 flex-col xl:h-full">
           <div className="shrink-0 border-b border-border px-4 py-3">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-2">
@@ -3706,7 +5065,7 @@ const ChannelDiscussion = ({
               {roomStage === "stage1_world" && snapshot.workflow.can_confirm ? (
                 <Button
                   variant="outline"
-                  onClick={() => handleSend("我确认这些设定，请继续生成故事大纲。")}
+                  onClick={() => handleSend("我确认这些设定，请继续生成故事大纲。", activeComposerAcceptanceItemId)}
                 >
                   <WandSparkles className="mr-2 size-4" />
                   确认设定并继续大纲
@@ -4290,7 +5649,7 @@ const ChannelDiscussion = ({
             </div>
           </div>
 
-            <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] overflow-hidden">
+            <div className="grid min-h-0 overflow-hidden max-xl:grid-rows-[24rem_auto] xl:flex-1 xl:grid-rows-[minmax(0,1fr)_auto]">
               <div ref={conversationScrollAreaRef} className="h-full min-h-0">
                 <ScrollArea className="h-full min-h-0 px-4 py-4">
               {feed.length || autoRunTraceVisible ? (
@@ -4333,7 +5692,7 @@ const ChannelDiscussion = ({
                   {feed.map((item) => {
                     if (item.type === "message") {
                       const isUser = item.role === "user";
-                      const canRegenerate = !isUser && Boolean(item.packetId) && regeneratablePacketIds.has(item.packetId);
+                      const canRegenerate = isUser && Boolean(item.packetId) && regeneratablePacketIds.has(item.packetId);
                       const structuredSummary = !isUser ? buildStructuredMessageSummary(item.content) : null;
                       const messageAcceptanceItem = item.acceptanceItemId ? acceptanceItemMap[item.acceptanceItemId] : null;
                       return (
@@ -4409,8 +5768,8 @@ const ChannelDiscussion = ({
                                     type="button"
                                     variant="ghost"
                                     size="icon"
-                                    title="重新回答"
-                                    aria-label="重新回答"
+                                    title="从这里重新回答"
+                                    aria-label="从这里重新回答"
                                     className="h-8 w-8 rounded-full border border-border/70 bg-background/90 backdrop-blur hover:bg-accent"
                                     disabled={isSending || isTruncatingHistory || isRegeneratingReply}
                                     onClick={() => {
@@ -4454,58 +5813,23 @@ const ChannelDiscussion = ({
                     }
 
                     if (item.type === "event") {
-                      const headline = compactEventHeadline(item.label, item.kind, item.content);
-                      const canExpand =
-                        item.content.trim().length > 0 &&
-                        item.content.trim() !== headline &&
-                        !ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
                       const expanded = ALWAYS_EXPAND_EVENT_KINDS.has(item.kind) || Boolean(expandedEventIds[item.id]);
                       const eventAcceptanceItem = item.acceptanceItemId ? acceptanceItemMap[item.acceptanceItemId] : null;
 
                       return (
-                        <div key={item.id} className="flex justify-center">
-                          <div className="flex w-full max-w-[92%] items-start gap-3 rounded-[20px] border border-dashed border-border bg-accent/35 px-4 py-3">
-                            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-2xl bg-white text-primary">
-                              <Wrench className="size-4" />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-start justify-between gap-3">
-                                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                                  <span className="font-medium text-foreground">{headline}</span>
-                                  <Badge variant="outline">{item.kind}</Badge>
-                                  <span>{formatDate(item.timestamp)}</span>
-                                  {eventAcceptanceItem ? (
-                                    <Badge variant="outline">{eventAcceptanceItem.title}</Badge>
-                                  ) : null}
-                                </div>
-                                {canExpand ? (
-                                  <button
-                                    className="inline-flex items-center gap-1 rounded-full border border-border/80 bg-white/80 px-2 py-1 text-[11px] text-muted-foreground transition hover:border-primary/35 hover:text-foreground"
-                                    onClick={() =>
-                                      setExpandedEventIds((current) => ({
-                                        ...current,
-                                        [item.id]: !current[item.id],
-                                      }))
-                                    }
-                                    type="button"
-                                  >
-                                    {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-                                    {expanded ? "收起" : "展开"}
-                                  </button>
-                                ) : null}
-                              </div>
-                              {expanded ? (
-                                <div className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
-                                  {item.content}
-                                </div>
-                              ) : LOW_SIGNAL_EVENT_KINDS.has(item.kind) ? null : item.content.trim() ? (
-                                <div className="mt-2 text-sm leading-6 text-muted-foreground">
-                                  {truncateInline(item.content, 140)}
-                                </div>
-                              ) : null}
-                            </div>
-                          </div>
-                        </div>
+                        <EventCard
+                          key={item.id}
+                          item={item}
+                          acceptanceTitle={eventAcceptanceItem?.title ?? null}
+                          expanded={expanded}
+                          onToggle={() =>
+                            setExpandedEventIds((current) => ({
+                              ...current,
+                              [item.id]: !current[item.id],
+                            }))
+                          }
+                          compact={item.signal === "low"}
+                        />
                       );
                     }
 
@@ -4522,6 +5846,7 @@ const ChannelDiscussion = ({
                               collapsedHeightClassName="max-h-[9rem]"
                               contentClassName="whitespace-pre-wrap break-words"
                               thinkingLabel="Thinking"
+                              defaultExpanded
                             />
                           ) : (
                             <div className="text-xs text-muted-foreground">正在生成内容...</div>
@@ -4647,7 +5972,7 @@ const ChannelDiscussion = ({
         onMouseDown={() => setDragging("right")}
       />
 
-      <aside className="panel-border flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] bg-white">
+      <aside className="panel-border flex min-h-0 max-xl:min-h-[11rem] max-xl:max-h-[18rem] flex-col overflow-hidden rounded-[20px] bg-white xl:h-full">
         <Tabs
           value={sidebarTab}
           onValueChange={(value) => setSidebarTab(value as SidebarTab)}
@@ -4722,7 +6047,7 @@ const ChannelDiscussion = ({
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => handleSend("我确认这些设定，请继续生成故事大纲。")}
+                        onClick={() => handleSend("我确认这些设定，请继续生成故事大纲。", activeComposerAcceptanceItemId)}
                       >
                         确认设定
                       </Button>
@@ -4942,26 +6267,36 @@ const ChannelDiscussion = ({
                   activeActivity
                     .slice(-12)
                     .reverse()
-                    .map((item) => (
-                      <div key={item.id} className="rounded-[22px] border border-border bg-white p-4">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="font-medium">{compactEventHeadline(item.label, item.kind, item.content)}</div>
-                          <div className="text-[11px] text-muted-foreground">{formatDate(item.timestamp)}</div>
-                        </div>
-                        <div className="mt-2 flex flex-wrap gap-2">
-                          <Badge variant="outline">{item.kind}</Badge>
-                        </div>
-                        {ALWAYS_EXPAND_EVENT_KINDS.has(item.kind) && item.content.trim() ? (
-                          <div className="mt-2 whitespace-pre-wrap break-words text-xs leading-6 text-muted-foreground">
-                            {item.content}
-                          </div>
-                        ) : LOW_SIGNAL_EVENT_KINDS.has(item.kind) ? null : item.content.trim() ? (
-                          <div className="mt-2 text-xs leading-6 text-muted-foreground">
-                            {truncateInline(item.content, 90)}
-                          </div>
-                        ) : null}
-                      </div>
-                    ))
+                    .map((item) => {
+                      const expanded = ALWAYS_EXPAND_EVENT_KINDS.has(item.kind) || Boolean(expandedEventIds[item.id]);
+                      const eventAcceptanceItem = item.acceptance_item_id ? acceptanceItemMap[item.acceptance_item_id] : null;
+                      return (
+                        <EventCard
+                          key={item.id}
+                          item={{
+                            id: item.id,
+                            type: "event",
+                            label: item.label,
+                            content: item.content,
+                            acceptanceItemId: item.acceptance_item_id,
+                            timestamp: item.timestamp,
+                            kind: item.kind,
+                            toolName: item.tool_name,
+                            signal: item.signal,
+                            structuredContent: item.structured_content,
+                          }}
+                          acceptanceTitle={eventAcceptanceItem?.title ?? null}
+                          expanded={expanded}
+                          onToggle={() =>
+                            setExpandedEventIds((current) => ({
+                              ...current,
+                              [item.id]: !current[item.id],
+                            }))
+                          }
+                          compact={item.signal === "low"}
+                        />
+                      );
+                    })
                 ) : (
                   <div className="rounded-[22px] border border-dashed border-border p-4 text-sm text-muted-foreground">
                     这个频道还没有新的活动记录。
@@ -5066,19 +6401,184 @@ const ChannelDiscussion = ({
           setAgentProfileOpen(open);
           if (!open) {
             setSelectedAgent(null);
-            setSelectedAgentResource(null);
+            setAgentProfileDetailView(DEFAULT_AGENT_PROFILE_DETAIL_VIEW);
+            setAgentProfileNavOpen({ ...DEFAULT_AGENT_PROFILE_NAV_OPEN });
           }
         }}
       >
-        <DialogContent className="max-h-[92vh] w-[96vw] overflow-hidden bg-white sm:max-w-[1320px]">
+        <DialogContent className="max-h-[92vh] overflow-hidden bg-white sm:max-w-6xl">
           <DialogHeader>
-            <DialogTitle>Agent 详情</DialogTitle>
-            <DialogDescription className="sr-only">
-              查看当前协作者的权限、资源范围、可调用工具和相关项目资料。
-            </DialogDescription>
+            <DialogTitle>
+              <span className="sr-only">Agent 详情</span>
+              <span aria-hidden="true">智能体详情</span>
+            </DialogTitle>
+            <DialogDescription>左侧选择目录或具体条目，右侧查看对应详情。</DialogDescription>
           </DialogHeader>
           {selectedAgent ? (
-            <div className="max-h-[82vh] space-y-4 overflow-auto pr-1">
+            <>
+              <div className="grid min-h-0 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
+                <aside className="min-h-0 rounded-[24px] border border-border bg-accent/10">
+                  <ScrollArea className="h-[72vh] px-4 py-4">
+                    <div className="space-y-4">
+                      <div className="rounded-[22px] border border-border bg-white p-4 shadow-sm">
+                        <div className="flex items-start gap-3">
+                          <Avatar className="size-12 border border-border/70 bg-white shadow-sm">
+                            <AvatarFallback className="bg-transparent text-sm font-semibold text-primary">
+                              {initials(selectedAgent.label)}
+                            </AvatarFallback>
+                          </Avatar>
+                          <div className="min-w-0">
+                            <div className="text-lg font-semibold text-foreground">{selectedAgent.label}</div>
+                            <div className="mt-1 text-sm text-muted-foreground">
+                              {selectedAgent.name} / {localizeAgentKind(selectedAgent.kind)}
+                            </div>
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <Badge variant="outline">{localizeAgentSource(selectedAgent.source)}</Badge>
+                              <Badge variant="outline">{localizeAgentStatus(selectedAgent.status)}</Badge>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        {[
+                          ["overview", "概览"],
+                          ["prompt", "提示词"],
+                          ["base_prompt", "基础 Prompt 复核"],
+                          ["prompt_patch", "项目优化补丁"],
+                          ["experience", "经验包 / 方法论"],
+                          ["optimizer", "独立优化层报告"],
+                          ["governance", "协作治理信号"],
+                          ["files", "文件访问范围"],
+                        ].map(([sectionId, label]) => (
+                          <button
+                            key={sectionId}
+                            type="button"
+                            onClick={() =>
+                              setAgentProfileDetailView({
+                                kind: "section",
+                                id: sectionId as AgentProfileDetailSection,
+                              })
+                            }
+                            className={agentNavItemClass(
+                              isAgentProfileSectionSelected(sectionId as AgentProfileDetailSection)
+                            )}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {[
+                        {
+                          group: "tools" as const,
+                          section: "tools" as const,
+                          label: "工具",
+                          count: selectedToolPermissions.length,
+                          items: selectedToolPermissions.map((tool) => ({
+                            key: tool,
+                            label: tool,
+                            active: isAgentToolSelected(tool),
+                            onClick: () => setAgentProfileDetailView({ kind: "tool", id: tool }),
+                          })),
+                        },
+                        {
+                          group: "delegations" as const,
+                          section: "delegations" as const,
+                          label: "委托",
+                          count: selectedDelegationPermissions.length,
+                          items: selectedDelegationPermissions.map((item) => ({
+                            key: item,
+                            label: item,
+                            active: isAgentDelegationSelected(item),
+                            onClick: () => setAgentProfileDetailView({ kind: "delegation", id: item }),
+                          })),
+                        },
+                        {
+                          group: "readable" as const,
+                          section: "readable" as const,
+                          label: "可读资料",
+                          count: selectedReadableResources.length,
+                          items: selectedReadableResources.map((resource) => ({
+                            key: resource.key,
+                            label: resource.label,
+                            active: isAgentReadableSelected(resource.key),
+                            onClick: () => setAgentProfileDetailView({ kind: "readable", id: resource.key }),
+                          })),
+                        },
+                        {
+                          group: "writable" as const,
+                          section: "writable" as const,
+                          label: "可写资料",
+                          count: selectedWritableResources.length,
+                          items: selectedWritableResources.map((resource) => ({
+                            key: resource.key,
+                            label: resource.label,
+                            active: isAgentWritableSelected(resource.key),
+                            onClick: () => setAgentProfileDetailView({ kind: "writable", id: resource.key }),
+                          })),
+                        },
+                      ].map((section) => (
+                        <div key={section.group} className="rounded-[22px] border border-border bg-white p-3 shadow-sm">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAgentProfileDetailView({ kind: "section", id: section.section });
+                                setAgentProfileNavOpen((current) => ({ ...current, [section.group]: true }));
+                              }}
+                              className={`${agentNavItemClass(
+                                isAgentProfileSectionSelected(section.section)
+                              )} flex items-center justify-between`}
+                            >
+                              <span>{section.label}</span>
+                              <span className="text-xs text-muted-foreground">{section.count}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleAgentProfileNavGroup(section.group)}
+                              className="rounded-full border border-border bg-background p-1.5 text-muted-foreground transition hover:border-foreground/25 hover:text-foreground"
+                            >
+                              {agentProfileNavOpen[section.group] ? (
+                                <ChevronDown className="size-4" />
+                              ) : (
+                                <ChevronRight className="size-4" />
+                              )}
+                            </button>
+                          </div>
+                          {agentProfileNavOpen[section.group] ? (
+                            <div className="mt-3 space-y-2">
+                              {section.items.length ? (
+                                section.items.map((item) => (
+                                  <button
+                                    key={item.key}
+                                    type="button"
+                                    onClick={item.onClick}
+                                    className={agentNavItemClass(item.active, true)}
+                                  >
+                                    {item.label}
+                                  </button>
+                                ))
+                              ) : (
+                                <div className="rounded-[16px] border border-dashed border-border px-3 py-3 text-xs leading-5 text-muted-foreground">
+                                  该分组下暂无条目。
+                                </div>
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </ScrollArea>
+                </aside>
+
+                <section className="min-h-0 rounded-[24px] border border-border bg-background">
+                  <ScrollArea className="h-[72vh] px-5 py-5">{renderAgentProfileDetailContent()}</ScrollArea>
+                </section>
+              </div>
+
+              {false ? (
+                <div className="max-h-[82vh] space-y-4 overflow-auto pr-1">
               <div className="flex items-start gap-4 rounded-[24px] border border-border bg-gradient-to-br from-white via-white to-accent/30 p-5">
                 <Avatar className="size-16 border border-border/70 bg-white shadow-sm">
                   <AvatarFallback className="bg-transparent text-base font-semibold text-primary">
@@ -5877,6 +7377,8 @@ const ChannelDiscussion = ({
                 </div>
               </div>
             </div>
+              ) : null}
+            </>
           ) : null}
         </DialogContent>
       </Dialog>
@@ -6519,13 +8021,13 @@ const ChannelDiscussion = ({
       >
         <AlertDialogContent className="border-border bg-white sm:max-w-[520px]">
           <AlertDialogHeader className="space-y-3 text-left">
-            <AlertDialogTitle className="text-xl font-semibold">确认重新生成这条回复？</AlertDialogTitle>
+            <AlertDialogTitle className="text-xl font-semibold">确认从这条用户消息重新回答？</AlertDialogTitle>
             <AlertDialogDescription className="text-sm leading-7 text-muted-foreground">
-              这会删除当前选中的这条 AI 回复以及它后面的消息，然后基于上一条用户消息重新回答。
+              这会删除这条用户消息之后的内容，并基于这条用户消息重新生成后续回答。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="rounded-[22px] border border-border bg-accent/18 p-4">
-            <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">目标回复</div>
+            <div className="text-xs uppercase tracking-[0.14em] text-muted-foreground">目标用户消息</div>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
               <span className="font-medium text-foreground">{pendingRegenerateTarget?.label ?? "当前消息"}</span>
               <span>{pendingRegenerateTarget ? formatDate(pendingRegenerateTarget.timestamp) : ""}</span>
@@ -6545,7 +8047,7 @@ const ChannelDiscussion = ({
               disabled={isRegeneratingReply}
             >
               {isRegeneratingReply ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCcw className="size-4" />}
-              确认重新生成
+              确认重新回答
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

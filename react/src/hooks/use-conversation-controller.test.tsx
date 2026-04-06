@@ -7,7 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  regenerateChatReply,
+  streamRegenerateChatReply,
   streamChat,
   truncateChatHistory,
 } from "@/lib/api";
@@ -16,7 +16,7 @@ import type { ProjectSnapshot } from "@/lib/types";
 import { useConversationController } from "./use-conversation-controller";
 
 vi.mock("@/lib/api", () => ({
-  regenerateChatReply: vi.fn(),
+  streamRegenerateChatReply: vi.fn(),
   streamChat: vi.fn(),
   truncateChatHistory: vi.fn(),
 }));
@@ -207,9 +207,10 @@ function Harness({
 describe("useConversationController", () => {
   it("sends successfully on a room chain", async () => {
     const user = userEvent.setup();
-    const syncedSnapshot = createSnapshot("room-send");
+    const syncedSnapshot = createSnapshot("room-send-stream");
+    const refreshedSnapshot = createSnapshot("room-send-refreshed");
     const onSnapshotChange = vi.fn();
-    const fetchLatestSnapshot = vi.fn().mockResolvedValue(syncedSnapshot);
+    const fetchLatestSnapshot = vi.fn().mockResolvedValue(refreshedSnapshot);
 
     vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
       handlers.onComplete?.({ snapshot: syncedSnapshot } as never);
@@ -240,14 +241,16 @@ describe("useConversationController", () => {
       );
     });
     expect(onSnapshotChange).toHaveBeenCalledWith(syncedSnapshot);
-    expect(fetchLatestSnapshot).not.toHaveBeenCalled();
+    expect(onSnapshotChange).toHaveBeenCalledWith(refreshedSnapshot);
+    expect(fetchLatestSnapshot).toHaveBeenCalled();
     expect((screen.getByRole("textbox", { name: "draft" }) as HTMLInputElement).value).toBe("");
     expect(screen.getByLabelText("status").textContent).toBe("idle");
   });
 
   it("sends successfully on a post chain", async () => {
     const user = userEvent.setup();
-    const syncedSnapshot = createSnapshot("post-send");
+    const syncedSnapshot = createSnapshot("post-send-stream");
+    const refreshedSnapshot = createSnapshot("post-send-refreshed");
     const onSnapshotChange = vi.fn();
 
     vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
@@ -259,7 +262,7 @@ describe("useConversationController", () => {
         roomStage="stage1_world"
         chainId="chain-post"
         postId="post-1"
-        fetchLatestSnapshot={vi.fn().mockResolvedValue(syncedSnapshot)}
+        fetchLatestSnapshot={vi.fn().mockResolvedValue(refreshedSnapshot)}
         onSnapshotChange={onSnapshotChange}
       />
     );
@@ -280,6 +283,37 @@ describe("useConversationController", () => {
       );
     });
     expect(onSnapshotChange).toHaveBeenCalledWith(syncedSnapshot);
+    expect(onSnapshotChange).toHaveBeenCalledWith(refreshedSnapshot);
+  });
+
+  it("returns to idle as soon as a complete event arrives even if the stream promise is still pending", async () => {
+    const user = userEvent.setup();
+    const syncedSnapshot = createSnapshot("stream-complete-before-close");
+    const onSnapshotChange = vi.fn();
+
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({ snapshot: syncedSnapshot } as never);
+      await new Promise(() => {
+        // Keep the mocked stream open to emulate a server connection that lingers after completion.
+      });
+    });
+
+    render(
+      <Harness
+        roomStage="stage1_world"
+        chainId="chain-room"
+        fetchLatestSnapshot={vi.fn()}
+        onSnapshotChange={onSnapshotChange}
+      />
+    );
+
+    await user.type(screen.getByRole("textbox", { name: "draft" }), "hello lingering stream");
+    await user.click(screen.getByRole("button", { name: "send" }));
+
+    await waitFor(() => {
+      expect(onSnapshotChange).toHaveBeenCalledWith(syncedSnapshot);
+      expect(screen.getByLabelText("status").textContent).toBe("idle");
+    });
   });
 
   it("keeps the draft cleared when the message persisted but the stream reported an error", async () => {
@@ -354,17 +388,33 @@ describe("useConversationController", () => {
 
   it("regenerates only against the active chain context", async () => {
     const user = userEvent.setup();
+    const truncatedSnapshot = createSnapshot("regen-truncated");
+    const streamedSnapshot = createSnapshot("regen-streamed");
     const refreshedSnapshot = createSnapshot("regenerated");
     const onSnapshotChange = vi.fn();
     const fetchLatestSnapshot = vi.fn().mockResolvedValue(refreshedSnapshot);
 
-    vi.mocked(regenerateChatReply).mockResolvedValue({
+    vi.mocked(truncateChatHistory).mockResolvedValue({
       project_id: "project-1",
       chain_id: "chain-room",
       packet_id: "packet-1",
-      reply: "new reply",
-      snapshot: createSnapshot("regen-response"),
+      deleted_packet_count: 1,
+      snapshot: truncatedSnapshot,
     } as never);
+    vi.mocked(streamRegenerateChatReply).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onUpdate?.({ preview: { ...streamedSnapshot, snapshot: undefined } } as never);
+      handlers.onComplete?.({
+        project_id: "project-1",
+        chain_id: "chain-room",
+        message: "",
+        status: "completed",
+        error: null,
+        created_at: "2026-04-03T08:00:00Z",
+        updated_at: "2026-04-03T08:01:00Z",
+        result: null,
+        snapshot: streamedSnapshot,
+      } as never);
+    });
 
     render(
       <Harness
@@ -378,7 +428,7 @@ describe("useConversationController", () => {
     await user.click(screen.getByRole("button", { name: "regenerate" }));
 
     await waitFor(() => {
-      expect(regenerateChatReply).toHaveBeenCalledWith(
+      expect(truncateChatHistory).toHaveBeenCalledWith(
         "project-1",
         expect.objectContaining({
           packet_id: "packet-1",
@@ -386,7 +436,18 @@ describe("useConversationController", () => {
           room_stage: "stage1_world",
         })
       );
+      expect(streamRegenerateChatReply).toHaveBeenCalledWith(
+        "project-1",
+        expect.objectContaining({
+          packet_id: "packet-1",
+          chain_id: "chain-room",
+          room_stage: "stage1_world",
+        }),
+        expect.any(Object)
+      );
     });
+    expect(onSnapshotChange).toHaveBeenCalledWith(truncatedSnapshot);
+    expect(onSnapshotChange).toHaveBeenCalledWith(streamedSnapshot);
     expect(fetchLatestSnapshot).toHaveBeenCalled();
     expect(onSnapshotChange).toHaveBeenCalledWith(refreshedSnapshot);
   });

@@ -286,7 +286,14 @@ def _build_llm(runtime_config: AgentRuntimeConfig, agent_name: str) -> BaseLLM:
     return build_llm_from_config(runtime_config.llm_config)
 
 
-def _base_agent(name: str, description: str, prompt: str, runtime_config: AgentRuntimeConfig) -> Agent:
+def _base_agent(
+    name: str,
+    description: str,
+    prompt: str,
+    runtime_config: AgentRuntimeConfig,
+    *,
+    force_tool_choice_on_first_turn: bool = False,
+) -> Agent:
     agent = Agent(
         name,
         llm=_build_llm(runtime_config, name),
@@ -294,7 +301,7 @@ def _base_agent(name: str, description: str, prompt: str, runtime_config: AgentR
         system_prompt=prompt,
         stream_mode=True,
         description=description,
-        force_tool_choice_on_first_turn=True,
+        force_tool_choice_on_first_turn=force_tool_choice_on_first_turn,
     )
     agent.add_plugin(AllModelPlugin())
     agent.add_plugin(ReasoningFilterPlugin())
@@ -467,7 +474,7 @@ def build_registered_agent(profile: AgentProfile, runtime_config: AgentRuntimeCo
         system_prompt=prompt,
         stream_mode=True,
         description=profile.description,
-        force_tool_choice_on_first_turn=True,
+        force_tool_choice_on_first_turn=False,
     )
     agent.add_plugin(ReasoningFilterPlugin())
     agent.add_plugin(ContextRolloverPlugin())
