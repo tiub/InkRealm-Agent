@@ -14,6 +14,7 @@ from agentflow import PacketType, get_chain_packets
 
 from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_packet, wait_for_next_normal_reply
 from ..config import AppConfig
+from ..domain.review_policy import REVIEW_POLICY_METADATA_KEY, merge_review_policy, read_review_policy
 from ..domain.room_services import room_stage_rank
 from ..domain.workflow import WorkflowState, room_gate_summary, workflow_room_stage, workflow_stage_rank
 from ..runtime.experience_packs import list_available_experience_packs
@@ -28,7 +29,14 @@ AGENT_ALIASES = {
     "outline": "outline_agent",
     "chapter": "chapter_writer_agent",
     "director": "director_agent",
+    "review": "acceptance_reviewer_agent",
+    "reviewer": "acceptance_reviewer_agent",
+    "复核": "acceptance_reviewer_agent",
+    "评审": "acceptance_reviewer_agent",
 }
+
+ACCEPTANCE_REVIEWER_AGENT_NAME = "acceptance_reviewer_agent"
+VISIBLE_META_AGENT_NAMES = {ACCEPTANCE_REVIEWER_AGENT_NAME}
 
 MENTION_PATTERN = re.compile(r"@([^\s@，。！？；、：:（）()【】《》“”\"'‘’,.?!;]+)")
 
@@ -284,7 +292,7 @@ class AgentWorldStudio:
             }
 
         for profile in self.backend.services.agent_registry_service.list_project_agents(project_id):
-            if profile.kind == "meta":
+            if profile.kind == "meta" and profile.name not in VISIBLE_META_AGENT_NAMES:
                 continue
             if not allow_project_agents and profile.agent_id not in member_ids and profile.name not in AGENT_ALIASES.values():
                 continue
@@ -786,6 +794,104 @@ class AgentWorldStudio:
         self.backend.services.room_thread_service.ensure_thread(focused_room)
         return effective_stage
 
+    def _review_policy(self, project_id: str) -> dict[str, str]:
+        persisted = self.backend.services.workflow_state_service.get(project_id)
+        return read_review_policy(persisted.metadata if persisted is not None else None)
+
+    def _should_auto_request_acceptance_review(
+        self,
+        *,
+        project_id: str,
+        item_id: str | None,
+        target_processor: str,
+    ) -> bool:
+        if not item_id or target_processor == ACCEPTANCE_REVIEWER_AGENT_NAME:
+            return False
+        policy = self._review_policy(project_id)
+        if policy.get("granularity") != "per_item" or policy.get("trigger") != "auto":
+            return False
+        item = self.backend.services.acceptance_checklist_service.get_item(item_id)
+        if item is None or item.status != "review_pending" or not item.latest_result_id:
+            return False
+        latest_result = self.backend.services.acceptance_checklist_service.results.get(item.latest_result_id)
+        if latest_result is None:
+            return False
+        return latest_result.review_passed is None
+
+    def _build_acceptance_review_request_message(
+        self,
+        *,
+        item_title: str,
+        note: str = "",
+    ) -> str:
+        instruction = (
+            f"请围绕当前验收项「{item_title}」的最新结果做一次结构化复核。"
+            "如果通过，就明确说明通过依据；如果不通过，就明确列出缺口和后续补齐方向。"
+        )
+        normalized_note = str(note or "").strip()
+        if normalized_note:
+            instruction += f" 补充说明：{normalized_note}"
+        return instruction
+
+    def _request_acceptance_review_sync(
+        self,
+        *,
+        project_id: str,
+        item_id: str,
+        room_stage: str,
+        chain_id: str,
+        post_id: str | None = None,
+        note: str = "",
+    ) -> tuple[str, ProjectSession]:
+        session = self._get_or_create_session(project_id)
+        item = self.backend.services.acceptance_checklist_service.get_item(item_id)
+        if item is None or item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+        if item.room_stage != room_stage:
+            raise ValueError("Acceptance item does not belong to the current room stage.")
+        if not item.latest_result_id:
+            raise ValueError("当前讨论项还没有阶段结果，不能发起复核。")
+
+        review_message = self._build_internal_message(
+            project_id,
+            room_stage,
+            self._build_acceptance_review_request_message(item_title=item.title, note=note),
+            acceptance_item_id=item.item_id,
+            post_id=post_id,
+            allow_room_default=False,
+        )
+        previous_count = count_normal_packets(session.runtime, chain_id, [ACCEPTANCE_REVIEWER_AGENT_NAME])
+        previous_error_ids = {
+            packet.id
+            for packet in get_chain_packets(session.runtime.workspace, chain_id)
+            if packet.type == PacketType.ERROR
+        }
+        previous_packet_ids = {
+            packet.id for packet in get_chain_packets(session.runtime.workspace, chain_id)
+        }
+        self._dispatch_request(
+            session.runtime,
+            chain_id=chain_id,
+            sender_id="workflow_orchestrator",
+            content=review_message,
+            target_processor=ACCEPTANCE_REVIEWER_AGENT_NAME,
+            acceptance_item_id=item.item_id,
+            hidden_from_snapshot=True,
+            extra_metadata={"review_request_source": "channel_review"},
+        )
+        review_packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id=chain_id,
+            previous_count=previous_count,
+            timeout=30.0,
+            sender_prefixes=[ACCEPTANCE_REVIEWER_AGENT_NAME],
+            max_total_timeout=60.0,
+            existing_error_ids=previous_error_ids,
+            existing_packet_ids=previous_packet_ids,
+            allow_terminal_response=True,
+        )
+        return str(review_packet.content), self._get_or_create_session(project_id)
+
     def _send_message_sync(
         self,
         project_id: str,
@@ -876,6 +982,23 @@ class AgentWorldStudio:
             stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
         if active_room_override is None:
             active_room_override = self._extract_active_room_override(session.runtime, active_chain_id, previous_packet_ids)
+        if self._should_auto_request_acceptance_review(
+            project_id=project_id,
+            item_id=resolved_acceptance_item_id,
+            target_processor=target_processor,
+        ):
+            try:
+                _, session = self._request_acceptance_review_sync(
+                    project_id=project_id,
+                    item_id=resolved_acceptance_item_id,
+                    room_stage=stage,
+                    chain_id=active_chain_id,
+                    post_id=post_id,
+                    note="自动逐项复核",
+                )
+                active_chain_id = self._sync_rollover(project_id, stage, session.runtime, active_chain_id, post_id=post_id)
+            except Exception:
+                session = self._get_or_create_session(project_id)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
         if active_room_override:
             next_stage = active_room_override
@@ -2110,6 +2233,75 @@ class AgentWorldStudio:
             "snapshot": self.get_snapshot(project_id, room_stage=focus_stage),
         }
 
+    def update_review_policy(
+        self,
+        *,
+        project_id: str,
+        granularity: str | None = None,
+        trigger: str | None = None,
+    ) -> dict:
+        workflow = self._workflow(project_id)
+        persisted = self.backend.services.workflow_state_service.get(project_id)
+        merged_policy = merge_review_policy(
+            current_metadata=persisted.metadata if persisted is not None else None,
+            granularity=granularity,
+            trigger=trigger,
+        )
+        metadata = dict(persisted.metadata) if persisted is not None else {}
+        metadata[REVIEW_POLICY_METADATA_KEY] = merged_policy
+        active_room_stage = persisted.active_room_stage if persisted is not None else workflow_room_stage(workflow)
+        self.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage=active_room_stage,
+            metadata=metadata,
+        )
+        return {
+            "review_policy": merged_policy,
+            "snapshot": self.get_snapshot(project_id, room_stage=active_room_stage),
+        }
+
+    def request_acceptance_review(
+        self,
+        *,
+        project_id: str,
+        item_id: str,
+        note: str = "",
+    ) -> dict:
+        item = self.backend.services.acceptance_checklist_service.get_item(item_id)
+        if item is None or item.project_id != project_id:
+            raise ValueError(f"Unknown acceptance item for project: {item_id}")
+
+        session = self._get_or_create_session(project_id)
+        chain_id = self._resolve_chain(project_id, item.room_stage)
+        chain_id = self._sync_rollover(project_id, item.room_stage, session.runtime, chain_id)
+        reply, session = self._request_acceptance_review_sync(
+            project_id=project_id,
+            item_id=item.item_id,
+            room_stage=item.room_stage,
+            chain_id=chain_id,
+            note=note,
+        )
+        chain_id = self._sync_rollover(project_id, item.room_stage, session.runtime, chain_id)
+        workflow = self._workflow(project_id)
+        self.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage=item.room_stage,
+        )
+        refreshed_item = self.backend.services.acceptance_checklist_service.get_item(item.item_id) or item
+        snapshot = self._snapshot_builder.build_snapshot(
+            runtime=session.runtime,
+            project_id=project_id,
+            chain_id=chain_id,
+            current_room_stage=item.room_stage,
+        )
+        return {
+            "item": refreshed_item.to_dict(),
+            "reply": reply,
+            "snapshot": snapshot,
+        }
+
     def create_acceptance_item(
         self,
         *,
@@ -2524,6 +2716,29 @@ class AgentWorldStudio:
             stage_advance = self._extract_stage_advance(session.runtime, regenerated_chain_id, previous_packet_ids)
         if active_room_override is None:
             active_room_override = self._extract_active_room_override(session.runtime, regenerated_chain_id, previous_packet_ids)
+        if self._should_auto_request_acceptance_review(
+            project_id=project_id,
+            item_id=resolved_acceptance_item_id,
+            target_processor=target_processor,
+        ):
+            try:
+                _, session = self._request_acceptance_review_sync(
+                    project_id=project_id,
+                    item_id=resolved_acceptance_item_id,
+                    room_stage=stage,
+                    chain_id=regenerated_chain_id,
+                    post_id=post_id,
+                    note="自动逐项复核",
+                )
+                regenerated_chain_id = self._sync_rollover(
+                    project_id,
+                    stage,
+                    session.runtime,
+                    regenerated_chain_id,
+                    post_id=post_id,
+                )
+            except Exception:
+                session = self._get_or_create_session(project_id)
         next_stage = self._apply_stage_advance(project_id, stage_advance) if stage_advance else stage
         if active_room_override:
             next_stage = active_room_override

@@ -935,3 +935,42 @@
 ### Current Position
 - This frontend content-explorer slice is functionally landed.
 - The current UI is list/detail driven and scope-first; graph / timeline / map views remain future slices.
+
+## 2026-04-07 Implementation Track: Acceptance Review Trigger Loop
+
+### Completed
+- Finished the previously half-applied backend slice around reviewer triggering.
+- Added `AgentWorldStudio.update_review_policy(...)`.
+- Added `AgentWorldStudio.request_acceptance_review(...)`.
+- Kept snapshot review-policy exposure and reviewer visibility wiring as part of the landed behavior.
+- Extended `react/src/lib/types.ts` and `react/src/lib/api.ts` for:
+- `workflow.review_policy`
+- `requestAcceptanceReview(...)`
+- `updateReviewPolicy(...)`
+- Updated `react/src/components/ChannelDiscussion.tsx` so the checklist panel now shows:
+- current review mode
+- manual/auto switching
+- per-item `发起复核 / 重新复核` actions
+- clearer reviewer mention guidance in the composer
+- Added backend regression coverage in `agentworld_app/tests/test_api.py` for:
+- direct acceptance-review endpoint
+- review-policy API
+- `@复核` routing
+- auto per-item review
+- manual mode not auto-reviewing
+- Added frontend regression coverage in `react/src/components/ChannelDiscussion.rollback.test.tsx` for:
+- switching review policy from the checklist panel
+- requesting review from the current acceptance item
+
+### Verification
+- `python -m py_compile agentworld_app/src/agentworld_app/web/studio.py agentworld_app/src/agentworld_app/web/api.py agentworld_app/src/agentworld_app/web/snapshot_builder.py agentworld_app/src/agentworld_app/domain/review_policy.py` -> success
+- `python -m pytest agentworld_app/tests/test_api.py -k "request_acceptance_review or review_policy or auto_per_item_review or manual_review_policy or mention_routes_to_acceptance_reviewer" -q` -> `5 passed`
+- `python -m pytest agentworld_app/tests -q` -> `118 passed`
+- `npm run test -- src/components/ChannelDiscussion.rollback.test.tsx` -> `20 passed`
+- `npm run test` -> `57 passed`
+- `npm run build` -> success, generated `index-CFMeNbZb.js` and `index-4Pau3Fky.css`
+
+### Current Position
+- Acceptance review is no longer implicit-only.
+- Reviewer is now both visible and triggerable from the room workflow.
+- The remaining open design question is still future `per_room` review, not the current `per_item` closure.

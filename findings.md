@@ -763,3 +763,33 @@
 - checkpoint
 - entity track
 - Once those are in place, `state_doc` already behaves differently enough from plain documents for v1.
+
+## 2026-04-07 Acceptance Review Trigger Findings
+
+### 1. The real blocker was missing trigger closure, not a missing reviewer agent
+- `acceptance_reviewer_agent` already existed in runtime and already had the dedicated review tool.
+- The reason items stayed in `pending` / `review_pending` was that the room workflow had no clean user-facing way to trigger reviewer dispatch.
+
+### 2. Reviewer must be visible at the channel layer, even if it stays a meta agent
+- Leaving the reviewer hidden made the system behavior look broken:
+- no obvious room member
+- no obvious `@` target
+- no obvious explanation for how review was supposed to happen
+- Exposing reviewer in room-member and available-agent payloads fixes discoverability without changing the underlying agent role split.
+
+### 3. `per_item` is the only honest review granularity in the current model
+- The current domain model, workflow blocking rules, and auto-advance semantics are all centered on `AcceptanceItem`.
+- Pretending to support `per_room` now would create fake semantics instead of a real room-level review artifact.
+- The correct v1 choice is:
+- expose `manual` vs `auto`
+- keep granularity fixed at `per_item`
+
+### 4. Reviewer and owner should stay separate
+- Reviewer should only produce structured review results.
+- Owner or later workflow still decides whether to complete the acceptance item and advance the stage.
+- Keeping that separation preserves clearer responsibility boundaries and avoids hiding workflow state changes inside review.
+
+### 5. Manual review must have two first-class triggers
+- UI button trigger solves discoverability for normal operators.
+- `@复核` / reviewer mention solves ad-hoc conversational control inside the room chain.
+- Supporting both makes the workflow understandable without forcing all review requests through one UX surface.

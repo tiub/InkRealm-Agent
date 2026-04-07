@@ -17,6 +17,11 @@ export interface RoomGateSummary {
   pending_stages: string[];
 }
 
+export interface ReviewPolicy {
+  granularity: "per_item";
+  trigger: "manual" | "auto";
+}
+
 export interface StageGate {
   allowed: boolean;
   rules_passed: boolean;
@@ -60,6 +65,7 @@ export interface WorkflowState {
   rollback_summary?: RollbackSummary;
   rollback_blocking_room_stages?: string[];
   acceptance_summary?: ProjectAcceptanceSummary;
+  review_policy?: ReviewPolicy;
   can_confirm: boolean;
   can_generate_outline: boolean;
   can_generate_chapter: boolean;

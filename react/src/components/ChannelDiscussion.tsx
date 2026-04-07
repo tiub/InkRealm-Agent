@@ -48,12 +48,14 @@ import {
   generateNextChapter,
   inviteAgentToRoom,
   listExperiencePacks,
+  requestAcceptanceReview,
   reorderAcceptanceItems,
   reorderRooms,
   reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
   reopenAcceptanceItem,
   restoreAcceptanceItem,
+  updateReviewPolicy,
   updateAgentExperiencePacks,
   updateAcceptanceItem,
 } from "@/lib/api";
@@ -91,6 +93,7 @@ import type {
   CreateAcceptanceItemInput,
   ProjectAcceptanceSummary,
   ProjectSnapshot,
+  ReviewPolicy,
   RollbackRequest,
   RollbackSummary,
   Room,
@@ -1498,6 +1501,10 @@ const EMPTY_ACCEPTANCE_ITEMS: AcceptanceItem[] = [];
 const EMPTY_ROLLBACK_REQUESTS: RollbackRequest[] = [];
 const EMPTY_AGENT_BASE_PROMPT_REVIEWS: AgentBasePromptReview[] = [];
 const EMPTY_AGENT_EXPERIENCE_REVIEWS: AgentExperiencePackReview[] = [];
+const DEFAULT_REVIEW_POLICY: ReviewPolicy = {
+  granularity: "per_item",
+  trigger: "manual",
+};
 
 function AgentAvatar({
   label,
@@ -1792,6 +1799,10 @@ function resolveAcceptanceSourceLabel(sourceType: AcceptanceItem["source_type"])
     return "回退项";
   }
   return "自定义项";
+}
+
+function canRequestAcceptanceReview(item: AcceptanceItem): boolean {
+  return Boolean(item.latest_result_id);
 }
 
 function moveItem<T>(items: T[], fromId: string, toId: string, getId: (item: T) => string): T[] {
@@ -2154,6 +2165,8 @@ const ChannelDiscussion = ({
   const [acceptanceEditorOpen, setAcceptanceEditorOpen] = useState(false);
   const [acceptanceEditor, setAcceptanceEditor] = useState<AcceptanceEditorState | null>(null);
   const [isMutatingAcceptance, setIsMutatingAcceptance] = useState(false);
+  const [requestingReviewItemId, setRequestingReviewItemId] = useState<string | null>(null);
+  const [isUpdatingReviewPolicy, setIsUpdatingReviewPolicy] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("details");
   const [leftWidth, setLeftWidth] = useState(320);
   const [rightWidth, setRightWidth] = useState(540);
@@ -2394,6 +2407,7 @@ const ChannelDiscussion = ({
     roomAcceptanceItems.find((item) => item.is_current) ??
     roomAcceptanceItems.find((item) => item.status === "discussing" || item.status === "review_pending") ??
     null;
+  const reviewPolicy = snapshot.workflow.review_policy ?? DEFAULT_REVIEW_POLICY;
   const activeComposerAcceptanceItemId = currentAcceptanceItem?.item_id ?? roomAcceptanceSummary?.current_item_id ?? null;
   const currentAcceptanceItems = useMemo(
     () => {
@@ -4858,6 +4872,42 @@ const ChannelDiscussion = ({
     }
   }
 
+  async function handleRequestAcceptanceReview(item: AcceptanceItem) {
+    if (!canRequestAcceptanceReview(item)) {
+      toast.error("先产出阶段结果后才能发起复核。");
+      return;
+    }
+    setRequestingReviewItemId(item.item_id);
+    try {
+      const nextSnapshot = await requestAcceptanceReview(projectId, item.item_id);
+      onSnapshotChange(nextSnapshot);
+      toast.success(item.latest_result?.review_passed === false ? "已重新发起复核。" : "已发起复核。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "发起复核失败。");
+    } finally {
+      setRequestingReviewItemId(null);
+    }
+  }
+
+  async function handleUpdateReviewPolicyTrigger(trigger: ReviewPolicy["trigger"]) {
+    if (isUpdatingReviewPolicy || reviewPolicy.trigger === trigger) {
+      return;
+    }
+    setIsUpdatingReviewPolicy(true);
+    try {
+      const nextSnapshot = await updateReviewPolicy(projectId, {
+        granularity: reviewPolicy.granularity,
+        trigger,
+      });
+      onSnapshotChange(nextSnapshot);
+      toast.success(trigger === "auto" ? "已切换为自动逐项复核。" : "已切换为手动复核。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "更新复核策略失败。");
+    } finally {
+      setIsUpdatingReviewPolicy(false);
+    }
+  }
+
   async function handleJumpToAcceptanceDiscussion(item: AcceptanceItem) {
     setChecklistExpanded(true);
     setDetailDialogOpen(false);
@@ -5444,6 +5494,45 @@ const ChannelDiscussion = ({
                     </Button>
                   </div>
 
+                  <div className="mt-3 rounded-2xl border border-border bg-white px-3 py-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-muted-foreground">复核策略</div>
+                        <div className="mt-1 text-sm font-medium text-foreground">
+                          {reviewPolicy.trigger === "auto" ? "自动逐项复核" : "手动复核"}
+                        </div>
+                        <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                          当前只支持“逐项复核”。手动模式下需要点按钮或在对话里 `@复核`；自动模式下 owner 保存阶段结果后会自动拉 reviewer 复核。
+                        </div>
+                      </div>
+                      <Badge variant="outline">逐项复核</Badge>
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant={reviewPolicy.trigger === "manual" ? "default" : "outline"}
+                        disabled={isUpdatingReviewPolicy}
+                        onClick={() => void handleUpdateReviewPolicyTrigger("manual")}
+                      >
+                        {isUpdatingReviewPolicy && reviewPolicy.trigger !== "manual" ? (
+                          <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                        ) : null}
+                        手动复核
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant={reviewPolicy.trigger === "auto" ? "default" : "outline"}
+                        disabled={isUpdatingReviewPolicy}
+                        onClick={() => void handleUpdateReviewPolicyTrigger("auto")}
+                      >
+                        {isUpdatingReviewPolicy && reviewPolicy.trigger !== "auto" ? (
+                          <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                        ) : null}
+                        自动逐项复核
+                      </Button>
+                    </div>
+                  </div>
+
                   <div className="mt-3 grid gap-2 md:grid-cols-3">
                     {roomAcceptanceStatuses.map(({ room, summary, currentItem }) => (
                       <div
@@ -5522,6 +5611,18 @@ const ChannelDiscussion = ({
                                   <div className="flex flex-wrap gap-2">
                                     <Button size="sm" variant="outline" onClick={() => handleOpenAcceptanceDetail(item)}>
                                       查看详情
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={requestingReviewItemId === item.item_id || !canRequestAcceptanceReview(item)}
+                                      onClick={() => void handleRequestAcceptanceReview(item)}
+                                      title={canRequestAcceptanceReview(item) ? undefined : "先产出阶段结果后才能发起复核"}
+                                    >
+                                      {requestingReviewItemId === item.item_id ? (
+                                        <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                                      ) : null}
+                                      {item.latest_result?.review_passed === false ? "重新复核" : "发起复核"}
                                     </Button>
                                     {item.can_edit ? (
                                       <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(item)}>
@@ -6034,7 +6135,7 @@ const ChannelDiscussion = ({
                 ) : null}
                 {mentionSuggestionsOpen ? (
                   <div className="absolute inset-x-4 bottom-full z-20 mb-3 rounded-[20px] border border-border bg-white p-2 shadow-lg">
-                    <div className="px-2 pb-2 text-[11px] text-muted-foreground">选择当前频道成员，支持直接使用中文名 `@`</div>
+                    <div className="px-2 pb-2 text-[11px] text-muted-foreground">选择当前频道成员或复核员，支持直接使用中文名 `@`</div>
                     <div className="space-y-1">
                       {mentionSuggestions.map((agent, index) => {
                         const isActive = index === activeMentionIndex;
@@ -6077,12 +6178,12 @@ const ChannelDiscussion = ({
                   onKeyUp={handleComposerSelectionChange}
                   onBlur={() => setDismissedMentionKey(composerMentionKey)}
                   onKeyDown={handleComposerKeyDown}
-                  placeholder={`直接对 ${currentRoom?.owner_agent_label ?? "频道主"} 说你的创作需求；输入 @ 可选择当前频道成员，支持中文名提及。`}
+                  placeholder={`直接对 ${currentRoom?.owner_agent_label ?? "频道主"} 说你的创作需求；输入 @ 可选择当前频道成员或复核员，支持中文名提及。`}
                   className="border-0 bg-transparent p-0 shadow-none focus-visible:ring-0"
                 />
                 <div className="mt-4 flex items-center justify-between gap-3">
                   <div className="text-xs text-muted-foreground">
-                    回车发送，Shift + 回车换行。输入 `@` 可点名当前频道成员，消息会默认写入当前频道的当前讨论项，并保留独立上下文与链路来源。
+                    回车发送，Shift + 回车换行。输入 `@` 可点名当前频道成员或 `@复核`，消息会默认写入当前频道的当前讨论项，并保留独立上下文与链路来源。
                   </div>
                   <Button disabled={isSending || isRegeneratingReply || !message.trim()} onClick={() => handleSend()}>
                     {isSending ? (
@@ -7652,6 +7753,25 @@ const ChannelDiscussion = ({
                     <Button size="sm" variant="outline" onClick={() => handleJumpToAcceptanceDiscussion(selectedDetail.item)}>
                       <ArrowUpRight className="mr-1.5 size-3.5" />
                       跳回讨论区
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={
+                        requestingReviewItemId === selectedDetail.item.item_id ||
+                        !canRequestAcceptanceReview(selectedDetail.item)
+                      }
+                      onClick={() => void handleRequestAcceptanceReview(selectedDetail.item)}
+                      title={
+                        canRequestAcceptanceReview(selectedDetail.item)
+                          ? undefined
+                          : "先产出阶段结果后才能发起复核"
+                      }
+                    >
+                      {requestingReviewItemId === selectedDetail.item.item_id ? (
+                        <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                      ) : null}
+                      {selectedDetail.item.latest_result?.review_passed === false ? "重新复核" : "发起复核"}
                     </Button>
                     {selectedDetail.item.can_edit && selectedDetail.item.status !== "archived" ? (
                       <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(selectedDetail.item)}>

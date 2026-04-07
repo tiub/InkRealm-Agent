@@ -16,6 +16,7 @@ import type {
   PublishChannelPostInput,
   ProjectSnapshot,
   RegenerateChatReplyInput,
+  ReviewPolicy,
   StoryReviewResponse,
   TruncateChatHistoryInput,
   UpdateAcceptanceItemInput,
@@ -420,6 +421,41 @@ export async function updateAcceptanceItem(
     {
       method: "PATCH",
       body: JSON.stringify(input),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function requestAcceptanceReview(
+  projectId: string,
+  itemId: string,
+  note = ""
+): Promise<ProjectSnapshot> {
+  const response = await request<{ item: unknown; reply: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/acceptance-items/${itemId}/review-request`,
+    {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }
+  );
+  return response.snapshot;
+}
+
+export async function updateReviewPolicy(
+  projectId: string,
+  input: {
+    granularity?: ReviewPolicy["granularity"];
+    trigger?: ReviewPolicy["trigger"];
+  }
+): Promise<ProjectSnapshot> {
+  const response = await request<{ review_policy: ReviewPolicy; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/review-policy`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        granularity: input.granularity ?? "per_item",
+        trigger: input.trigger ?? "manual",
+      }),
     }
   );
   return response.snapshot;

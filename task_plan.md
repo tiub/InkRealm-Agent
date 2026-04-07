@@ -664,3 +664,43 @@
 - `npm run test -- src\components\ContentNetworkView.test.tsx src\pages\WorkDetail.test.tsx`
 - `npm run test`
 - `npm run build`
+
+## 2026-04-07 Addendum: Acceptance Review Trigger Loop
+
+### Status
+- This slice is landed as a Stage 4 workflow/review follow-up.
+- Stage 4 remains `in_progress`.
+- Current supported review modes are intentionally limited to:
+- `per_item + manual`
+- `per_item + auto`
+
+### Completed
+- Added runtime review-policy support through `agentworld_app/src/agentworld_app/domain/review_policy.py`.
+- Added API endpoints:
+- `POST /api/projects/{project_id}/acceptance-items/{item_id}/review-request`
+- `POST /api/projects/{project_id}/review-policy`
+- Exposed `workflow.review_policy` in snapshot payloads.
+- Made `acceptance_reviewer_agent` visible in room-member and available-agent payloads so the reviewer can appear in channel member lists and mention suggestions.
+- Allowed backend mention routing to resolve reviewer aliases:
+- `@review`
+- `@reviewer`
+- `@复核`
+- `@评审`
+- Added manual review dispatch through `AgentWorldStudio.request_acceptance_review(...)`.
+- Added automatic per-item review dispatch after owner result-save/regenerate when the trigger policy is `auto`.
+- Added ChannelDiscussion UI for:
+- review-policy switching between manual and auto
+- manual `发起复核 / 重新复核` actions on acceptance items
+- clearer composer copy that mentions reviewer support
+
+### Verification
+- `python -m pytest agentworld_app/tests -q` -> `118 passed`
+- `npm run test` in `d:\V2\react` -> `57 passed`
+- `npm run build` in `d:\V2\react` -> success, generated `index-CFMeNbZb.js` and `index-4Pau3Fky.css`
+
+### Notes
+- `per_room` review is still not implemented in this slice.
+- Reviewer remains a separate agent. A passing review updates the latest result, but does not auto-complete the acceptance item.
+- Manual mode now has two explicit trigger paths:
+- channel UI buttons
+- `@复核` / reviewer mention in the room chain

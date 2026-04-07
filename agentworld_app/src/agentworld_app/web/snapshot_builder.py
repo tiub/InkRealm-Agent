@@ -8,6 +8,7 @@ from agentflow import PacketType, format_chain_trace, get_chain_packets
 
 from ..domain.base_prompt_review import extract_base_prompt_reviews
 from ..domain.models import AgentProfile, ChannelPost, Room
+from ..domain.review_policy import read_review_policy
 from ..domain.services import ServiceContainer
 from ..domain.workflow import WorkflowState, room_gate_summary
 from ..runtime.agents import default_prompt_pack_refs_for_profile, describe_agent_permissions, resolve_agent_prompt
@@ -45,6 +46,8 @@ from ..runtime.workspace_factory import NovelRuntime
 class SnapshotBuilder:
     def __init__(self, services: ServiceContainer):
         self.services = services
+
+    REVIEWER_VISIBLE_AGENT_NAMES = {"acceptance_reviewer_agent"}
 
     LOW_SIGNAL_TOOL_NAMES = {
         "list_project_agents",
@@ -980,7 +983,17 @@ class SnapshotBuilder:
         serialized_rooms = [self._serialize_room(project_id, room, runtime=runtime) for room in rooms]
         if current_room is None:
             return None, serialized_rooms, [], []
-        members = [self._serialize_agent_profile(member) for member in self.services.room_service.list_room_members(current_room.room_id)]
+        members = [
+            self._serialize_agent_profile(member)
+            for member in self.services.room_service.list_room_members(current_room.room_id)
+        ]
+        visible_member_ids = {member["agent_id"] for member in members}
+        for agent in self.services.agent_registry_service.list_project_agents(project_id):
+            if agent.name not in self.REVIEWER_VISIBLE_AGENT_NAMES:
+                continue
+            if agent.agent_id in visible_member_ids:
+                continue
+            members.append(self._serialize_agent_profile(agent))
         invitable = [
             self._serialize_agent_profile(agent)
             for agent in self.services.room_service.list_invitable_agents(project_id, current_room.room_id)
@@ -994,7 +1007,7 @@ class SnapshotBuilder:
         member_ids = {agent.agent_id for agent in self.services.room_service.list_room_members(room.room_id)}
         payload: list[dict] = []
         for agent in self.services.agent_registry_service.list_project_agents(project_id):
-            if agent.kind == "meta":
+            if agent.kind == "meta" and agent.name not in self.REVIEWER_VISIBLE_AGENT_NAMES:
                 continue
             payload.append(
                 {
@@ -1003,7 +1016,9 @@ class SnapshotBuilder:
                     "label": agent.label,
                     "mention": self._preferred_agent_mention(agent),
                     "description": agent.description,
-                    "membership": "member" if agent.agent_id in member_ids else "invitable",
+                    "membership": "member"
+                    if agent.agent_id in member_ids or agent.name in self.REVIEWER_VISIBLE_AGENT_NAMES
+                    else "invitable",
                 }
             )
         return payload
@@ -1031,6 +1046,8 @@ class SnapshotBuilder:
         workflow = self.services.compute_workflow(project_id)
         room_workflows = self.services.compute_room_workflows(project_id)
         gate_summary = room_gate_summary(room_workflows)
+        persisted = self.services.workflow_state_service.get(project_id)
+        review_policy = read_review_policy(persisted.metadata if persisted is not None else None)
         acceptance_state = self.services.build_acceptance_snapshot(project_id)
         rollback_requests = [
             request.to_dict()
@@ -1048,6 +1065,7 @@ class SnapshotBuilder:
         workflow_payload["blocking_room_stages"] = list(acceptance_state["project_summary"]["pending_room_stages"])
         workflow_payload["rollback_summary"] = rollback_summary
         workflow_payload["rollback_blocking_room_stages"] = list(rollback_summary["blocking_room_stages"])
+        workflow_payload["review_policy"] = review_policy
         workflow_payload["can_generate_chapter"] = (
             bool(workflow.chapter_gate.get("allowed"))
             and bool(acceptance_state["project_summary"]["all_rooms_completed"])

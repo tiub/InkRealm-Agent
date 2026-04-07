@@ -103,6 +103,15 @@ class UpdateAcceptanceItemRequest(BaseModel):
     acceptance_criteria: list[str] | None = Field(default=None)
 
 
+class AcceptanceReviewRequest(BaseModel):
+    note: str = Field(default="", max_length=4000)
+
+
+class ReviewPolicyRequest(BaseModel):
+    granularity: str = Field(default="per_item", pattern="^(per_item)$")
+    trigger: str = Field(default="manual", pattern="^(manual|auto)$")
+
+
 class ReorderAcceptanceItemsRequest(BaseModel):
     room_stage: str = Field(min_length=1, max_length=120)
     item_ids: list[str] = Field(default_factory=list)

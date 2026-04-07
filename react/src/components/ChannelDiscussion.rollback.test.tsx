@@ -5,12 +5,14 @@ import "@/test/setup";
 import {
   fetchProjectSnapshot,
   listExperiencePacks,
+  requestAcceptanceReview,
   reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
   streamRegenerateChatReply,
   streamChat,
   truncateChatHistory,
   updateAgentExperiencePacks,
+  updateReviewPolicy,
 } from "@/lib/api";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -38,6 +40,7 @@ vi.mock("@/lib/api", () => ({
   generateNextChapter: vi.fn(),
   inviteAgentToRoom: vi.fn(),
   listExperiencePacks: vi.fn(async () => []),
+  requestAcceptanceReview: vi.fn(),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
   reviewAgentBasePromptProposal: vi.fn(),
@@ -49,6 +52,7 @@ vi.mock("@/lib/api", () => ({
   truncateChatHistory: vi.fn(),
   updateAgentExperiencePacks: vi.fn(),
   updateAcceptanceItem: vi.fn(),
+  updateReviewPolicy: vi.fn(),
 }));
 
 vi.mock("sonner", () => ({
@@ -433,6 +437,91 @@ describe("ChannelDiscussion rollback interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(listExperiencePacks).mockResolvedValue([]);
+  });
+
+  it("switches the review policy to auto per item from the checklist panel", async () => {
+    const user = userEvent.setup();
+    const nextSnapshot = createSnapshot();
+    nextSnapshot.workflow.review_policy = { granularity: "per_item", trigger: "auto" };
+    vi.mocked(updateReviewPolicy).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /推进清单/i }));
+    await user.click(screen.getByRole("button", { name: "自动逐项复核" }));
+
+    await waitFor(() => {
+      expect(updateReviewPolicy).toHaveBeenCalledWith("project-1", {
+        granularity: "per_item",
+        trigger: "auto",
+      });
+    });
+  });
+
+  it("requests acceptance review for the current item from the checklist panel", async () => {
+    const user = userEvent.setup();
+    const snapshot = createSnapshot();
+    snapshot.acceptance_items_by_room.stage3_director[0] = {
+      ...snapshot.acceptance_items_by_room.stage3_director[0],
+      status: "review_pending",
+      latest_result_id: "result-1",
+      latest_result: {
+        result_id: "result-1",
+        item_id: "acc-source",
+        result_type: "outline",
+        title: "阶段结果",
+        summary: "结果已经产出，等待复核。",
+        content: "完整阶段结果",
+        linked_canon_id: null,
+        linked_artifact_id: null,
+        linked_chapter_id: null,
+        source_chain_id: "chain-stage3",
+        source_packet_id: "packet-result",
+        review_score: null,
+        review_passed: null,
+        review_reason: null,
+        review_gaps: [],
+        created_at: "2026-04-02T10:20:00Z",
+      },
+      results: [],
+    };
+    snapshot.acceptance_summary_by_room.stage3_director = {
+      ...snapshot.acceptance_summary_by_room.stage3_director,
+      pending: 0,
+      discussing: 0,
+      review_pending: 1,
+      current_item_id: "acc-source",
+    };
+
+    const nextSnapshot = createSnapshot();
+    vi.mocked(requestAcceptanceReview).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /推进清单/i }));
+    await user.click(screen.getByRole("button", { name: "发起复核" }));
+
+    await waitFor(() => {
+      expect(requestAcceptanceReview).toHaveBeenCalledWith("project-1", "acc-source");
+    });
   });
 
   it("rewinds the current room conversation from a selected message", async () => {

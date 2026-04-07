@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..config import AppConfig
 from .schemas import (
+    AcceptanceReviewRequest,
     ActivateRoomRequest,
     AutoRunRequest,
     ChatRequest,
@@ -29,6 +30,7 @@ from .schemas import (
     RegenerateChatReplyRequest,
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
+    ReviewPolicyRequest,
     ReviewAgentBasePromptProposalRequest,
     ReviewAgentExperiencePackProposalRequest,
     ResolveMaterialImpactRequest,
@@ -413,6 +415,41 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 expected_result=payload.expected_result,
                 discussion_direction=payload.discussion_direction,
                 acceptance_criteria=payload.acceptance_criteria,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/acceptance-items/{item_id}/review-request")
+    async def request_acceptance_item_review(
+        request: Request,
+        project_id: str,
+        item_id: str,
+        payload: AcceptanceReviewRequest,
+    ) -> dict:
+        try:
+            return studio(request).request_acceptance_review(
+                project_id=project_id,
+                item_id=item_id,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            return JSONResponse(status_code=504, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    @app.post("/api/projects/{project_id}/review-policy")
+    async def update_project_review_policy(
+        request: Request,
+        project_id: str,
+        payload: ReviewPolicyRequest,
+    ) -> dict:
+        try:
+            return studio(request).update_review_policy(
+                project_id=project_id,
+                granularity=payload.granularity,
+                trigger=payload.trigger,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
