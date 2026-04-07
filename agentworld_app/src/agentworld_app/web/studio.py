@@ -1526,6 +1526,7 @@ class AgentWorldStudio:
             material_content=material_content,
             impacts=impacts,
         )
+        self.backend.services.content_network_service.mark_project_dirty(project_id)
         if post.project_id != project_id:
             raise ValueError(f"Unknown channel post for project: {post_id}")
         snapshot = self.get_snapshot(project_id, room_stage=post.room_stage, post_id=post.post_id, persist_active_room=False)
@@ -1560,6 +1561,7 @@ class AgentWorldStudio:
             risks=risks,
             existing_coverage=existing_coverage,
         )
+        self.backend.services.content_network_service.mark_project_dirty(project_id)
         if objection.project_id != project_id:
             raise ValueError(f"Unknown channel post for project: {post_id}")
         snapshot = self.get_snapshot(
@@ -1581,6 +1583,7 @@ class AgentWorldStudio:
             post_id=post_id,
             resolution_note=resolution_note,
         )
+        self.backend.services.content_network_service.mark_project_dirty(project_id)
         if post.project_id != project_id:
             raise ValueError(f"Unknown channel post for project: {post_id}")
         snapshot = self.get_snapshot(
@@ -1843,6 +1846,7 @@ class AgentWorldStudio:
         entry = self.backend.services.canon_service.update_entry_status(canon_id, "proposed")
         if entry is None or entry.project_id != project_id:
             raise ValueError(f"Unknown canon_id for project: {canon_id}")
+        self.backend.services.content_network_service.mark_project_dirty(project_id)
         return {"canon_entry": entry.to_dict(), "snapshot": self.get_snapshot(project_id)}
 
     def create_auto_run_job(

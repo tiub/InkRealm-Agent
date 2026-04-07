@@ -24,7 +24,9 @@ import {
   publishChannelPost,
   requestChannelPostReview,
 } from "@/lib/api";
+import { describeToolPermission, findAgentToolDetail, resolveAgentToolDetails, summarizeToolSchemaType } from "@/lib/agent-tools";
 import { useConversationController } from "@/hooks/use-conversation-controller";
+import { filterPersistedStreamPreviewItems } from "@/lib/stream-preview";
 import { formatDate } from "@/lib/story";
 import type {
   AcceptanceItem,
@@ -51,6 +53,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "./ui/input";
 import { ScrollArea } from "./ui/scroll-area";
 import { Textarea } from "./ui/textarea";
+import { ToolParameterList } from "./ToolParameterList";
 
 interface ChannelPostWorkspaceProps {
   projectId: string;
@@ -109,30 +112,6 @@ const DEFAULT_AGENT_NAV_OPEN: Record<AgentDetailNavGroup, boolean> = {
   writable: true,
 };
 
-const TOOL_DESCRIPTION_MAP: Record<string, string> = {
-  query_canon: "查询项目中的设定条目，适合先核对世界规则、事实和既有共识后再继续行动。",
-  load_latest_artifact: "读取项目里某类最新产物，例如大纲笔记、brief、草稿或导演笔记。",
-  save_artifact: "把新的或更新后的产物写回项目工作区。",
-  summarize_project_state: "汇总当前项目状态，包括当前流程、章节、角色、伏笔和一致性摘要。",
-  query_character_profiles: "查看当前角色档案、角色定位和状态摘要。",
-  upsert_character_profile: "随着创作推进新建或更新角色档案。",
-  query_foreshadows: "检查已登记的伏笔、悬念和未回收线索。",
-  resolve_foreshadow: "把某条伏笔或悬念线索标记为已回收或已解决。",
-  review_story_state: "审查整体故事状态，发现连续性问题、结构风险或逻辑漂移。",
-  query_history: "读取房间或项目历史消息，让智能体能基于真实上下文继续协作。",
-  publish_canon: "把讨论结果登记进设定体系，并进入后续确认流程。",
-  approve_canon: "确认设定条目，使其成为项目内已确认的共识。",
-  publish_foreshadow: "登记新的伏笔、承诺或悬念线索。",
-  list_project_agents: "查看项目内已有智能体与协作者，优先复用现有角色。",
-  create_project_agent: "当当前协作者列表缺少能力时，创建新的项目智能体。",
-  ensure_specialist_agent: "判断是否需要专项智能体，并在合适时自动补齐。",
-  review_project_agent: "评估某个项目智能体的表现与角色适配度。",
-  optimize_project_agent: "结合评估结果和治理信号触发智能体优化。",
-  invite_agent_to_room: "把已有智能体邀请进当前房间直接参与协作。",
-  list_project_rooms: "查看项目内房间与频道，用于后续分工和路由。",
-  advance_story_stage: "当阶段条件满足时，尝试把当前流程推进到下一阶段。",
-};
-
 const AGENT_KIND_LABELS: Record<string, string> = {
   owner: "负责人",
   specialist: "专项",
@@ -171,10 +150,6 @@ const RESOURCE_KIND_LABELS: Record<string, string> = {
   workflow: "流程",
   chapter: "章节",
 };
-
-function describeToolPermission(tool: string): string {
-  return TOOL_DESCRIPTION_MAP[tool] ?? `项目工具：${tool}。用于读取、维护或推进当前项目状态。`;
-}
 
 function describeDelegationPermission(target: string): string {
   if (target === "项目内 specialist 协作者") {
@@ -397,9 +372,8 @@ const ChannelPostWorkspace = ({
     return packetIds;
   }, [activeConversation]);
   const activeStreamPreview = useMemo(
-    () =>
-      (streamPreview?.stream_preview ?? snapshot.stream_preview).filter((item) => item.content.trim() || item.label.trim()),
-    [snapshot.stream_preview, streamPreview?.stream_preview]
+    () => filterPersistedStreamPreviewItems(streamPreview?.stream_preview ?? snapshot.stream_preview, activeConversation),
+    [activeConversation, snapshot.stream_preview, streamPreview?.stream_preview]
   );
   const conversationSignature = useMemo(() => {
     const lastMessage = activeConversation[activeConversation.length - 1];
@@ -559,7 +533,12 @@ const ChannelPostWorkspace = ({
   const reviewSummary = useMemo(() => summarizeReviewState(linkedReview), [linkedReview]);
   const reviewPassed = linkedReview?.latest_result?.review_passed === true;
   const publishActionLabel = linkedMaterial ? "更新公共资料" : "发布到公共资料";
-  const selectedToolPermissions = selectedAgent?.permissions?.tool_permissions ?? EMPTY_PERMISSION_ITEMS;
+  const selectedToolDetails = useMemo(() => resolveAgentToolDetails(selectedAgent?.permissions ?? null), [selectedAgent]);
+  const selectedToolPermissions = useMemo(
+    () => selectedToolDetails.map((detail) => detail.name),
+    [selectedToolDetails]
+  );
+  const selectedToolDetail = agentDetailView.kind === "tool" ? findAgentToolDetail(selectedToolDetails, agentDetailView.id) : null;
   const selectedDelegationPermissions = selectedAgent?.permissions?.delegation_permissions ?? EMPTY_PERMISSION_ITEMS;
   const selectedReadableResources = selectedAgent?.permissions?.readable_resources ?? EMPTY_PERMISSION_RESOURCES;
   const selectedWritableResources = selectedAgent?.permissions?.writable_resources ?? EMPTY_PERMISSION_RESOURCES;
@@ -572,7 +551,7 @@ const ChannelPostWorkspace = ({
     if (!agentDetailsOpen || !selectedAgent) {
       return;
     }
-    if (agentDetailView.kind === "tool" && !selectedToolPermissions.includes(agentDetailView.id)) {
+    if (agentDetailView.kind === "tool" && !selectedToolDetail) {
       setAgentDetailView({ kind: "section", id: "tools" });
       return;
     }
@@ -593,7 +572,7 @@ const ChannelPostWorkspace = ({
     selectedAgent,
     selectedDelegationPermissions,
     selectedReadableResource,
-    selectedToolPermissions,
+    selectedToolDetail,
     selectedWritableResource,
   ]);
 
@@ -717,21 +696,31 @@ const ChannelPostWorkspace = ({
               <div>
                 <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">工具权限</div>
                 <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">可用工具 {selectedToolPermissions.length} 项</div>
-                <div className="mt-1 text-sm text-muted-foreground">从左侧选择具体工具，右侧查看它的用途与说明。</div>
+                <div className="mt-1 text-sm text-muted-foreground">从左侧选择具体工具，右侧查看它的用途、参数和必填项。</div>
               </div>
               <div className="grid gap-3 lg:grid-cols-2">
-                {selectedToolPermissions.length ? (
-                  selectedToolPermissions.map((tool) => (
+                {selectedToolDetails.length ? (
+                  selectedToolDetails.map((tool) => {
+                    const parameterCount = Object.keys(tool.parameters.properties ?? {}).length;
+                    const requiredCount = tool.parameters.required?.length ?? 0;
+                    return (
                     <button
-                      key={tool}
+                      key={tool.name}
                       type="button"
-                      onClick={() => setAgentDetailView({ kind: "tool", id: tool })}
+                      onClick={() => setAgentDetailView({ kind: "tool", id: tool.name })}
                       className="rounded-[20px] border border-border bg-white p-4 text-left shadow-sm transition hover:border-foreground/25 hover:bg-accent/10"
                     >
-                      <div className="text-sm font-semibold text-foreground">{tool}</div>
-                      <div className="mt-2 text-sm leading-6 text-muted-foreground">{describeToolPermission(tool)}</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-semibold text-foreground">{tool.name}</div>
+                        <Badge variant="outline">{parameterCount} 个参数</Badge>
+                        <Badge variant="outline">{requiredCount} 个必填</Badge>
+                      </div>
+                      <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                        {tool.description || describeToolPermission(tool.name)}
+                      </div>
                     </button>
-                  ))
+                    );
+                  })
                 ) : (
                   <div className="text-sm text-muted-foreground">当前没有记录工具权限。</div>
                 )}
@@ -828,16 +817,35 @@ const ChannelPostWorkspace = ({
       }
     }
 
-    if (agentDetailView.kind === "tool") {
+    if (agentDetailView.kind === "tool" && selectedToolDetail) {
+      const parameterCount = Object.keys(selectedToolDetail.parameters.properties ?? {}).length;
+      const requiredCount = (selectedToolDetail.parameters.required ?? []).length;
+      const enumParameterCount = Object.values(selectedToolDetail.parameters.properties ?? {}).filter(
+        (schema) => Array.isArray(schema.enum) && schema.enum.length > 0
+      ).length;
       return (
         <div className="space-y-4">
           <div>
             <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">工具详情</div>
-            <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{agentDetailView.id}</div>
-            <div className="mt-1 text-sm text-muted-foreground">这是该智能体具备的一项具体工具能力。</div>
+            <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{selectedToolDetail.name}</div>
+            <div className="mt-1 text-sm text-muted-foreground">这里展示该工具的用途、参数结构和调用约束。</div>
           </div>
           <div className="rounded-[24px] border border-border bg-white p-5 shadow-sm">
-            <div className="text-sm leading-7 text-foreground">{describeToolPermission(agentDetailView.id)}</div>
+            <div className="space-y-4">
+              <div className="text-sm leading-7 text-foreground">
+                {selectedToolDetail.description || describeToolPermission(selectedToolDetail.name)}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="outline">参数容器 {summarizeToolSchemaType(selectedToolDetail.parameters)}</Badge>
+                <Badge variant="outline">参数 {parameterCount} 项</Badge>
+                <Badge variant="outline">必填 {requiredCount} 项</Badge>
+                {enumParameterCount ? <Badge variant="outline">可选分类 {enumParameterCount} 项</Badge> : null}
+              </div>
+            </div>
+          </div>
+          <div className="rounded-[24px] border border-border bg-white p-5 shadow-sm">
+            <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">参数列表</div>
+            <ToolParameterList toolName={selectedToolDetail.name} parameters={selectedToolDetail.parameters} />
           </div>
         </div>
       );

@@ -5,9 +5,79 @@ from typing import Any, Dict, Optional
 from agentflow import InfoPacket, PacketType, Processor
 from agentflow.plugins.memory_plugin import MemoryPlugin
 
+from ..domain.content_network import (
+    CONTENT_DOCUMENT_TYPES,
+    CONTENT_DOCUMENT_FAMILIES,
+    CONTENT_RELATION_TYPES,
+    CONTENT_SCOPE_DIMENSIONS,
+    CONTENT_BLOCK_TYPES,
+)
 from ..domain.models import AgentProfile
 from ..domain.services import ServiceContainer
 from ..domain.workflow import evaluate_stage_gate
+
+CANON_CATEGORY_ENUM = [
+    "world",
+    "rule",
+    "faction",
+    "character",
+    "location",
+    "history",
+    "artifact",
+    "theme",
+    "other",
+]
+CANON_STATUS_ENUM = ["proposed", "approved"]
+ARTIFACT_KIND_ENUM = [
+    "outline",
+    "chapter_plan",
+    "director_notes",
+    "chapter_brief",
+    "chapter_script",
+    "chapter_draft",
+]
+ROOM_STAGE_ENUM = ["stage1_world", "stage2_outline", "stage3_director"]
+RESULT_TYPE_ENUM = ["note", "canon", "artifact", "chapter", "draft", "decision", "review"]
+ROLLBACK_SEVERITY_ENUM = ["soft", "hard"]
+CHARACTER_STATUS_ENUM = ["active", "hidden", "deceased", "uncertain"]
+FORESHADOW_STATUS_ENUM = ["open", "paid_off", "revised"]
+PROJECT_AGENT_KIND_ENUM = ["owner", "specialist"]
+CONTENT_DOCUMENT_FAMILY_ENUM = [
+    "entity_doc",
+    "state_doc",
+    "production_doc",
+    "consensus_doc",
+]
+CONTENT_DOCUMENT_TYPE_ENUM = sorted(CONTENT_DOCUMENT_TYPES)
+CONTENT_SCOPE_DIMENSION_ENUM = sorted(CONTENT_SCOPE_DIMENSIONS)
+CONTENT_RELATION_TYPE_ENUM = sorted(CONTENT_RELATION_TYPES)
+CONTENT_BLOCK_TYPE_ENUM = sorted(CONTENT_BLOCK_TYPES)
+CONTENT_QUERY_TARGET_TYPE_ENUM = ["document", "block", "chapter", "artifact", "channel_post", "canon"]
+ENTITY_DOC_TYPE_ENUM = [
+    "character_profile",
+    "faction_profile",
+    "culture_profile",
+    "history_profile",
+    "geography_profile",
+    "location_profile",
+    "rule_profile",
+    "organization_profile",
+    "item_profile",
+]
+PRODUCTION_DOC_TYPE_ENUM = [
+    "outline",
+    "chapter_plan",
+    "director_notes",
+    "chapter_brief",
+    "chapter_script",
+    "chapter_draft",
+]
+CONSENSUS_DOC_TYPE_ENUM = [
+    "shared_decision",
+    "shared_constraint",
+    "shared_reference",
+]
+STATE_SHEET_CHECKPOINT_ENUM = ["chapter_open", "chapter_close", "time_slice", "geo_slice"]
 
 
 def _extract_arguments(packet: InfoPacket) -> Dict[str, Any]:
@@ -53,6 +123,15 @@ OWNER_GOVERNANCE_CALL_TOOLS = (
     "create_project_agent",
     "invite_agent_to_room",
 )
+
+
+def _normalize_scope_filters(args: Dict[str, Any]) -> Dict[str, str]:
+    filters: Dict[str, str] = {}
+    for dimension in CONTENT_SCOPE_DIMENSION_ENUM:
+        value = str(args.get(dimension) or "").strip()
+        if value:
+            filters[dimension] = value
+    return filters
 
 
 def _sender_matches_agent(sender_id: object, agent_name: str) -> bool:
@@ -167,7 +246,11 @@ class PublishCanonProcessor(Processor):
             self.name,
             "Create a proposed canon entry for the current novel project.",
             {
-                "category": {"type": "string", "description": "Canon category, such as world, faction, character, or rule."},
+                "category": {
+                    "type": "string",
+                    "description": "Canon category, such as world, faction, character, or rule.",
+                    "enum": CANON_CATEGORY_ENUM,
+                },
                 "title": {"type": "string", "description": "Short canon title."},
                 "content": {"type": "string", "description": "Full canon proposal content."},
             },
@@ -184,6 +267,7 @@ class PublishCanonProcessor(Processor):
             source_chain_id=packet.chain_id,
             source_packet_id=packet.id,
         )
+        self.services.content_network_service.mark_project_dirty(self.project_id)
         return packet.create_child(
             sender_id=self.sender_id,
             content=entry.to_dict(),
@@ -202,8 +286,16 @@ class QueryCanonProcessor(Processor):
             self.name,
             "Query canon entries for the current novel project.",
             {
-                "status": {"type": "string", "description": "Optional status filter, such as proposed or approved."},
-                "category": {"type": "string", "description": "Optional category filter."},
+                "status": {
+                    "type": "string",
+                    "description": "Optional status filter, such as proposed or approved.",
+                    "enum": CANON_STATUS_ENUM,
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Optional category filter.",
+                    "enum": CANON_CATEGORY_ENUM,
+                },
                 "limit": {"type": "integer", "description": "Maximum number of canon entries to return."},
             },
         )
@@ -234,6 +326,7 @@ class ApproveCanonProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         approved_count = self.services.canon_service.approve_all(project_id=self.project_id)
+        self.services.content_network_service.mark_project_dirty(self.project_id)
         return packet.create_child(
             sender_id=self.sender_id,
             content={"approved_count": approved_count},
@@ -252,13 +345,17 @@ class SaveArtifactProcessor(Processor):
             self.name,
             "Save a generated artifact such as an outline, chapter brief, or chapter draft.",
             {
-                "kind": {"type": "string", "description": "Artifact kind."},
+                "kind": {"type": "string", "description": "Artifact kind.", "enum": ARTIFACT_KIND_ENUM},
                 "title": {"type": "string", "description": "Artifact title."},
                 "content": {"type": "string", "description": "Artifact content."},
                 "chapter_number": {"type": "integer", "description": "Optional chapter number when saving chapter artifacts."},
                 "chapter_title": {"type": "string", "description": "Optional normalized chapter title."},
                 "volume_number": {"type": "integer", "description": "Optional volume number. Defaults to 1."},
-                "room_stage": {"type": "string", "description": "Optional room stage where this artifact was created."},
+                "room_stage": {
+                    "type": "string",
+                    "description": "Optional room stage where this artifact was created.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
             },
             required=["kind", "title", "content"],
         )
@@ -295,6 +392,7 @@ class SaveArtifactProcessor(Processor):
             chapter_title=str(args.get("chapter_title") or ""),
             volume_number=volume_number,
         )
+        self.services.content_network_service.mark_project_dirty(self.project_id)
         payload = artifact.to_dict()
         payload["chapter"] = chapter_record.to_dict() if chapter_record else None
         return packet.create_child(
@@ -302,6 +400,270 @@ class SaveArtifactProcessor(Processor):
             content=payload,
             packet_type=PacketType.RESPONSE,
         )
+
+
+class SaveEntityDocProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "save_entity_doc"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "写入稳定实体档案，适合角色、势力、地理、规则等长期设定。",
+            {
+                "document_id": {"type": "string", "description": "可选。已有文档 ID，提供后会追加新版本。"},
+                "doc_type": {"type": "string", "description": "实体文档类型。", "enum": ENTITY_DOC_TYPE_ENUM},
+                "title": {"type": "string", "description": "文档标题。"},
+                "raw_content": {"type": "string", "description": "文档正文；如果 blocks 已提供可留空。"},
+                "status": {"type": "string", "description": "文档状态，默认 active。"},
+                "scopes": {"type": "array", "description": "可选作用域列表。", "items": {"type": "object"}},
+                "relations": {"type": "array", "description": "可选关系边列表。", "items": {"type": "object"}},
+                "blocks": {"type": "array", "description": "可选结构化内容块列表。", "items": {"type": "object"}},
+            },
+            required=["doc_type", "title"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.save_entity_doc(
+            self.project_id,
+            doc_type=str(args["doc_type"]),
+            title=str(args["title"]),
+            raw_content=str(args.get("raw_content") or ""),
+            created_by=self.sender_id,
+            document_id=str(args["document_id"]) if args.get("document_id") else None,
+            status=str(args.get("status") or "active"),
+            scopes=list(args.get("scopes") or []),
+            relations=list(args.get("relations") or []),
+            blocks=list(args.get("blocks") or []),
+        )
+        return packet.create_child(sender_id=self.sender_id, content=payload, packet_type=PacketType.RESPONSE)
+
+
+class SaveStateSheetProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "save_state_sheet"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "写入某个章节、时间切片或地点切片下的状态集合文档。",
+            {
+                "document_id": {"type": "string", "description": "可选。已有文档 ID，提供后会追加新版本。"},
+                "title": {"type": "string", "description": "状态文档标题。"},
+                "sheet_kind": {"type": "string", "description": "这张状态表的用途，例如 chapter_open、chapter_close、battlefield、travel。"},
+                "checkpoint": {
+                    "type": "string",
+                    "description": "状态快照检查点。",
+                    "enum": STATE_SHEET_CHECKPOINT_ENUM,
+                },
+                "raw_content": {"type": "string", "description": "可选整体说明。"},
+                "status": {"type": "string", "description": "文档状态，默认 active。"},
+                "scopes": {"type": "array", "description": "可选作用域列表。", "items": {"type": "object"}},
+                "relations": {"type": "array", "description": "可选关系边列表。", "items": {"type": "object"}},
+                "blocks": {"type": "array", "description": "状态块列表。", "items": {"type": "object"}},
+            },
+            required=["title", "sheet_kind", "blocks"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.save_state_sheet(
+            self.project_id,
+            title=str(args["title"]),
+            sheet_kind=str(args["sheet_kind"]),
+            checkpoint=str(args.get("checkpoint") or "time_slice"),
+            raw_content=str(args.get("raw_content") or ""),
+            created_by=self.sender_id,
+            document_id=str(args["document_id"]) if args.get("document_id") else None,
+            status=str(args.get("status") or "active"),
+            scopes=list(args.get("scopes") or []),
+            relations=list(args.get("relations") or []),
+            blocks=list(args.get("blocks") or []),
+        )
+        return packet.create_child(sender_id=self.sender_id, content=payload, packet_type=PacketType.RESPONSE)
+
+
+class SaveProductionDocProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "save_production_doc"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "写入创作产物文档，例如大纲、细纲、导演笔记、剧本稿和小说正文。",
+            {
+                "document_id": {"type": "string", "description": "可选。已有文档 ID，提供后会追加新版本。"},
+                "doc_type": {"type": "string", "description": "产物文档类型。", "enum": PRODUCTION_DOC_TYPE_ENUM},
+                "title": {"type": "string", "description": "文档标题。"},
+                "raw_content": {"type": "string", "description": "文档正文；如果 blocks 已提供可留空。"},
+                "status": {"type": "string", "description": "文档状态，默认 active。"},
+                "scopes": {"type": "array", "description": "可选作用域列表。", "items": {"type": "object"}},
+                "relations": {"type": "array", "description": "可选关系边列表。", "items": {"type": "object"}},
+                "blocks": {"type": "array", "description": "可选结构化内容块列表。", "items": {"type": "object"}},
+            },
+            required=["doc_type", "title"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.save_production_doc(
+            self.project_id,
+            doc_type=str(args["doc_type"]),
+            title=str(args["title"]),
+            raw_content=str(args.get("raw_content") or ""),
+            created_by=self.sender_id,
+            document_id=str(args["document_id"]) if args.get("document_id") else None,
+            status=str(args.get("status") or "active"),
+            scopes=list(args.get("scopes") or []),
+            relations=list(args.get("relations") or []),
+            blocks=list(args.get("blocks") or []),
+        )
+        return packet.create_child(sender_id=self.sender_id, content=payload, packet_type=PacketType.RESPONSE)
+
+
+class PublishConsensusDocProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "publish_consensus_doc"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "发布可全局复用的稳定结论文档，例如共享决策、共享约束、共享参考。",
+            {
+                "document_id": {"type": "string", "description": "可选。已有文档 ID，提供后会追加新版本。"},
+                "doc_type": {"type": "string", "description": "共识文档类型。", "enum": CONSENSUS_DOC_TYPE_ENUM},
+                "title": {"type": "string", "description": "文档标题。"},
+                "raw_content": {"type": "string", "description": "文档正文；如果 blocks 已提供可留空。"},
+                "status": {"type": "string", "description": "文档状态，默认 active。"},
+                "scopes": {"type": "array", "description": "可选作用域列表。", "items": {"type": "object"}},
+                "relations": {"type": "array", "description": "可选关系边列表。", "items": {"type": "object"}},
+                "blocks": {"type": "array", "description": "可选结构化内容块列表。", "items": {"type": "object"}},
+            },
+            required=["doc_type", "title"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.publish_consensus_doc(
+            self.project_id,
+            doc_type=str(args["doc_type"]),
+            title=str(args["title"]),
+            raw_content=str(args.get("raw_content") or ""),
+            created_by=self.sender_id,
+            document_id=str(args["document_id"]) if args.get("document_id") else None,
+            status=str(args.get("status") or "active"),
+            scopes=list(args.get("scopes") or []),
+            relations=list(args.get("relations") or []),
+            blocks=list(args.get("blocks") or []),
+        )
+        return packet.create_child(sender_id=self.sender_id, content=payload, packet_type=PacketType.RESPONSE)
+
+
+class QueryContentDocumentsProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "query_content_documents"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "按文档家族、类型和作用域筛选内容网络文档。",
+            {
+                "family": {"type": "string", "description": "可选文档家族。", "enum": CONTENT_DOCUMENT_FAMILY_ENUM},
+                "doc_type": {"type": "string", "description": "可选文档类型。", "enum": CONTENT_DOCUMENT_TYPE_ENUM},
+                "status": {"type": "string", "description": "可选文档状态过滤。"},
+                "title_query": {"type": "string", "description": "可选标题或正文关键词。"},
+                "hierarchy_scope": {"type": "string", "description": "可选层级作用域，例如 chapter / scene。"},
+                "workflow_scope": {"type": "string", "description": "可选工作流作用域，例如 outline / prose。"},
+                "chapter_scope": {"type": "string", "description": "可选章节作用域，例如章节号或章节 ID。"},
+                "story_time_scope": {"type": "string", "description": "可选故事时间作用域。"},
+                "geo_scope": {"type": "string", "description": "可选地点作用域。"},
+                "entity_scope": {"type": "string", "description": "可选实体作用域。"},
+                "limit": {"type": "integer", "description": "返回文档数量上限。"},
+            },
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.list_project_documents(
+            self.project_id,
+            family=str(args["family"]) if args.get("family") else None,
+            doc_type=str(args["doc_type"]) if args.get("doc_type") else None,
+            status=str(args["status"]) if args.get("status") else None,
+            title_query=str(args["title_query"]) if args.get("title_query") else None,
+            scope_filters=_normalize_scope_filters(args),
+            limit=int(args["limit"]) if args.get("limit") is not None else None,
+        )
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content={"documents": payload},
+            packet_type=PacketType.RESPONSE,
+        )
+
+
+class ReadContentDocumentProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "read_content_document"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "读取单份内容文档及其当前版本、内容块、作用域和关系。",
+            {
+                "document_id": {"type": "string", "description": "要读取的文档 ID。"},
+            },
+            required=["document_id"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.read_document(self.project_id, str(args["document_id"]))
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content=payload or {"document": None},
+            packet_type=PacketType.RESPONSE,
+        )
+
+
+class QueryRelatedContentProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "query_related_content"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "查询某个文档、块或外部目标相连的内容关系网络。",
+            {
+                "target_type": {"type": "string", "description": "起点目标类型。", "enum": CONTENT_QUERY_TARGET_TYPE_ENUM},
+                "target_id": {"type": "string", "description": "起点目标 ID。"},
+                "relation_type": {"type": "string", "description": "可选关系类型过滤。", "enum": CONTENT_RELATION_TYPE_ENUM},
+            },
+            required=["target_type", "target_id"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        payload = self.services.content_network_service.query_related_content(
+            self.project_id,
+            target_type=str(args["target_type"]),
+            target_id=str(args["target_id"]),
+            relation_type=str(args["relation_type"]) if args.get("relation_type") else None,
+        )
+        return packet.create_child(sender_id=self.sender_id, content=payload, packet_type=PacketType.RESPONSE)
 
 
 class SaveAcceptanceResultProcessor(Processor):
@@ -316,7 +678,11 @@ class SaveAcceptanceResultProcessor(Processor):
             "Save a structured result for the current acceptance item.",
             {
                 "item_id": {"type": "string", "description": "Optional acceptance item id. Defaults to the current discussion item."},
-                "result_type": {"type": "string", "description": "Result type such as note, canon, artifact, chapter, or draft."},
+                "result_type": {
+                    "type": "string",
+                    "description": "Result type such as note, canon, artifact, chapter, or draft.",
+                    "enum": RESULT_TYPE_ENUM,
+                },
                 "title": {"type": "string", "description": "Result title."},
                 "summary": {"type": "string", "description": "Short summary of the final result."},
                 "content": {"type": "string", "description": "Full structured result content."},
@@ -438,9 +804,21 @@ class CreateRollbackRequestProcessor(Processor):
             self.name,
             "Create a structured rollback request when a downstream room needs to send work back upstream.",
             {
-                "source_room_stage": {"type": "string", "description": "The downstream room stage discovering the gap."},
-                "target_room_stage": {"type": "string", "description": "The upstream room stage that must fix it."},
-                "severity": {"type": "string", "description": "soft or hard. Hard blocks downstream progression."},
+                "source_room_stage": {
+                    "type": "string",
+                    "description": "The downstream room stage discovering the gap.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
+                "target_room_stage": {
+                    "type": "string",
+                    "description": "The upstream room stage that must fix it.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
+                "severity": {
+                    "type": "string",
+                    "description": "soft or hard. Hard blocks downstream progression.",
+                    "enum": ROLLBACK_SEVERITY_ENUM,
+                },
                 "reason": {"type": "string", "description": "Why the rollback is needed."},
                 "expected_fix": {"type": "string", "description": "What the upstream room should fill in or clarify."},
                 "source_acceptance_item_id": {
@@ -533,7 +911,11 @@ class UpsertCharacterProfileProcessor(Processor):
                 "name": {"type": "string", "description": "Character name."},
                 "role": {"type": "string", "description": "Character role, such as protagonist, mentor, ruler, or rival."},
                 "summary": {"type": "string", "description": "Structured summary of the character's current position and importance."},
-                "status": {"type": "string", "description": "Character status, such as active, hidden, deceased, or uncertain."},
+                "status": {
+                    "type": "string",
+                    "description": "Character status, such as active, hidden, deceased, or uncertain.",
+                    "enum": CHARACTER_STATUS_ENUM,
+                },
             },
             required=["name", "role", "summary"],
         )
@@ -547,6 +929,7 @@ class UpsertCharacterProfileProcessor(Processor):
             summary=str(args["summary"]),
             status=str(args.get("status", "active")),
         )
+        self.services.content_network_service.mark_project_dirty(self.project_id)
         return packet.create_child(
             sender_id=self.sender_id,
             content=character.to_dict(),
@@ -587,7 +970,11 @@ class PublishForeshadowProcessor(Processor):
                 "setup": {"type": "string", "description": "What is being planted now."},
                 "payoff_target": {"type": "string", "description": "Where or when this foreshadow should pay off."},
                 "source_chapter_id": {"type": "string", "description": "Optional chapter id where the foreshadow is planted."},
-                "status": {"type": "string", "description": "Usually open, paid_off, or revised."},
+                "status": {
+                    "type": "string",
+                    "description": "Usually open, paid_off, or revised.",
+                    "enum": FORESHADOW_STATUS_ENUM,
+                },
             },
             required=["title", "setup", "payoff_target"],
         )
@@ -602,6 +989,7 @@ class PublishForeshadowProcessor(Processor):
             source_chapter_id=str(args["source_chapter_id"]) if args.get("source_chapter_id") else None,
             status=str(args.get("status", "open")),
         )
+        self.services.content_network_service.mark_project_dirty(self.project_id)
         return packet.create_child(
             sender_id=self.sender_id,
             content=entry.to_dict(),
@@ -620,7 +1008,11 @@ class QueryForeshadowsProcessor(Processor):
             self.name,
             "List foreshadow entries for the current project.",
             {
-                "status": {"type": "string", "description": "Optional status filter, such as open or paid_off."},
+                "status": {
+                    "type": "string",
+                    "description": "Optional status filter, such as open or paid_off.",
+                    "enum": FORESHADOW_STATUS_ENUM,
+                },
             },
         )
 
@@ -649,7 +1041,11 @@ class ResolveForeshadowProcessor(Processor):
             "Mark an existing foreshadow as paid off, revised, or otherwise resolved.",
             {
                 "foreshadow_id": {"type": "string", "description": "The foreshadow id to update."},
-                "status": {"type": "string", "description": "New foreshadow status, usually paid_off or revised."},
+                "status": {
+                    "type": "string",
+                    "description": "New foreshadow status, usually paid_off or revised.",
+                    "enum": FORESHADOW_STATUS_ENUM,
+                },
                 "source_chapter_id": {"type": "string", "description": "Optional source chapter id for this update."},
                 "note": {"type": "string", "description": "Optional note describing how the foreshadow was handled."},
             },
@@ -664,6 +1060,7 @@ class ResolveForeshadowProcessor(Processor):
             source_chapter_id=str(args["source_chapter_id"]) if args.get("source_chapter_id") else None,
             metadata={"note": str(args["note"])} if args.get("note") else None,
         )
+        self.services.content_network_service.mark_project_dirty(self.project_id)
         return packet.create_child(
             sender_id=self.sender_id,
             content=entry.to_dict() if entry else {"foreshadow": None},
@@ -682,7 +1079,7 @@ class LoadLatestArtifactProcessor(Processor):
             self.name,
             "Load the latest saved artifact for a given kind.",
             {
-                "kind": {"type": "string", "description": "Artifact kind to load."},
+                "kind": {"type": "string", "description": "Artifact kind to load.", "enum": ARTIFACT_KIND_ENUM},
                 "chapter_number": {"type": "integer", "description": "Optional chapter number scope."},
                 "volume_number": {"type": "integer", "description": "Optional volume number scope."},
             },
@@ -769,8 +1166,16 @@ class AdvanceStoryStageProcessor(Processor):
             self.name,
             "Mark the current discussion as sufficiently complete and advance the story workflow to the next room stage.",
             {
-                "current_stage": {"type": "string", "description": "Current room stage, such as stage1_world."},
-                "target_stage": {"type": "string", "description": "Optional explicit target room stage."},
+                "current_stage": {
+                    "type": "string",
+                    "description": "Current room stage, such as stage1_world.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
+                "target_stage": {
+                    "type": "string",
+                    "description": "Optional explicit target room stage.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
                 "reason": {"type": "string", "description": "Why the current stage is complete enough to hand off."},
                 "quality_score": {"type": "integer", "description": "Required quality score for the current stage review."},
                 "quality_reason": {"type": "string", "description": "Required explanation for the current quality score."},
@@ -899,7 +1304,11 @@ class ListProjectAgentsProcessor(Processor):
             self.name,
             "List existing agents in the current project so the room owner can decide whether to reuse or create one.",
             {
-                "kind": {"type": "string", "description": "Optional kind filter, such as owner or specialist."},
+                "kind": {
+                    "type": "string",
+                    "description": "Optional kind filter, such as owner or specialist.",
+                    "enum": PROJECT_AGENT_KIND_ENUM,
+                },
             },
         )
 
@@ -931,8 +1340,16 @@ class CreateProjectAgentProcessor(Processor):
                 "label": {"type": "string", "description": "User-facing display label."},
                 "description": {"type": "string", "description": "What this agent is responsible for."},
                 "system_prompt": {"type": "string", "description": "Optional detailed instruction for the specialist."},
-                "kind": {"type": "string", "description": "Usually specialist. Owner is allowed but uncommon."},
-                "room_stage": {"type": "string", "description": "Optional room stage to invite the new agent into immediately."},
+                "kind": {
+                    "type": "string",
+                    "description": "Usually specialist. Owner is allowed but uncommon.",
+                    "enum": PROJECT_AGENT_KIND_ENUM,
+                },
+                "room_stage": {
+                    "type": "string",
+                    "description": "Optional room stage to invite the new agent into immediately.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
             },
             required=["name", "label", "description"],
         )
@@ -984,7 +1401,11 @@ class InviteAgentToRoomProcessor(Processor):
             self.name,
             "Invite an existing project agent into a room so it can join the current discussion.",
             {
-                "room_stage": {"type": "string", "description": "Target room stage, such as stage1_world or a custom room stage."},
+                "room_stage": {
+                    "type": "string",
+                    "description": "Target room stage, such as stage1_world or a custom room stage.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
                 "agent_id": {"type": "string", "description": "Project agent id."},
                 "agent_name": {"type": "string", "description": "Project agent logical name, such as history_strategist_agent."},
                 "role": {"type": "string", "description": "Membership role. Defaults to member."},
@@ -1050,7 +1471,7 @@ class EnsureSpecialistAgentProcessor(Processor):
             self.name,
             "Estimate task complexity, then create and invite specialist agents when the current room needs them.",
             {
-                "room_stage": {"type": "string", "description": "Target room stage."},
+                "room_stage": {"type": "string", "description": "Target room stage.", "enum": ROOM_STAGE_ENUM},
                 "request": {"type": "string", "description": "The actual task request or discussion prompt."},
                 "expected_output_chars": {"type": "integer", "description": "Estimated size of the expected output."},
                 "force": {"type": "boolean", "description": "Force staffing even if complexity is below threshold."},

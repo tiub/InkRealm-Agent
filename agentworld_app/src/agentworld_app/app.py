@@ -9,6 +9,7 @@ from agentflow import InfoPacket, PacketType, get_chain_packets
 from .config import AppConfig
 from .domain.channel_post_services import ChannelPostService
 from .domain.agent_services import AgentEvaluationService, AgentRegistryService
+from .domain.content_network_services import ContentNetworkService
 from .domain.content_services import (
     ArtifactService,
     CanonService,
@@ -25,6 +26,13 @@ from .domain.services import (
     ServiceContainer,
 )
 from .runtime.workspace_factory import NovelRuntime, build_runtime
+from .storage.content_network_repositories import (
+    ContentBlockRepository,
+    ContentDocumentRepository,
+    ContentRelationRepository,
+    ContentRevisionRepository,
+    ContentScopeRepository,
+)
 from .storage.db import AgentWorldDatabase
 from .storage.repositories import (
     AcceptanceItemRepository,
@@ -75,6 +83,11 @@ class AgentWorldBackend:
         acceptance_item_result_repo = AcceptanceItemResultRepository(self.database)
         background_job_repo = BackgroundJobRepository(self.database)
         rollback_request_repo = RollbackRequestRepository(self.database)
+        content_document_repo = ContentDocumentRepository(self.database)
+        content_revision_repo = ContentRevisionRepository(self.database)
+        content_block_repo = ContentBlockRepository(self.database)
+        content_relation_repo = ContentRelationRepository(self.database)
+        content_scope_repo = ContentScopeRepository(self.database)
 
         agent_registry_service = AgentRegistryService(agent_repo)
         room_service = RoomService(room_repo, room_member_repo, agent_registry_service)
@@ -93,14 +106,28 @@ class AgentWorldBackend:
             room_service,
             acceptance_checklist_service,
         )
+        chapter_sequence_service = ChapterSequenceService(chapter_repo)
+        content_network_service = ContentNetworkService(
+            documents=content_document_repo,
+            revisions=content_revision_repo,
+            blocks=content_block_repo,
+            relations=content_relation_repo,
+            scopes=content_scope_repo,
+            canon_service=CanonService(canon_repo),
+            artifact_service=ArtifactService(artifact_repo),
+            chapter_sequence_service=chapter_sequence_service,
+            character_registry_service=CharacterRegistryService(character_repo),
+            foreshadow_service=ForeshadowService(foreshadow_repo),
+            channel_post_service=channel_post_service,
+        )
 
         self.services = ServiceContainer(
             project_service=ProjectService(project_repo),
-            canon_service=CanonService(canon_repo),
-            artifact_service=ArtifactService(artifact_repo),
-            chapter_sequence_service=ChapterSequenceService(chapter_repo),
-            character_registry_service=CharacterRegistryService(character_repo),
-            foreshadow_service=ForeshadowService(foreshadow_repo),
+            canon_service=content_network_service.canon_service,
+            artifact_service=content_network_service.artifact_service,
+            chapter_sequence_service=chapter_sequence_service,
+            character_registry_service=content_network_service.character_registry_service,
+            foreshadow_service=content_network_service.foreshadow_service,
             agent_registry_service=agent_registry_service,
             agent_evaluation_service=AgentEvaluationService(agent_evaluation_repo, agent_registry_service),
             room_service=room_service,
@@ -114,6 +141,7 @@ class AgentWorldBackend:
                 room_service,
                 acceptance_checklist_service,
             ),
+            content_network_service=content_network_service,
         )
 
     def create_project(self, title: str, genre: str, premise: str):
@@ -135,6 +163,12 @@ class AgentWorldBackend:
         if project is None:
             raise ValueError(f"Unknown project_id: {project_id}")
         return build_runtime(project=project, services=self.services, workspace_db_path=self.config.workspace_db_path)
+
+    def ensure_content_network(self, project_id: str) -> dict:
+        return self.services.ensure_content_network(project_id)
+
+    def mark_content_network_dirty(self, project_id: str) -> None:
+        self.services.mark_content_network_dirty(project_id)
 
     def close(self) -> None:
         self.database.close()
@@ -221,7 +255,7 @@ def wait_for_next_normal_packet(
     seen_packet_ids = set(existing_packet_ids or [])
     detect_empty_replies = existing_packet_ids is not None
 
-    while time.time() < absolute_deadline and time.time() < idle_deadline:
+    while True:
         chain_packets = get_chain_packets(runtime.workspace, chain_id)
 
         errors = [
@@ -261,7 +295,12 @@ def wait_for_next_normal_packet(
                 # still preserve an upper bound to avoid indefinite loops.
                 absolute_deadline = min(max_absolute_deadline, max(absolute_deadline, now + idle_timeout * 2))
 
-        time.sleep(0.1)
+        now = time.time()
+        if now >= absolute_deadline or now >= idle_deadline:
+            break
+
+        next_poll_in = min(0.1, max(0.01, min(absolute_deadline, idle_deadline) - now))
+        time.sleep(next_poll_in)
 
     raise TimeoutError("Timed out waiting for a normal reply.")
 

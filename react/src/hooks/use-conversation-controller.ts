@@ -44,6 +44,78 @@ interface UseConversationControllerInput {
   onSnapshotChange: (snapshot: ProjectSnapshot) => void;
 }
 
+function countVisibleStreamPreview(snapshot: Pick<ProjectSnapshot, "stream_preview"> | ChatJobPreview | null | undefined): number {
+  return (snapshot?.stream_preview ?? []).filter((item) => item.content.trim() || item.label.trim()).length;
+}
+
+function latestConversationTimestamp(snapshot: Pick<ProjectSnapshot, "conversation"> | ChatJobPreview | null | undefined): string {
+  const conversation = snapshot?.conversation ?? [];
+  return conversation[conversation.length - 1]?.timestamp ?? "";
+}
+
+function totalConversationContentLength(snapshot: Pick<ProjectSnapshot, "conversation"> | ChatJobPreview | null | undefined): number {
+  return (snapshot?.conversation ?? []).reduce((total, item) => total + item.content.trim().length, 0);
+}
+
+function preferFresherSnapshot(current: ProjectSnapshot | null, candidate: ProjectSnapshot): ProjectSnapshot {
+  if (!current) {
+    return candidate;
+  }
+
+  if (candidate.conversation.length !== current.conversation.length) {
+    return candidate.conversation.length > current.conversation.length ? candidate : current;
+  }
+
+  const currentTimestamp = latestConversationTimestamp(current);
+  const candidateTimestamp = latestConversationTimestamp(candidate);
+  if (candidateTimestamp !== currentTimestamp) {
+    return candidateTimestamp > currentTimestamp ? candidate : current;
+  }
+
+  const currentContentLength = totalConversationContentLength(current);
+  const candidateContentLength = totalConversationContentLength(candidate);
+  if (candidateContentLength !== currentContentLength) {
+    return candidateContentLength > currentContentLength ? candidate : current;
+  }
+
+  const currentPreviewCount = countVisibleStreamPreview(current);
+  const candidatePreviewCount = countVisibleStreamPreview(candidate);
+  if (candidatePreviewCount !== currentPreviewCount) {
+    return candidatePreviewCount < currentPreviewCount ? candidate : current;
+  }
+
+  return candidate;
+}
+
+async function settleLatestSnapshot(
+  fetchLatestSnapshot: () => Promise<ProjectSnapshot>,
+  seedSnapshot: ProjectSnapshot | null,
+  onSnapshotChange: (snapshot: ProjectSnapshot) => void
+): Promise<ProjectSnapshot> {
+  let bestSnapshot = seedSnapshot;
+  const attempts = seedSnapshot && countVisibleStreamPreview(seedSnapshot) > 0 ? 3 : 1;
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const candidate = await fetchLatestSnapshot();
+    const preferred = preferFresherSnapshot(bestSnapshot, candidate);
+    if (preferred !== bestSnapshot) {
+      bestSnapshot = preferred;
+      onSnapshotChange(bestSnapshot);
+    }
+    if (countVisibleStreamPreview(bestSnapshot) === 0) {
+      break;
+    }
+    if (attempt < attempts - 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+
+  if (!bestSnapshot) {
+    throw new Error("Failed to load the latest snapshot.");
+  }
+  return bestSnapshot;
+}
+
 function buildQuotedReplyDraft(label: string, timestamp: string, content: string, existingDraft: string): string {
   const normalizedContent = content.trim().replace(/\n{3,}/g, "\n\n");
   const excerpt = normalizedContent.length > 280 ? `${normalizedContent.slice(0, 280).trimEnd()}...` : normalizedContent;
@@ -79,7 +151,7 @@ export function useConversationController({
   }, []);
 
   const send = useCallback(
-    async ({ message, acceptanceItemId = null, restoreDraftOnError = true }: SendOptions = {}) => {
+    async ({ message, acceptanceItemId = null, restoreDraftOnError = true }: SendOptions = {}): Promise<ConversationStatus> => {
       const nextDraft = message ?? draft;
       const trimmed = nextDraft.trim();
       if (!trimmed || !roomStage || !chainId || status === "sending" || status === "streaming") {
@@ -87,6 +159,7 @@ export function useConversationController({
       }
 
       let didSyncSnapshot = false;
+      let bestSyncedSnapshot: ProjectSnapshot | null = null;
       let finalStatus: ConversationStatus = "sending";
       let streamErrorMessage: string | null = null;
 
@@ -115,6 +188,7 @@ export function useConversationController({
             },
             onComplete: (payload) => {
               if (payload.snapshot) {
+                bestSyncedSnapshot = payload.snapshot;
                 onSnapshotChange(payload.snapshot);
                 didSyncSnapshot = true;
               }
@@ -123,6 +197,7 @@ export function useConversationController({
             },
             onError: (payload) => {
               if (payload.snapshot) {
+                bestSyncedSnapshot = payload.snapshot;
                 onSnapshotChange(payload.snapshot);
                 didSyncSnapshot = true;
               }
@@ -137,8 +212,7 @@ export function useConversationController({
         if (streamErrorMessage) {
           if (didSyncSnapshot) {
             try {
-              const latestSnapshot = await fetchLatestSnapshot();
-              onSnapshotChange(latestSnapshot);
+              bestSyncedSnapshot = await settleLatestSnapshot(fetchLatestSnapshot, bestSyncedSnapshot, onSnapshotChange);
               didSyncSnapshot = true;
             } catch {
               // Keep the snapshot from the terminal stream event when the refresh fails.
@@ -149,8 +223,7 @@ export function useConversationController({
         }
 
         try {
-          const latestSnapshot = await fetchLatestSnapshot();
-          onSnapshotChange(latestSnapshot);
+          bestSyncedSnapshot = await settleLatestSnapshot(fetchLatestSnapshot, bestSyncedSnapshot, onSnapshotChange);
           didSyncSnapshot = true;
         } catch {
           if (!didSyncSnapshot) {
@@ -173,7 +246,7 @@ export function useConversationController({
             toast.error(error instanceof Error ? error.message : "发送失败。");
           }
         }
-        return false;
+        return finalStatus;
       } finally {
         setStreamPreview(null);
         setStatus(finalStatus);
@@ -237,6 +310,7 @@ export function useConversationController({
 
       const effectiveChainId = targetChainId ?? chainId;
       let didSyncSnapshot = false;
+      let bestSyncedSnapshot: ProjectSnapshot | null = null;
       let finalStatus: ConversationStatus = "sending";
       let streamErrorMessage: string | null = null;
 
@@ -251,6 +325,7 @@ export function useConversationController({
           room_stage: roomStage,
           ...(postId ? { post_id: postId } : {}),
         });
+        bestSyncedSnapshot = truncateResult.snapshot;
         onSnapshotChange(truncateResult.snapshot);
         didSyncSnapshot = true;
 
@@ -271,6 +346,7 @@ export function useConversationController({
             },
             onComplete: (payload) => {
               if (payload.snapshot) {
+                bestSyncedSnapshot = payload.snapshot;
                 onSnapshotChange(payload.snapshot);
                 didSyncSnapshot = true;
               }
@@ -279,6 +355,7 @@ export function useConversationController({
             },
             onError: (payload) => {
               if (payload.snapshot) {
+                bestSyncedSnapshot = payload.snapshot;
                 onSnapshotChange(payload.snapshot);
                 didSyncSnapshot = true;
               }
@@ -293,8 +370,7 @@ export function useConversationController({
         if (streamErrorMessage) {
           if (didSyncSnapshot) {
             try {
-              const latestSnapshot = await fetchLatestSnapshot();
-              onSnapshotChange(latestSnapshot);
+              bestSyncedSnapshot = await settleLatestSnapshot(fetchLatestSnapshot, bestSyncedSnapshot, onSnapshotChange);
             } catch {
               // Keep the latest synced snapshot when refresh fails.
             }
@@ -303,13 +379,9 @@ export function useConversationController({
           throw new Error(streamErrorMessage);
         }
 
-        let nextSnapshot = truncateResult.snapshot;
+        let nextSnapshot = bestSyncedSnapshot ?? truncateResult.snapshot;
         try {
-          const refreshedSnapshot = await fetchLatestSnapshot();
-          if (refreshedSnapshot) {
-            nextSnapshot = refreshedSnapshot;
-            onSnapshotChange(refreshedSnapshot);
-          }
+          nextSnapshot = await settleLatestSnapshot(fetchLatestSnapshot, nextSnapshot, onSnapshotChange);
         } catch {
           // Fall back to the best available snapshot when refresh fails.
         }

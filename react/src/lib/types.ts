@@ -375,8 +375,26 @@ export interface AgentPermissionResource {
   detail_key?: string | null;
 }
 
+export interface AgentToolSchemaNode {
+  type?: string;
+  description?: string;
+  enum?: unknown[];
+  default?: unknown;
+  properties?: Record<string, AgentToolSchemaNode>;
+  items?: AgentToolSchemaNode | AgentToolSchemaNode[];
+  required?: string[];
+  additionalProperties?: boolean | AgentToolSchemaNode;
+}
+
+export interface AgentToolDetail {
+  name: string;
+  description: string;
+  parameters: AgentToolSchemaNode;
+}
+
 export interface AgentPermissionProfile {
   tool_permissions: string[];
+  tool_details?: AgentToolDetail[];
   delegation_permissions: string[];
   readable_resources: AgentPermissionResource[];
   writable_resources: AgentPermissionResource[];
@@ -596,6 +614,86 @@ export interface PublicMaterial {
   open_impact_count?: number;
 }
 
+export interface ContentRevision {
+  revision_id: string;
+  document_id: string;
+  version: number;
+  raw_content: string;
+  summary: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface ContentBlock {
+  block_id: string;
+  document_id: string;
+  revision_id: string;
+  block_type: string;
+  block_subtype: string;
+  title: string;
+  order_index: number;
+  raw_content: string;
+  structured_payload: Record<string, unknown>;
+  parent_block_id?: string | null;
+  created_at: string;
+}
+
+export interface ContentRelation {
+  relation_id: string;
+  project_id: string;
+  source_target_type: string;
+  source_id: string;
+  relation_type: string;
+  target_target_type: string;
+  target_id: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ContentScope {
+  scope_id: string;
+  project_id: string;
+  target_type: string;
+  target_id: string;
+  dimension: string;
+  scope_key: string;
+  scope_value: string;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface ContentDocument {
+  document_id: string;
+  project_id: string;
+  family: string;
+  doc_type: string;
+  title: string;
+  status: string;
+  current_revision_id?: string | null;
+  source_mode: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  current_revision?: ContentRevision | null;
+  revisions?: ContentRevision[];
+  blocks?: ContentBlock[];
+  scopes?: ContentScope[];
+  relations?: ContentRelation[];
+}
+
+export interface ContentScopeIndexTargetEntry {
+  target_type: string;
+  target_id: string;
+  scope_key: string;
+  scope_value: string;
+  sort_order: number;
+}
+
+export interface ContentScopeIndex {
+  targets: Record<string, ContentScope[]>;
+  by_dimension: Record<string, Record<string, ContentScopeIndexTargetEntry[]>>;
+}
+
 export interface AvailableAgent {
   name: string;
   agent_id: string;
@@ -663,6 +761,10 @@ export interface ProjectSnapshot {
   channel_posts_by_room?: Record<string, ChannelPost[]>;
   public_materials?: PublicMaterial[];
   material_impacts?: MaterialImpactLink[];
+  content_documents?: ContentDocument[];
+  content_blocks?: ContentBlock[];
+  content_relations?: ContentRelation[];
+  content_scope_index?: ContentScopeIndex;
   activity: ActivityItem[];
   stream_preview: StreamPreviewItem[];
   current_room: Room | null;

@@ -775,6 +775,46 @@ describe("ChannelPostWorkspace", () => {
       effective_system_prompt: "设定顾问的提示词预览",
       permissions: {
         tool_permissions: ["query_history", "query_canon"],
+        tool_details: [
+          {
+            name: "query_history",
+            description: "Read room or project history.",
+            parameters: {
+              type: "object",
+              properties: {
+                query: {
+                  type: "string",
+                  description: "Optional text query.",
+                },
+              },
+              required: [],
+            },
+          },
+          {
+            name: "query_canon",
+            description: "Query canon entries for the current novel project.",
+            parameters: {
+              type: "object",
+              properties: {
+                status: {
+                  type: "string",
+                  description: "Optional status filter.",
+                  enum: ["proposed", "approved"],
+                },
+                category: {
+                  type: "string",
+                  description: "Optional category filter.",
+                  enum: ["world", "rule", "character"],
+                },
+                limit: {
+                  type: "integer",
+                  description: "Maximum number of canon entries to return.",
+                },
+              },
+              required: [],
+            },
+          },
+        ],
         delegation_permissions: ["delegate_specialist", "review_project_agent"],
         readable_resources: [
           {
@@ -828,7 +868,13 @@ describe("ChannelPostWorkspace", () => {
 
     await user.click(screen.getByLabelText("agent-detail-nav-tool-query_canon"));
     expect(screen.getByText("工具详情")).toBeTruthy();
-    expect(screen.getByText(/查询项目中的设定条目/i)).toBeTruthy();
+    expect(screen.getByText("查询项目中的设定条目，适合先核对世界观、规则、人物或历史共识。")).toBeTruthy();
+    expect(screen.getByText("status")).toBeTruthy();
+    expect(screen.getByText("category")).toBeTruthy();
+    expect(screen.getByText("limit")).toBeTruthy();
+    expect(screen.getAllByText("可选").length).toBeGreaterThan(0);
+    expect(screen.getByText("approved / 已确认")).toBeTruthy();
+    expect(screen.getByText("world / 世界")).toBeTruthy();
 
     await user.click(screen.getByLabelText("agent-detail-nav-readable-lore-canon"));
     expect(screen.getByText("可读资料详情")).toBeTruthy();

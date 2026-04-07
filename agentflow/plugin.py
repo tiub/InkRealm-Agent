@@ -27,6 +27,9 @@ class Plugin(ABC):
     
     def pre_process(self, packet: 'InfoPacket') -> 'InfoPacket':
         return packet
+
+    def build_system_message(self, packet: 'InfoPacket') -> str:
+        return ""
     
     def post_process(self, packet: 'InfoPacket', output_list: list) -> tuple:
         return packet, output_list

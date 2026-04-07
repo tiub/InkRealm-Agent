@@ -243,6 +243,27 @@
 - `python -m pytest tests/test_tool_call_flow.py -q` -> `17 passed`
 - `python -m pytest tests -q` -> `28 passed`
 - `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "rollback" -q` -> `5 passed`
+
+## 2026-04-07 Implementation Track: AgentFlow SDK Skill Support
+
+### Completed
+- Added `agentflow/skills.py` as the shared Codex-style skill parsing layer.
+- Added `agentflow/plugins/skill_plugin.py` as an agent-level skill context plugin.
+- Updated `agentflow/agent.py` so plugins can inject per-turn system messages and so skill plugins round-trip through `AgentSpec`.
+- Updated `agentflow/builtin_processors.py` so `SkillCatalogProcessor` and `SkillReadProcessor` now reuse the shared skill parser and return structured skill data.
+- Exported `SkillPlugin`, `SkillSpec`, and skill helpers from `agentflow/__init__.py` and `agentflow/plugins/__init__.py`.
+- Declared `PyYAML>=6.0` in `pyproject.toml`.
+- Extended `tests/test_sdk_features.py` to cover skill parsing, structured builtin outputs, plugin prompt injection, and spec round-trip.
+- Updated `README.md` and `docs/API.md` with the new skill support surface.
+
+### Verification
+- `python -m py_compile agentflow\skills.py agentflow\plugins\skill_plugin.py agentflow\agent.py agentflow\builtin_processors.py agentflow\__init__.py`
+- `python -m pytest tests\test_sdk_features.py -q` -> `7 passed`
+- `python -m pytest tests\test_tool_call_flow.py -q` -> `17 passed`
+
+### Next
+- Run the full `python -m pytest tests -q` suite to confirm there is no regression across the broader SDK surface.
+- After the SDK layer is stable, decide how upper application layers should declare default skills and project-specific skill roots.
 - `python -m pytest d:\V2\agentworld_app\tests\test_api.py -q` -> `33 passed`
 - `python -m pytest d:\V2\agentworld_app\tests -q` -> `40 passed`
 
@@ -741,3 +762,125 @@
 ### Result
 - This refactor track is now functionally complete.
 - The frontend view-state source and the conversation-state source are both narrowed to explicit single-owner paths instead of scattered local patches.
+
+## 2026-04-07 Implementation Track: Runtime Skill Library And Controlled Skill Reading
+
+### Completed
+- Added `agentflow/skills.py` as the shared SDK layer for:
+- skill parsing
+- skill catalog loading
+- controlled resource resolution inside a skill directory
+- Added `list_skills` / `read_skill` support in `agentflow/builtin_processors.py`.
+- Updated `read_skill` so it supports both:
+- `skill_name`
+- `skill_name/filename`
+- Added current readable skill names and descriptions into the `read_skill` tool description so agents can infer when to call it.
+- Added `agentflow/plugins/skill_plugin.py`.
+- Updated skill injection so the selected skill's full raw text is placed into system context.
+- Added `PromptPlugin` as a compatibility alias.
+- Added runtime skill-root helpers in `agentworld_app/src/agentworld_app/runtime/skills.py`.
+- Wired runtime `read_skill` / `list_skills` processors in `agentworld_app/src/agentworld_app/runtime/workspace_factory.py`.
+- Narrowed novel-agent permissions in `agentworld_app/src/agentworld_app/runtime/agents.py`:
+- owner gets `read_skill` and `list_skills`
+- specialist gets `read_skill`
+- no default file-read or code-execution expansion
+- Added initial app-owned runtime skills under `agentworld_app/src/agentworld_app/runtime/prompts/skills/`:
+- `novel_channel_workflow`
+- `script_to_novel_conversion`
+- `chapter_quality_gate`
+- Added or updated regression coverage in:
+- `tests/test_sdk_features.py`
+- `agentworld_app/tests/test_prompt_loader.py`
+- `agentworld_app/tests/test_api.py`
+
+### Verification
+- `python -m py_compile agentflow/skills.py agentflow/plugins/skill_plugin.py agentflow/builtin_processors.py agentworld_app/src/agentworld_app/runtime/skills.py agentworld_app/src/agentworld_app/runtime/agents.py agentworld_app/src/agentworld_app/runtime/workspace_factory.py`
+- `python -m pytest tests/test_sdk_features.py -q` -> `8 passed`
+- `python -m pytest tests -q` -> `32 passed`
+- `python -m pytest agentworld_app/tests/test_prompt_loader.py -q` -> `9 passed`
+- `python -m pytest agentworld_app/tests/test_api.py -q -k "owner_runtime_tool_targets_are_narrowed_by_owner_role or snapshot_agent_permissions_are_structured_and_stage_specific"` -> `2 passed`
+- `python -m pytest agentworld_app/tests -q` -> `103 passed`
+
+### Current Position
+- The SDK now has a reusable skill abstraction instead of only app-local prompt hacks.
+- The app runtime now has a bounded skill library that agents can query deliberately.
+- This slice is functionally complete, but documentation and final commit/cleanup were still pending when the implementation stopped.
+
+### Next
+- Finish README / API / runtime prompt docs so the abstraction boundary is explicit to future contributors.
+- Decide whether the app-level `list_skills` surface should remain runtime-library-only or later expose a wider catalog for selected agents.
+- If accepted, commit the slice independently as `feat: add controlled runtime skill library support`.
+
+## 2026-04-07 Implementation Track: Prompt Packs, Source Refs Protocol, And Tool Memory
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/runtime/prompt_packs.py` as the app-level direct-injection prompt-pack loader.
+- Added `agentworld_app/src/agentworld_app/runtime/prompts/prompt_pack_layer.md`.
+- Added built-in prompt packs:
+- `prompt_packs/source_refs_protocol.md`
+- `prompt_packs/tool_memory/owner_workflow_tools.md`
+- `prompt_packs/tool_memory/chapter_writer_tools.md`
+- `prompt_packs/tool_memory/acceptance_reviewer_tools.md`
+- Updated `agentworld_app/src/agentworld_app/runtime/agents.py` so prompt resolution now composes:
+- base prompt
+- base prompt supplement
+- prompt packs
+- experience packs
+- project prompt patch
+- Added default prompt-pack attachment by role without requiring new APIs.
+- Added `agentflow/content_protocol.py` for lightweight `REFS/TRACE` block handling.
+- Updated `agentflow/agent.py` history-message construction to keep `REFS` but strip `TRACE` from non-user content.
+- Updated `agentworld_app/src/agentworld_app/web/snapshot_builder.py` so conversation, activity detail payloads, and stream preview hide `TRACE` while preserving `REFS`.
+- Exposed `prompt_packs` in serialized agent snapshot payloads for later UI surfacing.
+- Updated runtime prompt docs in `agentworld_app/src/agentworld_app/runtime/prompts/README.md`.
+
+### Verification
+- `python -m py_compile agentflow/content_protocol.py agentflow/agent.py agentworld_app/src/agentworld_app/runtime/prompt_packs.py agentworld_app/src/agentworld_app/runtime/agents.py agentworld_app/src/agentworld_app/web/snapshot_builder.py`
+- `python -m pytest tests/test_sdk_features.py -q` -> `9 passed`
+- `python -m pytest agentworld_app/tests/test_prompt_loader.py -q` -> `10 passed`
+- `python -m pytest agentworld_app/tests/test_api.py -q -k "snapshot_conversation_keeps_refs_but_hides_trace_blocks or snapshot_stream_preview_hides_trace_blocks or snapshot_owner_prompt_and_permissions_are_stage_specific"` -> `3 passed`
+- `python -m pytest tests -q` -> `33 passed`
+- `python -m pytest agentworld_app/tests -q` -> `106 passed`
+
+### Current Position
+- Runtime now has two distinct knowledge-loading lanes:
+- prompt packs for direct injection
+- skills for on-demand reading
+- Content protocol is lightweight and packet-compatible:
+- `REFS` stays visible for coordination
+- `TRACE` is hidden in normal display/history paths
+- No new heavy persistence model or extra packet type was introduced in this slice.
+
+### Next
+- Decide whether to add explicit prompt-pack review/apply APIs, or keep prompt packs builtin/config-driven for now.
+- Decide whether source-aware optimization should later read raw `REFS/TRACE` blocks directly or promote repeated patterns into structured source-index data.
+
+## 2026-04-07 Implementation Track: Unified Content Network v1
+
+### Completed
+- Added `agentworld_app/src/agentworld_app/domain/content_network_models.py` and `agentworld_app/src/agentworld_app/storage/content_network_repositories.py` as the unified content-network persistence layer.
+- Completed `agentworld_app/src/agentworld_app/domain/content_network_services.py` with:
+- legacy backfill for canon / character / artifact / foreshadow / public_material
+- native save flows for `save_entity_doc`, `save_state_sheet`, `save_production_doc`, `publish_consensus_doc`
+- query/read helpers for `query_content_documents`, `read_content_document`, `query_related_content`
+- scope-index and snapshot payload generation
+- Integrated `ContentNetworkService` into `agentworld_app/src/agentworld_app/app.py`, `agentworld_app/src/agentworld_app/domain/service_container.py`, and `agentworld_app/src/agentworld_app/domain/services.py`.
+- Wired new runtime processors and workspace registration in `agentworld_app/src/agentworld_app/runtime/product_processors.py`, `agentworld_app/src/agentworld_app/runtime/workspace_factory.py`, and `agentworld_app/src/agentworld_app/runtime/agents.py`.
+- Added prompt routing guidance in `agentworld_app/src/agentworld_app/runtime/prompts/prompt_packs/content_network_routing.md`.
+- Exposed `content_documents`, `content_blocks`, `content_relations`, and `content_scope_index` from `agentworld_app/src/agentworld_app/web/snapshot_builder.py` and updated `react/src/lib/types.ts` accordingly.
+- Added `agentworld_app/tests/test_content_network.py`.
+
+### Verification
+- `python -m pytest agentworld_app/tests/test_content_network.py -q` -> `5 passed`
+- `python -m pytest agentworld_app/tests -q` -> `111 passed`
+- `python -m pytest tests -q` -> `33 passed`
+- `npm run build` in `d:\V2\react` -> success, generated `index-q4BjyxLt.js`
+
+### Current Position
+- Unified content-network v1 backend is now wired end to end.
+- Legacy workflow/pages are still supported through compatibility projections and backfill.
+- Dedicated frontend content-network views are still a later slice.
+
+### Next
+- Decide whether `consensus_doc` should also project into legacy `public_material` views, or whether future UI should read unified content directly.
+- Design the first real UI consumers for chapter / entity / time / location filtering on top of the new scope index.

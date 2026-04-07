@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 class AgentWorldDatabase:
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -439,6 +439,96 @@ class AgentWorldDatabase:
 
             CREATE INDEX IF NOT EXISTS idx_rollback_requests_target_stage
             ON rollback_requests(project_id, target_room_stage, status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS content_documents (
+                document_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                family TEXT NOT NULL,
+                doc_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_revision_id TEXT,
+                source_mode TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_content_documents_project_family
+            ON content_documents(project_id, family, doc_type, status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS content_revisions (
+                revision_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                raw_content TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(document_id) REFERENCES content_documents(document_id) ON DELETE CASCADE
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_content_revisions_document_version
+            ON content_revisions(document_id, version);
+
+            CREATE TABLE IF NOT EXISTS content_blocks (
+                block_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                revision_id TEXT NOT NULL,
+                block_type TEXT NOT NULL,
+                block_subtype TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                order_index INTEGER NOT NULL DEFAULT 0,
+                raw_content TEXT NOT NULL DEFAULT '',
+                structured_payload_json TEXT NOT NULL,
+                parent_block_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(document_id) REFERENCES content_documents(document_id) ON DELETE CASCADE,
+                FOREIGN KEY(revision_id) REFERENCES content_revisions(revision_id) ON DELETE CASCADE,
+                FOREIGN KEY(parent_block_id) REFERENCES content_blocks(block_id) ON DELETE SET NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_content_blocks_revision
+            ON content_blocks(revision_id, order_index, created_at);
+
+            CREATE TABLE IF NOT EXISTS content_relations (
+                relation_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                source_target_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                relation_type TEXT NOT NULL,
+                target_target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_content_relations_source
+            ON content_relations(project_id, source_target_type, source_id, relation_type, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_content_relations_target
+            ON content_relations(project_id, target_target_type, target_id, relation_type, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS content_scopes (
+                scope_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                dimension TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '',
+                scope_value TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_content_scopes_dimension
+            ON content_scopes(project_id, dimension, scope_value, sort_order, created_at);
+
+            CREATE INDEX IF NOT EXISTS idx_content_scopes_target
+            ON content_scopes(project_id, target_type, target_id, dimension, sort_order);
             """
         )
 
@@ -457,6 +547,9 @@ class AgentWorldDatabase:
             version = 4
         if version < 5:
             self._migrate_to_v5()
+            version = 5
+        if version < 6:
+            self._migrate_to_v6()
 
     def _migrate_to_v2(self) -> None:
         self._ensure_column("rooms", "description", "TEXT NOT NULL DEFAULT ''")
@@ -475,6 +568,9 @@ class AgentWorldDatabase:
         self._create_base_schema()
 
     def _migrate_to_v5(self) -> None:
+        self._create_base_schema()
+
+    def _migrate_to_v6(self) -> None:
         self._create_base_schema()
 
     def _backfill_room_sort_order(self) -> None:

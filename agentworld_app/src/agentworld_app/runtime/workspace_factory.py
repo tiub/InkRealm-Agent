@@ -17,6 +17,7 @@ from .agents import (
     build_world_spirit_agent,
     owner_tool_permissions_for,
 )
+from .skills import runtime_skill_roots
 from .product_processors import (
     AdvanceStoryStageProcessor,
     ApproveCanonProcessor,
@@ -29,11 +30,15 @@ from .product_processors import (
     ListProjectRoomsProcessor,
     LoadLatestArtifactProcessor,
     OptimizeProjectAgentProcessor,
+    PublishConsensusDocProcessor,
     PublishCanonProcessor,
     PublishForeshadowProcessor,
+    QueryContentDocumentsProcessor,
     QueryCanonProcessor,
     QueryCharacterProfilesProcessor,
     QueryForeshadowsProcessor,
+    QueryRelatedContentProcessor,
+    ReadContentDocumentProcessor,
     ReviewAcceptanceResultProcessor,
     ResolveForeshadowProcessor,
     ResolveRollbackRequestProcessor,
@@ -41,6 +46,9 @@ from .product_processors import (
     ReviewStoryStateProcessor,
     SaveAcceptanceResultProcessor,
     SaveArtifactProcessor,
+    SaveEntityDocProcessor,
+    SaveProductionDocProcessor,
+    SaveStateSheetProcessor,
     SummarizeProjectStateProcessor,
     UpsertCharacterProfileProcessor,
 )
@@ -83,12 +91,19 @@ def build_runtime(
     query_canon = QueryCanonProcessor(services=services, project_id=project.project_id)
     approve_canon = ApproveCanonProcessor(services=services, project_id=project.project_id)
     save_artifact = SaveArtifactProcessor(services=services, project_id=project.project_id)
+    save_entity_doc = SaveEntityDocProcessor(services=services, project_id=project.project_id)
+    save_state_sheet = SaveStateSheetProcessor(services=services, project_id=project.project_id)
+    save_production_doc = SaveProductionDocProcessor(services=services, project_id=project.project_id)
+    publish_consensus_doc = PublishConsensusDocProcessor(services=services, project_id=project.project_id)
     save_acceptance_result = SaveAcceptanceResultProcessor(services=services, project_id=project.project_id)
     review_acceptance_result = ReviewAcceptanceResultProcessor(services=services, project_id=project.project_id)
     complete_acceptance_item = CompleteAcceptanceItemProcessor(services=services, project_id=project.project_id)
     create_rollback_request = CreateRollbackRequestProcessor(services=services, project_id=project.project_id)
     resolve_rollback_request = ResolveRollbackRequestProcessor(services=services, project_id=project.project_id)
     load_latest_artifact = LoadLatestArtifactProcessor(services=services, project_id=project.project_id)
+    query_content_documents = QueryContentDocumentsProcessor(services=services, project_id=project.project_id)
+    read_content_document = ReadContentDocumentProcessor(services=services, project_id=project.project_id)
+    query_related_content = QueryRelatedContentProcessor(services=services, project_id=project.project_id)
     summarize_project_state = SummarizeProjectStateProcessor(services=services, project_id=project.project_id)
     upsert_character_profile = UpsertCharacterProfileProcessor(services=services, project_id=project.project_id)
     query_character_profiles = QueryCharacterProfilesProcessor(services=services, project_id=project.project_id)
@@ -108,18 +123,35 @@ def build_runtime(
         BuiltinProcessorConfig(kind="query_history"),
         workspace=workspace,
     )
+    list_skills = create_builtin_processor(
+        BuiltinProcessorConfig(kind="list_skills", config={"skill_roots": runtime_skill_roots()}),
+        workspace=workspace,
+    )
+    read_skill = create_builtin_processor(
+        BuiltinProcessorConfig(kind="read_skill", config={"skill_roots": runtime_skill_roots()}),
+        workspace=workspace,
+    )
 
     shared_processors = [
         publish_canon,
         query_canon,
         approve_canon,
+        list_skills,
+        read_skill,
         save_artifact,
+        save_entity_doc,
+        save_state_sheet,
+        save_production_doc,
+        publish_consensus_doc,
         save_acceptance_result,
         review_acceptance_result,
         complete_acceptance_item,
         create_rollback_request,
         resolve_rollback_request,
         load_latest_artifact,
+        query_content_documents,
+        read_content_document,
+        query_related_content,
         summarize_project_state,
         upsert_character_profile,
         query_character_profiles,
@@ -150,8 +182,16 @@ def build_runtime(
         agent.to(sink)
 
     specialist_targets = [
+        read_skill,
+        query_content_documents,
+        read_content_document,
+        query_related_content,
         query_canon,
         load_latest_artifact,
+        save_entity_doc,
+        save_state_sheet,
+        save_production_doc,
+        publish_consensus_doc,
         save_artifact,
         save_acceptance_result,
         summarize_project_state,
@@ -163,6 +203,7 @@ def build_runtime(
         query_history,
     ]
     owner_targets = specialist_targets + [
+        list_skills,
         review_acceptance_result,
         complete_acceptance_item,
         create_rollback_request,
@@ -201,6 +242,9 @@ def build_runtime(
             director_agent.register_call_target(target)
 
     for target in [
+        query_content_documents,
+        read_content_document,
+        query_related_content,
         query_canon,
         load_latest_artifact,
         summarize_project_state,

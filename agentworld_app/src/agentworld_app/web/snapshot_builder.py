@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import re
 
+from agentflow.content_protocol import strip_hidden_trace_blocks
 from agentflow import PacketType, format_chain_trace, get_chain_packets
 
 from ..domain.base_prompt_review import extract_base_prompt_reviews
 from ..domain.models import AgentProfile, ChannelPost, Room
 from ..domain.services import ServiceContainer
 from ..domain.workflow import WorkflowState, room_gate_summary
-from ..runtime.agents import describe_agent_permissions, resolve_agent_prompt
+from ..runtime.agents import default_prompt_pack_refs_for_profile, describe_agent_permissions, resolve_agent_prompt
 from ..runtime.base_prompt_supplements import (
     BASE_PROMPT_SUPPLEMENT_SOURCE_METADATA_KEY,
     BASE_PROMPT_SUPPLEMENT_UPDATED_AT_METADATA_KEY,
@@ -20,6 +21,12 @@ from ..runtime.experience_packs import (
     EXPERIENCE_PACK_UPDATED_AT_METADATA_KEY,
     extract_experience_pack_refs,
     resolve_experience_pack_descriptors,
+)
+from ..runtime.prompt_packs import (
+    PROMPT_PACK_SOURCE_METADATA_KEY,
+    PROMPT_PACK_UPDATED_AT_METADATA_KEY,
+    extract_prompt_pack_refs,
+    resolve_prompt_pack_descriptors,
 )
 from ..domain.experience_pack_review import extract_experience_pack_reviews
 from ..runtime.optimizer_reports import (
@@ -154,6 +161,15 @@ class SnapshotBuilder:
             else None
         )
         payload["base_prompt_reviews"] = extract_base_prompt_reviews(profile.metadata)
+        payload["prompt_packs"] = resolve_prompt_pack_descriptors(
+            [*default_prompt_pack_refs_for_profile(profile), *extract_prompt_pack_refs(profile.metadata)]
+        )
+        prompt_pack_source = profile.metadata.get(PROMPT_PACK_SOURCE_METADATA_KEY)
+        payload["prompt_pack_source"] = str(prompt_pack_source).strip() if isinstance(prompt_pack_source, str) else None
+        prompt_pack_updated_at = profile.metadata.get(PROMPT_PACK_UPDATED_AT_METADATA_KEY)
+        payload["prompt_pack_updated_at"] = (
+            str(prompt_pack_updated_at).strip() if isinstance(prompt_pack_updated_at, str) else None
+        )
         payload["experience_packs"] = resolve_experience_pack_descriptors(extract_experience_pack_refs(profile.metadata))
         experience_pack_source = profile.metadata.get(EXPERIENCE_PACK_SOURCE_METADATA_KEY)
         payload["experience_pack_source"] = (
@@ -280,17 +296,20 @@ class SnapshotBuilder:
         return not (isinstance(target_processor, str) and sender_id.startswith(target_processor))
 
     def _display_content(self, packet) -> str:
+        sender_id = str(packet.sender_id)
         display_override = packet.get_metadata("display_content")
-        if isinstance(display_override, str) and display_override.strip():
+        if sender_id in {"user", "user_proxy_agent"} and isinstance(display_override, str) and display_override.strip():
             if self._is_internal_rollover_text(display_override):
                 return ""
             return display_override.strip()
         content = str(packet.content)
-        if str(packet.sender_id) in {"user", "user_proxy_agent"}:
+        if sender_id in {"user", "user_proxy_agent"}:
             stripped = self._strip_internal_context(content)
             return "" if self._is_internal_rollover_text(stripped) else stripped
         normalized = content.strip()
-        return "" if self._is_internal_rollover_text(normalized) else normalized
+        if self._is_internal_rollover_text(normalized):
+            return ""
+        return strip_hidden_trace_blocks(normalized)
 
     def _strip_tool_trace_lines(self, text: str) -> str:
         lines = text.splitlines()
@@ -331,10 +350,23 @@ class SnapshotBuilder:
     def _activity_detail_payload(self, packet, tool_name: str | None) -> object | None:
         if packet.type == PacketType.CALL and isinstance(packet.content, dict):
             arguments = packet.content.get("arguments")
-            return arguments if arguments is not None else packet.content
+            payload = arguments if arguments is not None else packet.content
+            return self._strip_hidden_trace_from_payload(payload)
         if packet.type in {PacketType.RESPONSE, PacketType.ERROR}:
-            return packet.content
+            return self._strip_hidden_trace_from_payload(packet.content)
         return None
+
+    def _strip_hidden_trace_from_payload(self, value: object) -> object:
+        if isinstance(value, str):
+            return strip_hidden_trace_blocks(value)
+        if isinstance(value, list):
+            return [self._strip_hidden_trace_from_payload(item) for item in value]
+        if isinstance(value, dict):
+            return {
+                str(key): self._strip_hidden_trace_from_payload(item)
+                for key, item in value.items()
+            }
+        return value
 
     def _activity_signal(self, packet, tool_name: str | None) -> str:
         if packet.type == PacketType.ERROR:
@@ -668,7 +700,7 @@ class SnapshotBuilder:
                         items.append(
                             {
                                 "role": "assistant",
-                                "content": rendered_tool_response,
+                                "content": strip_hidden_trace_blocks(rendered_tool_response),
                                 "label": self._sender_label(project_id, requester),
                                 "sender": requester,
                                 "packet_id": packet.id,
@@ -685,7 +717,7 @@ class SnapshotBuilder:
                 raw_response = str(packet.content).strip()
                 if self._is_internal_rollover_text(raw_response):
                     continue
-                display_content = self._strip_tool_trace_lines(raw_response)
+                display_content = self._strip_tool_trace_lines(strip_hidden_trace_blocks(raw_response))
                 if not display_content:
                     continue
                 sender_id = str(packet.sender_id)
@@ -775,7 +807,7 @@ class SnapshotBuilder:
                     }
                     preview_by_sender[sender_id] = item
                     active_sender_ids.append(sender_id)
-                item["content"] += str(packet.content)
+                item["content"] = strip_hidden_trace_blocks(f"{item['content']}{packet.content}")
                 item["updated_at"] = packet.timestamp.isoformat()
                 item["acceptance_item_id"] = packet.get_metadata("acceptance_item_id")
                 continue
@@ -930,6 +962,7 @@ class SnapshotBuilder:
         if project is None:
             raise ValueError(f"Unknown project_id: {project_id}")
 
+        content_payload = self.services.content_network_service.snapshot_payload(project_id)
         canon_entries = [entry.to_dict() for entry in self.services.canon_service.query_entries(project_id=project_id, limit=200)]
         artifacts = [artifact.to_dict() for artifact in self.services.artifact_service.list_project_artifacts(project_id)]
         chapters = [chapter.to_dict() for chapter in self.services.chapter_sequence_service.list_project_chapters(project_id)]
@@ -995,6 +1028,10 @@ class SnapshotBuilder:
             "channel_posts_by_room": channel_posts_by_room,
             "public_materials": public_materials,
             "material_impacts": material_impacts,
+            "content_documents": content_payload["content_documents"],
+            "content_blocks": content_payload["content_blocks"],
+            "content_relations": content_payload["content_relations"],
+            "content_scope_index": content_payload["content_scope_index"],
             "activity": self._activity(runtime, project_id, chain_ids),
             "stream_preview": self._stream_preview(runtime, project_id, chain_id),
             "current_room": current_room,

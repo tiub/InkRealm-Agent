@@ -57,6 +57,7 @@ import {
   updateAgentExperiencePacks,
   updateAcceptanceItem,
 } from "@/lib/api";
+import { describeToolPermission, findAgentToolDetail, resolveAgentToolDetails, summarizeToolSchemaType } from "@/lib/agent-tools";
 import { useConversationController } from "@/hooks/use-conversation-controller";
 import {
   buildRoomRollbackBadge,
@@ -66,6 +67,7 @@ import {
   resolveRollbackSeverityLabel,
   resolveRollbackStatusLabel,
 } from "@/lib/rollback-ui";
+import { filterPersistedStreamPreviewItems } from "@/lib/stream-preview";
 import { artifactDisplayName, formatDate } from "@/lib/story";
 import type {
   AgentExperiencePack,
@@ -116,6 +118,7 @@ import { ScrollArea } from "./ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { Textarea } from "./ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+import { ToolParameterList } from "./ToolParameterList";
 
 interface ChannelDiscussionProps {
   projectId: string;
@@ -372,34 +375,6 @@ const DEFAULT_AGENT_PROFILE_NAV_OPEN: Record<AgentProfileNavGroup, boolean> = {
   writable: true,
 };
 
-const TOOL_DESCRIPTION_MAP: Record<string, string> = {
-  query_canon: "查询项目中的设定条目，适合先核对世界观、规则、人物或历史共识。",
-  load_latest_artifact: "读取某类最新产物，例如大纲、chapter plan、director notes、brief 或草稿。",
-  save_artifact: "保存新的项目产物，例如大纲、章节计划、导演笔记、章节 brief 或正文草稿。",
-  summarize_project_state: "汇总当前项目状态，包括 workflow、章节、角色、伏笔和一致性摘要。",
-  query_character_profiles: "查询角色档案，查看角色定位、状态和摘要。",
-  upsert_character_profile: "新建或更新角色档案，让角色信息随着创作同步维护。",
-  query_foreshadows: "查询已登记的伏笔与悬念，了解当前埋设和回收状态。",
-  resolve_foreshadow: "将某条伏笔标记为已回收或已解决。",
-  review_story_state: "检查当前故事状态和连续性风险，帮助发现结构或设定问题。",
-  query_history: "查看频道或项目内的历史消息和上下文记录。",
-  publish_canon: "把讨论结果登记成设定条目，并进入待确认状态。",
-  approve_canon: "确认设定条目，使其成为项目内已确认共识。",
-  publish_foreshadow: "登记新的伏笔、承诺或悬念线索。",
-  list_project_agents: "查看项目内已有 agent 与协作者，优先复用现成角色。",
-  create_project_agent: "创建新的项目协作者，用于补足当前缺失的专项能力。",
-  ensure_specialist_agent: "根据任务复杂度评估是否需要专项协作者，并在需要时自动补齐。",
-  review_project_agent: "评估某个项目 agent 的表现和适配度。",
-  optimize_project_agent: "根据评估结果优化 agent 的职责或提示词。",
-  invite_agent_to_room: "把现有 agent 邀请进当前频道参与协作。",
-  list_project_rooms: "查看项目内所有频道和房间。",
-  advance_story_stage: "判断当前阶段是否完成，并尝试推进到下一个创作阶段。",
-};
-
-function describeToolPermission(tool: string): string {
-  return TOOL_DESCRIPTION_MAP[tool] ?? `项目内工具：${tool}。用于读取、维护或推进当前项目状态。`;
-}
-
 function describeDelegationPermission(target: string): string {
   if (target === "项目内 specialist 协作者") {
     return "可委托项目内的专项协作者处理细分问题，例如历史、设定、人物或写作执行。";
@@ -609,7 +584,7 @@ function splitThinkingSegments(content: string): Array<{ kind: "text" | "thinkin
 }
 
 function shouldShowActivityInFeed(item: { kind: string; content: string; signal?: string | null }): boolean {
-  return item.kind === "response" || item.kind === "error" || item.kind === "interrupt";
+  return item.kind === "call" || item.kind === "response" || item.kind === "error" || item.kind === "interrupt";
 }
 
 function normalizeStructuredPayload(value: unknown): unknown {
@@ -643,6 +618,65 @@ function stringifyStructuredPayload(value: unknown): string {
   } catch {
     return String(normalized);
   }
+}
+
+function readStructuredString(value: unknown): string | null {
+  if (typeof value === "string" || typeof value === "number") {
+    const normalized = String(value).trim();
+    return normalized || null;
+  }
+  return null;
+}
+
+type EventLocationHint = {
+  label: string;
+  detail: string;
+};
+
+function deriveEventLocationHints(item: ActivityFeedItem, payload: unknown): EventLocationHint[] {
+  const normalizedPayload =
+    payload && typeof payload === "object" && !Array.isArray(payload) ? (payload as Record<string, unknown>) : null;
+  const hints: EventLocationHint[] = [];
+  const acceptanceItemId =
+    readStructuredString(normalizedPayload?.item_id) ??
+    readStructuredString(normalizedPayload?.acceptance_item_id) ??
+    item.acceptanceItemId ??
+    null;
+  const resultId =
+    readStructuredString(normalizedPayload?.result_id) ?? readStructuredString(normalizedPayload?.latest_result_id);
+  const canonId =
+    readStructuredString(normalizedPayload?.linked_canon_id) ?? readStructuredString(normalizedPayload?.canon_id);
+  const artifactId =
+    readStructuredString(normalizedPayload?.linked_artifact_id) ?? readStructuredString(normalizedPayload?.artifact_id);
+  const activeRoomStage = readStructuredString(normalizedPayload?.active_room_stage);
+
+  if (acceptanceItemId || resultId) {
+    hints.push({
+      label: "讨论项",
+      detail: `可在右侧“讨论项 / 验收项”查看${acceptanceItemId ? `，讨论项 ID：${acceptanceItemId}` : ""}${
+        resultId ? `，结果 ID：${resultId}` : ""
+      }。`,
+    });
+  }
+  if (canonId) {
+    hints.push({
+      label: "设定资料",
+      detail: `可在右侧“设定资料”查看，设定 ID：${canonId}。`,
+    });
+  }
+  if (artifactId) {
+    hints.push({
+      label: "产物",
+      detail: `可在右侧“产物”查看，产物 ID：${artifactId}。`,
+    });
+  }
+  if (activeRoomStage) {
+    hints.push({
+      label: "频道焦点",
+      detail: `流程焦点已切到 ${activeRoomStage}，可在左侧频道列表进入对应频道。`,
+    });
+  }
+  return hints;
 }
 
 function formatStructuredValueInline(value: unknown): string {
@@ -751,6 +785,7 @@ function resolveAgentPermissions(agent: AgentProfile | null): AgentPermissionPro
     ...FALLBACK_AGENT_PERMISSIONS,
     ...agent.permissions,
     tool_permissions: agent.permissions.tool_permissions ?? [],
+    tool_details: agent.permissions.tool_details ?? [],
     delegation_permissions: agent.permissions.delegation_permissions ?? [],
     readable_resources: (agent.permissions.readable_resources ?? []).map((resource, index) =>
       normalizePermissionResource(resource, index, "readable")
@@ -1455,6 +1490,7 @@ function EventCard({
 }) {
   const headline = compactEventHeadline(item.label, item.kind, item.content);
   const payload = normalizeStructuredPayload(item.structuredContent);
+  const locationHints = deriveEventLocationHints(item, payload);
   const hasPayload =
     payload != null &&
     (!(typeof payload === "string") || payload.trim().length > 0) &&
@@ -1462,7 +1498,7 @@ function EventCard({
     (!(payload && typeof payload === "object" && !Array.isArray(payload)) ||
       Object.keys(payload as Record<string, unknown>).length > 0);
   const fallbackText = item.content.trim() && item.content.trim() !== headline ? item.content.trim() : "";
-  const canExpand = (hasPayload || Boolean(fallbackText)) && !ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
+  const canExpand = (hasPayload || Boolean(fallbackText) || locationHints.length > 0) && !ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
   const Icon = resolveEventIcon(item);
   const compactMode = compact || item.signal === "low" || LOW_SIGNAL_EVENT_KINDS.has(item.kind);
 
@@ -1510,6 +1546,16 @@ function EventCard({
           </div>
           {expanded ? (
             <div className="mt-3 space-y-3">
+              {locationHints.length ? (
+                <div className="space-y-2">
+                  {locationHints.map((hint) => (
+                    <div key={`${hint.label}-${hint.detail}`} className="rounded-2xl border border-primary/15 bg-primary/5 px-3 py-2.5">
+                      <div className="text-[11px] font-medium uppercase tracking-[0.16em] text-primary/70">{hint.label}</div>
+                      <div className="mt-1 text-xs leading-6 text-foreground">{hint.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               {hasPayload ? <StructuredPayloadView value={payload} /> : null}
               {fallbackText ? (
                 <div className="rounded-2xl border border-dashed border-border bg-background/70 px-3 py-2.5 text-xs leading-6 text-muted-foreground">
@@ -2078,40 +2124,15 @@ const ChannelDiscussion = ({
     }
     return packetIds;
   }, [activeConversation]);
-  const latestAssistantMessageBySender = useMemo(() => {
-    const latestBySender: Record<string, string> = {};
-    for (const item of activeConversation) {
-      if (item.role !== "assistant") {
-        continue;
-      }
-      const senderId = item.sender?.trim();
-      if (!senderId) {
-        continue;
-      }
-      if (!latestBySender[senderId] || latestBySender[senderId] < item.timestamp) {
-        latestBySender[senderId] = item.timestamp;
-      }
-    }
-    return latestBySender;
-  }, [activeConversation]);
   const activeStreamPreview = useMemo(
-    () =>
-      (streamPreview?.stream_preview ?? incomingSnapshot.stream_preview)
-        .map((item) => ({
-          ...item,
-          content: buildStableStreamingContent(sanitizeStreamPreviewContent(item.content)),
-        }))
-        .filter((item) => {
-          if (!(item.content.trim() || item.label.trim())) {
-            return false;
-          }
-          const latestAssistantTimestamp = latestAssistantMessageBySender[item.sender];
-          if (!item.updated_at || !latestAssistantTimestamp) {
-            return true;
-          }
-          return latestAssistantTimestamp < item.updated_at;
-        }),
-    [incomingSnapshot.stream_preview, latestAssistantMessageBySender, streamPreview?.stream_preview]
+    () => {
+      const normalizedItems = (streamPreview?.stream_preview ?? incomingSnapshot.stream_preview).map((item) => ({
+        ...item,
+        content: buildStableStreamingContent(sanitizeStreamPreviewContent(item.content)),
+      }));
+      return filterPersistedStreamPreviewItems(normalizedItems, activeConversation);
+    },
+    [activeConversation, incomingSnapshot.stream_preview, streamPreview?.stream_preview]
   );
   const pendingStreamLabel = currentRoom?.owner_agent_label ?? "频道主";
 
@@ -2335,7 +2356,16 @@ const ChannelDiscussion = ({
     [acceptanceItemsByRoom, acceptanceSummaryByRoom, snapshot.rooms]
   );
   const selectedAgentPermissions = selectedAgent ? resolveAgentPermissions(selectedAgent) : FALLBACK_AGENT_PERMISSIONS;
-  const selectedToolPermissions = selectedAgentPermissions.tool_permissions ?? EMPTY_PERMISSION_ITEMS;
+  const selectedToolDetails = useMemo(
+    () => resolveAgentToolDetails(selectedAgentPermissions),
+    [selectedAgentPermissions]
+  );
+  const selectedToolPermissions = useMemo(
+    () => selectedToolDetails.map((detail) => detail.name),
+    [selectedToolDetails]
+  );
+  const selectedToolDetail =
+    agentProfileDetailView.kind === "tool" ? findAgentToolDetail(selectedToolDetails, agentProfileDetailView.id) : null;
   const selectedDelegationPermissions = selectedAgentPermissions.delegation_permissions ?? EMPTY_PERMISSION_ITEMS;
   const selectedReadableResources = selectedAgentPermissions.readable_resources ?? EMPTY_PERMISSION_RESOURCES;
   const selectedWritableResources = selectedAgentPermissions.writable_resources ?? EMPTY_PERMISSION_RESOURCES;
@@ -2543,7 +2573,7 @@ const ChannelDiscussion = ({
     if (!agentProfileOpen || !selectedAgent) {
       return;
     }
-    if (agentProfileDetailView.kind === "tool" && !selectedToolPermissions.includes(agentProfileDetailView.id)) {
+    if (agentProfileDetailView.kind === "tool" && !selectedToolDetail) {
       setAgentProfileDetailView({ kind: "section", id: "tools" });
       return;
     }
@@ -2567,7 +2597,7 @@ const ChannelDiscussion = ({
     selectedAgent,
     selectedDelegationPermissions,
     selectedReadableResource,
-    selectedToolPermissions,
+    selectedToolDetail,
     selectedWritableResource,
   ]);
 
@@ -2690,6 +2720,7 @@ const ChannelDiscussion = ({
       left.timestamp.localeCompare(right.timestamp)
     );
 
+    const shouldShowPendingStreamPlaceholder = isSending && streamPreview === null && activeStreamPreview.length === 0;
     const streamItems: FeedItem[] = activeStreamPreview.length
       ? activeStreamPreview.map((item, index) => ({
           id: `stream-${item.sender}-${index}`,
@@ -2697,7 +2728,7 @@ const ChannelDiscussion = ({
           label: item.label,
           content: item.content,
         }))
-      : isSending
+      : shouldShowPendingStreamPlaceholder
         ? [
             {
               id: `stream-pending-${roomStage}`,
@@ -2709,7 +2740,7 @@ const ChannelDiscussion = ({
         : [];
 
     return [...merged, ...streamItems];
-  }, [activeActivity, activeConversation, activeStreamPreview, isSending, pendingStreamLabel, roomStage]);
+  }, [activeActivity, activeConversation, activeStreamPreview, isSending, pendingStreamLabel, roomStage, streamPreview]);
   const conversationScrollSignature = useMemo(() => {
     const lastFeedItem = feed[feed.length - 1];
     const lastAutoRunStep = roomAutoRunSteps[roomAutoRunSteps.length - 1];
@@ -2861,7 +2892,7 @@ const ChannelDiscussion = ({
     if (!nextMessage || !currentRoom) {
       return;
     }
-    const resolvedAcceptanceItemId = acceptanceItemId ?? null;
+    const resolvedAcceptanceItemId = acceptanceItemId === undefined ? activeComposerAcceptanceItemId : acceptanceItemId;
     const restoreDraftOnError = !customMessage;
     if (restoreDraftOnError) {
       setComposerCursor(0);
@@ -4321,21 +4352,31 @@ const ChannelDiscussion = ({
                 <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">
                   可用工具 {selectedToolPermissions.length} 项
                 </div>
-                <div className="mt-1 text-sm text-muted-foreground">从左侧选择具体工具，右侧查看它的用途与说明。</div>
+                <div className="mt-1 text-sm text-muted-foreground">从左侧选择具体工具，右侧查看它的用途、参数和必填项。</div>
               </div>
               <div className="grid gap-3 lg:grid-cols-2">
-                {selectedToolPermissions.length ? (
-                  selectedToolPermissions.map((tool) => (
+                {selectedToolDetails.length ? (
+                  selectedToolDetails.map((tool) => {
+                    const parameterCount = Object.keys(tool.parameters.properties ?? {}).length;
+                    const requiredCount = tool.parameters.required?.length ?? 0;
+                    return (
                     <button
-                      key={tool}
+                      key={tool.name}
                       type="button"
-                      onClick={() => setAgentProfileDetailView({ kind: "tool", id: tool })}
+                      onClick={() => setAgentProfileDetailView({ kind: "tool", id: tool.name })}
                       className="rounded-[20px] border border-border bg-white p-4 text-left shadow-sm transition hover:border-foreground/25 hover:bg-accent/10"
                     >
-                      <div className="text-sm font-semibold text-foreground">{tool}</div>
-                      <div className="mt-2 text-sm leading-6 text-muted-foreground">{describeToolPermission(tool)}</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-semibold text-foreground">{tool.name}</div>
+                        <Badge variant="outline">{parameterCount} 个参数</Badge>
+                        <Badge variant="outline">{requiredCount} 个必填</Badge>
+                      </div>
+                      <div className="mt-2 text-sm leading-6 text-muted-foreground">
+                        {tool.description || describeToolPermission(tool.name)}
+                      </div>
                     </button>
-                  ))
+                    );
+                  })
                 ) : (
                   <div className="text-sm text-muted-foreground">当前没有记录工具权限。</div>
                 )}
@@ -4472,16 +4513,35 @@ const ChannelDiscussion = ({
       }
     }
 
-    if (agentProfileDetailView.kind === "tool") {
+    if (agentProfileDetailView.kind === "tool" && selectedToolDetail) {
+      const parameterCount = Object.keys(selectedToolDetail.parameters.properties ?? {}).length;
+      const requiredCount = (selectedToolDetail.parameters.required ?? []).length;
+      const enumParameterCount = Object.values(selectedToolDetail.parameters.properties ?? {}).filter(
+        (schema) => Array.isArray(schema.enum) && schema.enum.length > 0
+      ).length;
       return (
         <div className="space-y-4">
           <div>
             <div className="text-xs uppercase tracking-[0.12em] text-muted-foreground">工具详情</div>
-            <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{agentProfileDetailView.id}</div>
-            <div className="mt-1 text-sm text-muted-foreground">这是该智能体具备的一项具体工具能力。</div>
+            <div className="mt-2 text-2xl font-semibold tracking-tight text-foreground">{selectedToolDetail.name}</div>
+            <div className="mt-1 text-sm text-muted-foreground">这里展示该工具的用途、参数结构和调用约束。</div>
           </div>
           <div className="rounded-[24px] border border-border bg-white p-5 shadow-sm">
-            <div className="text-sm leading-7 text-foreground">{describeToolPermission(agentProfileDetailView.id)}</div>
+            <div className="space-y-4">
+              <div className="text-sm leading-7 text-foreground">
+                {selectedToolDetail.description || describeToolPermission(selectedToolDetail.name)}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="outline">参数容器 {summarizeToolSchemaType(selectedToolDetail.parameters)}</Badge>
+                <Badge variant="outline">参数 {parameterCount} 项</Badge>
+                <Badge variant="outline">必填 {requiredCount} 项</Badge>
+                {enumParameterCount ? <Badge variant="outline">可选分类 {enumParameterCount} 项</Badge> : null}
+              </div>
+            </div>
+          </div>
+          <div className="rounded-[24px] border border-border bg-white p-5 shadow-sm">
+            <div className="text-xs font-semibold tracking-[0.12em] text-muted-foreground">参数列表</div>
+            <ToolParameterList toolName={selectedToolDetail.name} parameters={selectedToolDetail.parameters} />
           </div>
         </div>
       );

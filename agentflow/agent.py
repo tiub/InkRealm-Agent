@@ -6,6 +6,7 @@ import copy
 import json
 
 from ._execution import ProcessorExecutors
+from .content_protocol import strip_hidden_trace_blocks
 from .processor import Processor, PostProcessFunc
 from .packet import InfoPacket, PacketType
 from .id_generator import IDGenerator
@@ -15,6 +16,7 @@ from .plugins.memory_plugin import MemoryPlugin
 from .plugins.allmodel_plugin import AllModelPlugin
 from .plugins.context_rollover_plugin import ContextRolloverPlugin
 from .plugins.reasoning_filter_plugin import ReasoningFilterPlugin
+from .plugins.skill_plugin import SkillPlugin
 from .specs import AgentSpec, BuiltinProcessorConfig, LLMConfig, PluginConfig, build_llm_from_config
 
 
@@ -301,6 +303,11 @@ class Agent(Processor):
         if self.system_prompt and self.system_prompt.strip():
             messages.append(ChatMessage(role=MessageRole.SYSTEM, content=self.system_prompt))
 
+        for plugin in self.get_plugins():
+            system_message = plugin.build_system_message(packet)
+            if isinstance(system_message, str) and system_message.strip():
+                messages.append(ChatMessage(role=MessageRole.SYSTEM, content=system_message.strip()))
+
         for history_packet in self._get_chain_packets_for_messages(packet):
             message = self._packet_to_message(history_packet)
             if self._should_include_message(message):
@@ -373,39 +380,54 @@ class Agent(Processor):
 
         if packet.type == PacketType.CALL:
             if self._is_call_packet_for_current_agent(packet):
-                return ChatMessage(
-                    role=MessageRole.USER,
-                    content=self._format_incoming_agent_call_message(packet),
+                return self._sanitize_message_content(
+                    packet,
+                    ChatMessage(
+                        role=MessageRole.USER,
+                        content=self._format_incoming_agent_call_message(packet),
+                    ),
                 )
-            return ChatMessage(
-                role=MessageRole.ASSISTANT,
-                content=self._format_tool_call_message(packet),
+            return self._sanitize_message_content(
+                packet,
+                ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content=self._format_tool_call_message(packet),
+                ),
             )
 
         if packet.type == PacketType.RESPONSE:
-            return ChatMessage(
-                role=MessageRole.USER,
-                content=self._format_tool_response_message(packet),
+            return self._sanitize_message_content(
+                packet,
+                ChatMessage(
+                    role=MessageRole.USER,
+                    content=self._format_tool_response_message(packet),
+                ),
             )
 
         if packet.type == PacketType.ERROR:
-            return ChatMessage(
-                role=MessageRole.USER,
-                content=self._format_error_message(packet),
+            return self._sanitize_message_content(
+                packet,
+                ChatMessage(
+                    role=MessageRole.USER,
+                    content=self._format_error_message(packet),
+                ),
             )
 
         if packet.type == PacketType.INTERRUPT:
             return None
 
         if self._is_all_result_packet(packet):
-            return ChatMessage(
-                role=MessageRole.USER,
-                content=self._format_all_results_message(packet),
+            return self._sanitize_message_content(
+                packet,
+                ChatMessage(
+                    role=MessageRole.USER,
+                    content=self._format_all_results_message(packet),
+                ),
             )
 
         role = MessageRole.ASSISTANT if packet.sender_id == self.sender_id else MessageRole.USER
         rendered = self._apply_history_filters(packet, self._stringify_content(packet.content))
-        return ChatMessage(role=role, content=rendered)
+        return self._sanitize_message_content(packet, ChatMessage(role=role, content=rendered))
 
     def _apply_history_filters(self, packet: InfoPacket, rendered_text: str) -> str:
         filtered = rendered_text
@@ -413,10 +435,25 @@ class Agent(Processor):
             filtered = plugin.sanitize_packet_content(packet, filtered)
         return filtered
 
+    def _sanitize_message_content(self, packet: InfoPacket, message: ChatMessage) -> ChatMessage:
+        content = message.content if isinstance(message.content, str) else str(message.content)
+        if packet.sender_id != "user":
+            content = strip_hidden_trace_blocks(content)
+        return ChatMessage(role=message.role, content=content)
+
+    def _sanitize_hidden_trace_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return strip_hidden_trace_blocks(value)
+        if isinstance(value, list):
+            return [self._sanitize_hidden_trace_value(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self._sanitize_hidden_trace_value(item) for key, item in value.items()}
+        return value
+
     def _format_tool_call_message(self, packet: InfoPacket) -> str:
         content = packet.content if isinstance(packet.content, dict) else {}
         tool_name = content.get("tool_name") or packet.get_metadata("tool_name") or "unknown_tool"
-        arguments = content.get("arguments", {})
+        arguments = self._sanitize_hidden_trace_value(content.get("arguments", {}))
         return f"[Tool Call] {tool_name} arguments={self._stringify_content(arguments)}"
 
     def _is_call_packet_for_current_agent(self, packet: InfoPacket) -> bool:
@@ -429,22 +466,22 @@ class Agent(Processor):
 
     def _format_incoming_agent_call_message(self, packet: InfoPacket) -> str:
         content = packet.content if isinstance(packet.content, dict) else {}
-        arguments = content.get("arguments")
+        arguments = self._sanitize_hidden_trace_value(content.get("arguments"))
 
         if isinstance(arguments, dict):
             if set(arguments.keys()) == {"request"} and isinstance(arguments["request"], str):
                 return arguments["request"]
             return self._stringify_content(arguments)
 
-        return self._stringify_content(content)
+        return self._stringify_content(self._sanitize_hidden_trace_value(content))
 
     def _format_tool_response_message(self, packet: InfoPacket) -> str:
         tool_name = packet.get_metadata("tool_name") or "unknown_tool"
-        return f"[Tool Result] {tool_name} result={self._stringify_content(packet.content)}"
+        return f"[Tool Result] {tool_name} result={self._stringify_content(self._sanitize_hidden_trace_value(packet.content))}"
 
     def _format_error_message(self, packet: InfoPacket) -> str:
         tool_name = packet.get_metadata("tool_name") or "unknown_tool"
-        return f"[Tool Error] {tool_name} error={self._stringify_content(packet.content)}"
+        return f"[Tool Error] {tool_name} error={self._stringify_content(self._sanitize_hidden_trace_value(packet.content))}"
 
     def _is_all_result_packet(self, packet: InfoPacket) -> bool:
         return (
@@ -463,8 +500,8 @@ class Agent(Processor):
 
         for index, result in enumerate(results, start=1):
             tool_name = result.get("tool_name") or f"tool_{index}"
-            arguments = self._stringify_content(result.get("arguments"))
-            value = self._stringify_content(result.get("result"))
+            arguments = self._stringify_content(self._sanitize_hidden_trace_value(result.get("arguments")))
+            value = self._stringify_content(self._sanitize_hidden_trace_value(result.get("result")))
             status = result.get("status", "success")
             lines.append(f"{index}. {tool_name} status={status} arguments={arguments} result={value}")
 
@@ -561,6 +598,19 @@ class Agent(Processor):
                         },
                     )
                 )
+            elif isinstance(plugin, SkillPlugin):
+                plugin_specs.append(
+                    PluginConfig(
+                        kind="skill",
+                        config={
+                            "skill_roots": list(plugin.skill_roots),
+                            "skill_names": list(plugin.skill_names),
+                            "auto_select": plugin.auto_select,
+                            "max_skills": plugin.max_skills,
+                            "max_skill_chars": plugin.max_skill_chars,
+                        },
+                    )
+                )
 
         normalized_builtin_tools = []
         source_builtin_tools = builtin_tools
@@ -640,6 +690,16 @@ class Agent(Processor):
                     ReasoningFilterPlugin(
                         reasoning_markers=normalized_markers,
                         preserve_final_answer=plugin_config.config.get("preserve_final_answer", True),
+                    )
+                )
+            elif plugin_config.kind == "skill":
+                agent.add_plugin(
+                    SkillPlugin(
+                        skill_roots=plugin_config.config.get("skill_roots"),
+                        skill_names=plugin_config.config.get("skill_names"),
+                        auto_select=plugin_config.config.get("auto_select", True),
+                        max_skills=plugin_config.config.get("max_skills", 3),
+                        max_skill_chars=plugin_config.config.get("max_skill_chars", 12000),
                     )
                 )
 

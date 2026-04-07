@@ -2556,6 +2556,78 @@ def test_chat_stream_emits_job_update_and_complete_events(tmp_path: Path):
         assert complete_payload["snapshot"]["stream_preview"] == []
 
 
+def test_chat_stream_direct_mention_to_specialist_completes_with_real_reply(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "trad_xuanhuan_strategist_agent",
+                "label": "Trad Strategist",
+                "description": "traditional strategist",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+        assert invited.json()["invited"] is True
+
+        events: list[tuple[str, dict]] = []
+        current_event = "message"
+
+        with client.stream(
+            "POST",
+            f"/api/projects/{project_id}/chat-stream",
+            json={
+                "message": "@trad_xuanhuan_strategist_agent please answer directly",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        ) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+
+            for raw_line in response.iter_lines():
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+                if line.startswith("event:"):
+                    current_event = line.split(":", 1)[1].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+
+                payload = json.loads(line.split(":", 1)[1].strip())
+                events.append((current_event, payload))
+                if current_event in {"complete", "error"}:
+                    break
+
+        event_names = [name for name, _ in events]
+        assert "job" in event_names
+        assert "update" in event_names
+        assert "complete" in event_names
+
+        complete_payload = next(payload for name, payload in events if name == "complete")
+        assistant_messages = [
+            item for item in complete_payload["snapshot"]["conversation"] if item["role"] == "assistant"
+        ]
+        assert len(assistant_messages) == 1
+        assert assistant_messages[0]["sender"].startswith("trad_xuanhuan_strategist_agent")
+        assert assistant_messages[0]["content"].startswith("[trad_xuanhuan_strategist_agent]")
+        assert complete_payload["snapshot"]["stream_preview"] == []
+
+
 def test_chat_regenerate_stream_emits_complete_event(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -2983,6 +3055,54 @@ def test_chat_can_route_mid_sentence_mentions_to_room_member_and_preserve_user_m
             if item["role"] == "user"
         ]
         assert original_message in user_messages
+
+
+def test_chat_direct_mention_to_specialist_uses_actual_reply_content(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        created_agent = client.post(
+            f"/api/projects/{project_id}/agents",
+            json={
+                "name": "trad_xuanhuan_strategist_agent",
+                "label": "Trad Strategist",
+                "description": "traditional strategist",
+                "kind": "specialist",
+            },
+        )
+        assert created_agent.status_code == 200
+        agent_id = created_agent.json()["agent"]["agent_id"]
+
+        invited = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/invite",
+            json={"agent_id": agent_id},
+        )
+        assert invited.status_code == 200
+        assert invited.json()["invited"] is True
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "@trad_xuanhuan_strategist_agent please answer directly",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assistant_messages = [item for item in payload["snapshot"]["conversation"] if item["role"] == "assistant"]
+        assert len(assistant_messages) == 1
+        assert assistant_messages[0]["sender"].startswith("trad_xuanhuan_strategist_agent")
+        assert assistant_messages[0]["content"] == payload["reply"]
+        assert assistant_messages[0]["content"].startswith("[trad_xuanhuan_strategist_agent]")
+        assert payload["snapshot"]["current_room"]["latest_activity_preview"].startswith(
+            "[trad_xuanhuan_strategist_agent]"
+        )
 
 
 def test_chat_with_unmatched_mentions_still_routes_to_owner_and_preserves_user_message(tmp_path: Path):
@@ -3712,6 +3832,108 @@ def test_snapshot_conversation_includes_non_outline_artifact_content(tmp_path: P
         assert "Set up the duel, reveal the hidden debt, and end on the broken gate clue." in conversation_text
 
 
+def test_snapshot_conversation_keeps_refs_but_hides_trace_blocks(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-source-refs-visible"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        packet = InfoPacket(
+            id="assistant-source-refs-visible",
+            sender_id="world_spirit_agent_runtimeid",
+            parent_id=None,
+            chain_id=chain_id,
+            content=(
+                "这是频道总结。"
+                "\n\n[[REFS]]\n"
+                "- skill:novel_channel_workflow/stage_outputs#world_packet\n"
+                "- prompt_pack:tool_memory/owner_workflow_tools#handoff_gate\n"
+                "[[/REFS]]\n\n"
+                "[[TRACE]]\n"
+                "- internal:tool_memory/read_skill_before_handoff\n"
+                "[[/TRACE]]"
+            ),
+            type=PacketType.NORMAL,
+            timestamp=datetime.now(),
+        )
+        session.runtime.workspace.info_manager.save(packet)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+
+        assert "这是频道总结。" in conversation_text
+        assert "[[REFS]]" in conversation_text
+        assert "novel_channel_workflow/stage_outputs#world_packet" in conversation_text
+        assert "tool_memory/owner_workflow_tools#handoff_gate" in conversation_text
+        assert "[[TRACE]]" not in conversation_text
+        assert "read_skill_before_handoff" not in conversation_text
+
+
+def test_snapshot_stream_preview_hides_trace_blocks(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-stream-source-refs-visible"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        session.runtime.sink.packets.append(
+            InfoPacket(
+                id="stream-source-refs-visible",
+                sender_id="world_spirit_agent_runtimeid",
+                parent_id=None,
+                chain_id=chain_id,
+                content="正在整理阶段总结。\n\n[[TRACE]]\n- internal:tool_memory/tmp_hint",
+                type=PacketType.STREAM,
+                timestamp=datetime.now(),
+            )
+        )
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+
+        assert latest_snapshot["stream_preview"]
+        assert latest_snapshot["stream_preview"][0]["sender"] == "world_spirit_agent_runtimeid"
+        assert "正在整理阶段总结。" in latest_snapshot["stream_preview"][0]["content"]
+        assert "[[TRACE]]" not in latest_snapshot["stream_preview"][0]["content"]
+        assert "tmp_hint" not in latest_snapshot["stream_preview"][0]["content"]
+
+
 def test_snapshot_conversation_includes_stage_tool_results(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -4016,6 +4238,58 @@ def test_snapshot_agent_permissions_are_structured_and_stage_specific(tmp_path: 
         assert any(resource["detail_key"] == "canon_entries" for resource in stage1_permissions["readable_resources"])
         assert any(resource["detail_key"] == "artifacts" for resource in stage1_permissions["writable_resources"])
         assert "approve_canon" in stage1_permissions["tool_permissions"]
+        assert "list_skills" in stage1_permissions["tool_permissions"]
+        assert "read_skill" in stage1_permissions["tool_permissions"]
+        assert isinstance(stage1_permissions["tool_details"], list)
+        assert [detail["name"] for detail in stage1_permissions["tool_details"]] == stage1_permissions["tool_permissions"]
+        publish_canon_detail = next(
+            detail for detail in stage1_permissions["tool_details"] if detail["name"] == "publish_canon"
+        )
+        assert publish_canon_detail["description"]
+        assert publish_canon_detail["parameters"]["type"] == "object"
+        assert {"category", "title", "content"} <= set(publish_canon_detail["parameters"]["properties"])
+        assert publish_canon_detail["parameters"]["properties"]["category"]["enum"] == [
+            "world",
+            "rule",
+            "faction",
+            "character",
+            "location",
+            "history",
+            "artifact",
+            "theme",
+            "other",
+        ]
+        query_canon_detail = next(detail for detail in stage1_permissions["tool_details"] if detail["name"] == "query_canon")
+        assert query_canon_detail["parameters"]["properties"]["status"]["enum"] == ["proposed", "approved"]
+        assert query_canon_detail["parameters"]["properties"]["category"]["enum"] == [
+            "world",
+            "rule",
+            "faction",
+            "character",
+            "location",
+            "history",
+            "artifact",
+            "theme",
+            "other",
+        ]
+        save_artifact_detail = next(detail for detail in stage1_permissions["tool_details"] if detail["name"] == "save_artifact")
+        assert save_artifact_detail["parameters"]["properties"]["kind"]["enum"] == [
+            "outline",
+            "chapter_plan",
+            "director_notes",
+            "chapter_brief",
+            "chapter_script",
+            "chapter_draft",
+        ]
+        assert save_artifact_detail["parameters"]["properties"]["room_stage"]["enum"] == [
+            "stage1_world",
+            "stage2_outline",
+            "stage3_director",
+        ]
+        read_skill_detail = next(detail for detail in stage1_permissions["tool_details"] if detail["name"] == "read_skill")
+        assert "novel_channel_workflow" in read_skill_detail["description"]
+        assert "script_to_novel_conversion" in read_skill_detail["description"]
+        assert "skill_name/filename" in read_skill_detail["parameters"]["properties"]["name"]["description"]
         assert stage1_permissions["permission_note"]
 
         activated = client.post(
@@ -4030,6 +4304,7 @@ def test_snapshot_agent_permissions_are_structured_and_stage_specific(tmp_path: 
         assert stage2_owner["name"] == "outline_agent"
         assert "approve_canon" not in stage2_permissions["tool_permissions"]
         assert "publish_canon" in stage2_permissions["tool_permissions"]
+        assert [detail["name"] for detail in stage2_permissions["tool_details"]] == stage2_permissions["tool_permissions"]
         assert stage1_permissions["tool_permissions"] != stage2_permissions["tool_permissions"]
 
 
@@ -4045,11 +4320,14 @@ def test_snapshot_owner_prompt_and_permissions_are_stage_specific(tmp_path: Path
         assert stage1_prompt
         assert stage1_prompt == stage1_prompt.strip()
         assert "approve_canon" in stage1_prompt
+        assert "[Prompt Packs]" in stage1_prompt
+        assert "Source Refs Protocol" in stage1_prompt
         assert "{owner_coordination_guide}" not in stage1_prompt
         assert "{owner_staffing_guide}" not in stage1_prompt
         assert "{{" not in stage1_prompt
         assert "}}" not in stage1_prompt
         assert stage1_owner["permissions"]["tool_permissions"] == owner_tool_permissions_for(stage1_owner["name"])
+        assert any(item["name"] == "source_refs_protocol" for item in stage1_owner["prompt_packs"])
 
         activated = client.post(
             f"/api/projects/{project_id}/activate-room",

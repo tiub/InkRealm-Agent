@@ -13,6 +13,7 @@ from .channel_post_services import (
     ChannelPostService,
 )
 from .agent_services import AgentEvaluationService, AgentRegistryService
+from .content_network_services import ContentNetworkService
 from .content_services import (
     ArtifactService,
     CanonService,
@@ -46,6 +47,7 @@ __all__ = [
     "ChannelPostService",
     "CharacterRegistryService",
     "ChapterSequenceService",
+    "ContentNetworkService",
     "ForeshadowService",
     "MATERIAL_IMPACT_ACTIONS",
     "MATERIAL_IMPACT_TARGET_TYPES",

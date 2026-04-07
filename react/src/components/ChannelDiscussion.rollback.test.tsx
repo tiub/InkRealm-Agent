@@ -258,6 +258,7 @@ function createSnapshot(options?: {
   roomMembers?: RoomMember[];
   canonEntries?: ProjectSnapshot["canon_entries"];
   artifacts?: ProjectSnapshot["artifacts"];
+  activity?: ProjectSnapshot["activity"];
   ownerLabel?: string;
 }): ProjectSnapshot {
   const ownerLabel = options?.ownerLabel ?? OWNER_LABEL;
@@ -270,6 +271,7 @@ function createSnapshot(options?: {
   const roomMembers = options?.roomMembers ?? [createAgentMember({ label: ownerLabel })];
   const canonEntries = options?.canonEntries ?? [];
   const artifacts = options?.artifacts ?? [];
+  const activity = options?.activity ?? [];
   const rollbackSummary =
     options?.rollbackSummary ??
     ({
@@ -386,7 +388,7 @@ function createSnapshot(options?: {
     },
     rollback_requests: rollbackRequests,
     rollback_summary: rollbackSummary,
-    activity: [],
+    activity,
     stream_preview: [],
     current_room: rooms.find((room) => room.stage === currentRoomStage) ?? rooms[0],
     rooms,
@@ -629,6 +631,53 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(composer.value).toBe("");
   });
 
+  it("binds the current acceptance item when sending from the room composer", async () => {
+    const user = userEvent.setup();
+    const nextSnapshot = createSnapshot();
+
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({
+        project_id: "project-1",
+        chain_id: "chain-stage3",
+        message: "",
+        status: "completed",
+        error: null,
+        created_at: "2026-04-02T10:00:00Z",
+        updated_at: "2026-04-02T10:01:00Z",
+        result: null,
+        snapshot: nextSnapshot,
+      } as never);
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.type(screen.getByRole("textbox"), "继续推进当前讨论项");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    await waitFor(() => {
+      expect(streamChat).toHaveBeenCalledWith(
+        "project-1",
+        expect.objectContaining({
+          message: "继续推进当前讨论项",
+          chain_id: "chain-stage3",
+          room_stage: "stage3_director",
+          acceptance_item_id: "acc-source",
+        }),
+        expect.any(Object)
+      );
+    });
+  });
+
   it("uses responsive pane heights so the composer is not covered by the sidebar below xl", () => {
     const { container } = render(
       <ChannelDiscussion
@@ -666,6 +715,92 @@ describe("ChannelDiscussion rollback interactions", () => {
     }
   });
 
+  it("shows tool call events in the main room feed", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          activity: [
+            {
+              id: "activity-call-1",
+              packet_id: "packet-call-1",
+              chain_id: "chain-stage3",
+              acceptance_item_id: null,
+              kind: "call",
+              label: OWNER_LABEL,
+              content: "save_artifact: Chapter 1 Brief",
+              tool_name: "save_artifact",
+              signal: "info",
+              structured_content: {
+                kind: "chapter_brief",
+                title: "Chapter 1 Brief",
+                chapter_number: 1,
+              },
+              timestamp: "2026-04-02T10:00:00Z",
+            },
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    expect(screen.getAllByText(/save_artifact/i).length).toBeGreaterThan(0);
+
+    await user.click(screen.getByRole("button", { name: "展开" }));
+
+    expect(screen.getByText("kind")).toBeTruthy();
+    expect(screen.getByText("chapter_brief")).toBeTruthy();
+    expect(screen.getByText("title")).toBeTruthy();
+    expect(screen.getByText("Chapter 1 Brief")).toBeTruthy();
+  });
+
+  it("shows where a tool result was written after expanding the event card", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          activity: [
+            {
+              id: "activity-response-1",
+              packet_id: "packet-response-1",
+              chain_id: "chain-stage3",
+              acceptance_item_id: "acc-source",
+              kind: "response",
+              label: OWNER_LABEL,
+              content: "save_acceptance_result completed",
+              tool_name: "save_acceptance_result",
+              signal: "tool",
+              structured_content: {
+                item_id: "acc-source",
+                result_id: "result-1",
+                linked_artifact_id: "artifact-1",
+              },
+              timestamp: "2026-04-02T10:00:00Z",
+            },
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "展开" }));
+
+    expect(screen.getByText("讨论项")).toBeTruthy();
+    expect(screen.getByText(/右侧“讨论项 \/ 验收项”/)).toBeTruthy();
+    expect(screen.getByText("产物")).toBeTruthy();
+    expect(screen.getAllByText(/artifact-1/).length).toBeGreaterThan(0);
+  });
+
   it("shows a pending assistant placeholder as soon as the message starts sending", async () => {
     const user = userEvent.setup();
     let releaseStream: (() => void) | null = null;
@@ -695,6 +830,63 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(await screen.findByText(`${OWNER_LABEL} 正在整理回复`)).toBeTruthy();
 
     releaseStream?.();
+  });
+
+  it("hides the pending placeholder once preview snapshot already contains the final assistant reply", async () => {
+    const user = userEvent.setup();
+
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onUpdate?.({
+        project_id: "project-1",
+        chain_id: "chain-stage3",
+        reply: "",
+        preview: {
+          ...createSnapshot(),
+          conversation: [
+            {
+              role: "user" as const,
+              content: "check pending feedback",
+              label: "用户",
+              sender: "user",
+              packet_id: "packet-user",
+              chain_id: "chain-stage3",
+              acceptance_item_id: null,
+              timestamp: "2026-04-02T10:00:00Z",
+            },
+            {
+              role: "assistant" as const,
+              content: "final streamed answer that is already visible",
+              label: OWNER_LABEL,
+              sender: "director_agent",
+              packet_id: "packet-assistant",
+              chain_id: "chain-stage3",
+              acceptance_item_id: null,
+              timestamp: "2026-04-02T10:01:00Z",
+            },
+          ],
+          stream_preview: [],
+        },
+      } as never);
+      return new Promise<void>(() => {});
+    });
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const composer = screen.getByRole("textbox");
+    await user.type(composer, "check pending feedback");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(await screen.findByText("final streamed answer that is already visible")).toBeTruthy();
+    expect(screen.queryByText(`${OWNER_LABEL} 姝ｅ湪鏁寸悊鍥炲`)).toBeNull();
   });
 
   it("can regenerate an assistant reply", async () => {
@@ -1077,6 +1269,50 @@ describe("ChannelDiscussion rollback interactions", () => {
               governance_signals_updated_at: "2026-04-02T10:41:00Z",
               permissions: {
                 tool_permissions: ["review_story_state", "ensure_specialist_agent"],
+                tool_details: [
+                  {
+                    name: "review_story_state",
+                    description: "Review the current story state and identify continuity risks.",
+                    parameters: {
+                      type: "object",
+                      properties: {
+                        room_stage: {
+                          type: "string",
+                          description: "Optional room stage to focus on.",
+                          enum: ["stage1_world", "stage2_outline", "stage3_director"],
+                        },
+                      },
+                      required: [],
+                    },
+                  },
+                  {
+                    name: "ensure_specialist_agent",
+                    description: "Estimate complexity and staff specialists when needed.",
+                    parameters: {
+                      type: "object",
+                      properties: {
+                        room_stage: {
+                          type: "string",
+                          description: "Target room stage.",
+                          enum: ["stage1_world", "stage2_outline", "stage3_director"],
+                        },
+                        request: {
+                          type: "string",
+                          description: "The actual task request or discussion prompt.",
+                        },
+                        expected_output_chars: {
+                          type: "integer",
+                          description: "Estimated output size.",
+                        },
+                        force: {
+                          type: "boolean",
+                          description: "Force staffing below threshold.",
+                        },
+                      },
+                      required: ["room_stage", "request"],
+                    },
+                  },
+                ],
                 delegation_permissions: ["chapter_writer_agent"],
                 readable_resources: [
                   {
@@ -1146,6 +1382,14 @@ describe("ChannelDiscussion rollback interactions", () => {
     );
 
     const dialog = await openOwnerAgentDialog(user, OWNER_LABEL);
+
+    await user.click(within(dialog).getByRole("button", { name: /ensure_specialist_agent/i }));
+    expect(within(dialog).getByText("工具详情")).toBeTruthy();
+    expect(within(dialog).getByText("根据任务复杂度评估是否需要专项协作者，并在需要时自动补齐。")).toBeTruthy();
+    expect(within(dialog).getByText("room_stage")).toBeTruthy();
+    expect(within(dialog).getByText("request")).toBeTruthy();
+    expect(within(dialog).getAllByText("必填").length).toBeGreaterThan(0);
+    expect(within(dialog).getByText("stage3_director / 阶段三·章节导演")).toBeTruthy();
 
     await openAgentDetailSection(user, dialog, /基础 Prompt 复核/);
     expect(within(dialog).getByText("base_prompt_curator")).toBeTruthy();

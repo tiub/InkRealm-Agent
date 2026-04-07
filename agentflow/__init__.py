@@ -28,7 +28,19 @@ from .plugins.callback_plugin import CallbackPlugin
 from .plugins.context_rollover_plugin import ContextRolloverPlugin
 from .plugins.memory_plugin import MemoryPlugin
 from .plugins.reasoning_filter_plugin import ReasoningFilterPlugin
+from .plugins.skill_plugin import PromptPlugin, SkillPlugin
 from .processor import Processor, processor
+from .skills import (
+    SkillSpec,
+    default_skill_roots,
+    load_skill,
+    load_skills_from_roots,
+    normalize_skill_roots,
+    parse_skill_file,
+    parse_skill_text,
+    resolve_skill_file,
+    select_relevant_skills,
+)
 from .specs import AgentSpec, BuiltinProcessorConfig, LLMConfig, PluginConfig, build_llm_from_config, load_env_values
 from .workspace import Workspace
 
@@ -67,17 +79,28 @@ __all__ = [
     "Plugin",
     "PluginConfig",
     "PluginManager",
+    "PromptPlugin",
     "Processor",
     "PythonExecProcessor",
     "ReasoningFilterPlugin",
+    "SkillPlugin",
     "SkillCatalogProcessor",
     "SkillReadProcessor",
+    "SkillSpec",
     "ToolCall",
     "TransformersAdapter",
     "Workspace",
     "build_llm_from_config",
     "create_builtin_processor",
     "create_project_toolset",
+    "default_skill_roots",
+    "load_skill",
+    "load_skills_from_roots",
     "load_env_values",
+    "normalize_skill_roots",
+    "parse_skill_file",
+    "parse_skill_text",
     "processor",
+    "resolve_skill_file",
+    "select_relevant_skills",
 ]

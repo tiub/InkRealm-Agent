@@ -102,7 +102,7 @@ class CallbackPlugin(Plugin):
         packet: InfoPacket,
         call_packet: InfoPacket
     ) -> InfoPacket:
-        response_metadata = call_packet.metadata
+        response_metadata = self._propagate_child_metadata(call_packet.metadata)
         packet_type = PacketType.ERROR if packet.type == PacketType.ERROR else PacketType.RESPONSE
         return InfoPacket(
             id=IDGenerator.generate_packet_id(packet.sender_id, packet_type.value),
@@ -120,7 +120,7 @@ class CallbackPlugin(Plugin):
         packet: InfoPacket,
         head_packet: InfoPacket
     ) -> InfoPacket:
-        child_metadata = head_packet.metadata
+        child_metadata = self._propagate_child_metadata(head_packet.metadata)
         return InfoPacket(
             id=IDGenerator.generate_packet_id(packet.sender_id, packet.type.value),
             sender_id=packet.sender_id,
@@ -131,6 +131,16 @@ class CallbackPlugin(Plugin):
             timestamp=datetime.now(),
             _metadata=child_metadata
         )
+
+    def _propagate_child_metadata(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        # display_content only exists to preserve the original visible user text
+        # for request packets whose raw content carries hidden room context.
+        # Child assistant packets must render their own real content.
+        return {
+            key: value
+            for key, value in metadata.items()
+            if key != "display_content"
+        }
     
     def clear_chain(self, chain_id: str) -> None:
         with self._lock:

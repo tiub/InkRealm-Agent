@@ -228,6 +228,29 @@
 - `save_acceptance_result`, `review_acceptance_result`, `complete_acceptance_item`, and now `create_rollback_request` all have metadata-based fallback behavior.
 - Existing successful flows may already be relying on explicit ids in tool arguments rather than the metadata fallback.
 - If we want truly frictionless owner prompts, fixing tool-packet metadata propagation is a worthwhile follow-up slice.
+
+## 2026-04-07 AgentFlow Skill Support Findings
+
+### 1. `agentflow` already had only the thinnest possible skill surface
+- `list_skills` and `read_skill` existed, but they were hand-parsing `SKILL.md` as loose text.
+- There was no reusable structured skill model, no agent-level skill plugin, and no `AgentSpec` support.
+
+### 2. The right SDK abstraction is "skill as a prompt layer", not "skill as another raw tool"
+- Codex-style skills are mainly operating instructions plus local conventions.
+- Treating them as an agent plugin keeps the runtime model clean: base role + per-turn active skills + normal history.
+
+### 3. Skill activation needs two modes
+- explicit activation through configured `skill_names`
+- automatic activation from current-turn relevance matching
+- both should resolve to the same canonical parsed `SkillSpec`
+
+### 4. Builtin skill processors should share one parser with the plugin layer
+- If the builtin tools and runtime plugin use separate parsing logic, drift is guaranteed.
+- Unifying them in `agentflow/skills.py` makes the SDK behavior predictable and testable.
+
+### 5. `AgentSpec` support is required for skill support to be real
+- Without `to_spec()` / `from_spec()` support, skills would only work in ad-hoc code paths.
+- Adding `PluginConfig(kind="skill")` makes skill-enabled agents exportable and recreatable.
 ## 2026-04-01 Tool Metadata Propagation Findings
 
 ### 1. The metadata loss happened in the shared agent layer, not the rollback feature code
@@ -615,3 +638,81 @@
 - Room-chain requests should not send `post_id: null` as noise.
 - Post-chain requests should include `post_id` explicitly.
 - Keeping that distinction in the shared controller preserved the existing API expectations and avoided regressions in older rendered tests.
+
+## 2026-04-07 Runtime Skill Library Findings
+
+### 1. `list_skills` and `read_skill` should not be treated as the same abstraction
+- `list_skills` is a discovery/catalog surface.
+- `read_skill` is the real controlled knowledge-loading surface.
+- Keeping them separate makes agent behavior easier to reason about and makes permissions more precise.
+
+### 2. Agents need the available skill names in the tool description, or they may never call `read_skill`
+- A generic "read a skill" description is too abstract.
+- Advertising current `name + description` pairs directly in the `read_skill` schema gives the model a concrete retrieval menu at the moment of tool choice.
+
+### 3. App-level skills should behave like a bounded resource library, not filesystem access
+- The novel-writing agents do not need `read_file`, `run_bash`, or `run_python` just to consult workflow or writing guidance.
+- A dedicated runtime skill directory gives a controlled middle layer between "hard-coded prompt text" and "open local files".
+
+### 4. `read_skill("skill_name/filename")` is the right first expansion point
+- `SKILL.md` alone is not enough once a skill needs checklists, workflow notes, or conversion heuristics.
+- Supporting one level of top-file attachment reads covers most practical cases without turning the API into a generic directory browser.
+
+### 5. `SkillPlugin` is effectively a prompt-injection layer
+- Once the plugin injects the selected skill's full raw text, the name "plugin" becomes more about compatibility than behavior.
+- Adding `PromptPlugin` as an alias makes the architectural role clearer without breaking old call sites.
+
+### 6. Runtime skill libraries and global skill catalogs should remain separable decisions
+- At the SDK layer, a broader skill catalog is useful.
+- At the app runtime layer, narrowing to the app-owned skill library is safer by default.
+- Whether owner agents should later see a wider global catalog is a product decision, not a prerequisite for the controlled-read design.
+
+## 2026-04-07 Prompt Packs And Source Refs Findings
+
+### 1. `tool_memory` 更适合作为 prompt-pack 主题，而不是单独资源类型
+- 它本身不决定加载机制。
+- 真正的一等区分是：
+- 直接注入的 `prompt_pack`
+- 按需读取的 `skill`
+
+### 2. `REFS` 和 `TRACE` 必须分层
+- `REFS` 是协作依据，保留给人和其他 agent 看有价值。
+- `TRACE` 是内部控制痕迹，适合在普通视图和普通历史上下文里隐藏。
+- 如果不分层，来源标签要么失去协作价值，要么污染长期上下文。
+
+### 3. 这轮更适合做“构建期轻解析”，不适合直接引入重型 annotations 持久化模型
+- 当前需求首先是让协议跑起来、让上下文不被 `TRACE` 污染。
+- 用单一 `raw_content` 真相，加显示/上下文构建阶段的轻量过滤，风险更低。
+
+### 4. `TRACE` 过滤不能只做在聊天主视图
+- 如果活动流结构化 payload 和流式预览不处理，内部标签仍会漏出来。
+- 所以这轮把 conversation、activity detail、stream preview 都统一收口到同一套隐藏规则。
+
+### 5. 用户消息里的协议字样不应该被误删
+- 用户可能在讨论协议本身，例如直接输入 `[[TRACE]]`。
+- 因此过滤规则不能粗暴对所有消息生效，而应主要针对非用户生成内容。
+
+## 2026-04-07 Content Network v1 Findings
+
+### 1. Unified content persistence can land without rewriting workflow gates first
+- The workable migration path is:
+- backfill legacy rows into the new content network
+- keep legacy workflow/pages reading compatibility projections where needed
+- let new native tools write the unified model first
+
+### 2. Signature-based resync is safer than only relying on explicit dirty marks
+- Some legacy writes still happen through direct service calls and tests.
+- Comparing a lightweight legacy signature prevents the content network from going stale after its first sync.
+
+### 3. `ContentBlock.block_subtype` cannot be restricted globally to only state families
+- State blocks need a controlled subtype list.
+- Production/entity summary blocks still need room for semantic subtypes like `outline` or `character_profile`.
+- Restricting subtype validation only for `block_type="state"` avoids false failures during backfill.
+
+### 4. Native `production_doc` writes must project back to legacy artifacts for now
+- Existing chapter pages, workflow gates, and chapter-sequence tracking still depend on `artifacts`.
+- Projecting `save_production_doc` into legacy artifacts keeps the current workflow usable while the new model becomes the source of truth.
+
+### 5. Snapshot exposure needs the whole graph, not just document rows
+- `content_documents` alone is not enough for later UI work.
+- `content_blocks`, `content_relations`, and a scope index are also required so future chapter/time/location/entity views can be built without another storage migration.

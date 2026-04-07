@@ -316,6 +316,84 @@ describe("useConversationController", () => {
     });
   });
 
+  it("keeps the richer completion snapshot when the immediate refresh is older", async () => {
+    const user = userEvent.setup();
+    const completionSnapshot = {
+      ...createSnapshot("completion-snapshot"),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "hello",
+          label: "User",
+          sender: "user",
+          packet_id: "packet-user",
+          chain_id: "chain-room",
+          acceptance_item_id: null,
+          timestamp: "2026-04-03T08:00:00Z",
+        },
+        {
+          role: "assistant" as const,
+          content: "final persisted reply",
+          label: "Owner",
+          sender: "owner_agent",
+          packet_id: "packet-assistant",
+          chain_id: "chain-room",
+          acceptance_item_id: null,
+          timestamp: "2026-04-03T08:01:00Z",
+        },
+      ],
+      stream_preview: [],
+    };
+    const staleRefreshSnapshot = {
+      ...createSnapshot("stale-refresh"),
+      conversation: [
+        {
+          role: "user" as const,
+          content: "hello",
+          label: "User",
+          sender: "user",
+          packet_id: "packet-user",
+          chain_id: "chain-room",
+          acceptance_item_id: null,
+          timestamp: "2026-04-03T08:00:00Z",
+        },
+      ],
+      stream_preview: [
+        {
+          sender: "owner_agent",
+          label: "Owner",
+          content: "final persisted",
+          updated_at: "2026-04-03T08:01:02Z",
+          acceptance_item_id: null,
+        },
+      ],
+    };
+    const onSnapshotChange = vi.fn();
+    const fetchLatestSnapshot = vi.fn().mockResolvedValue(staleRefreshSnapshot);
+
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({ snapshot: completionSnapshot } as never);
+    });
+
+    render(
+      <Harness
+        roomStage="stage1_world"
+        chainId="chain-room"
+        fetchLatestSnapshot={fetchLatestSnapshot}
+        onSnapshotChange={onSnapshotChange}
+      />
+    );
+
+    await user.type(screen.getByRole("textbox", { name: "draft" }), "hello");
+    await user.click(screen.getByRole("button", { name: "send" }));
+
+    await waitFor(() => {
+      expect(fetchLatestSnapshot).toHaveBeenCalled();
+      expect(onSnapshotChange).toHaveBeenLastCalledWith(completionSnapshot);
+    });
+    expect(screen.getByLabelText("status").textContent).toBe("idle");
+  });
+
   it("keeps the draft cleared when the message persisted but the stream reported an error", async () => {
     const user = userEvent.setup();
     const syncedSnapshot = createSnapshot("persisted-error");

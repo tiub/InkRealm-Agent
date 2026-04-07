@@ -280,6 +280,43 @@
 
 ## 2026-04-01 Addendum: Stage 5 Independent Optimizer Layer
 - Stage 5 remains `in_progress`, but the optimization path is no longer only "latest review -> template patch".
+
+## 2026-04-07 Addendum: AgentFlow SDK Skill Support
+- New execution track: add Codex-style skill support to the `agentflow` SDK layer before wiring it into upper application layers.
+- Scope for this slice:
+- add structured skill parsing in `agentflow/skills.py`
+- add `SkillPlugin` as an agent-level prompt/context layer
+- make `Agent.to_spec()` / `Agent.from_spec()` support `PluginConfig(kind="skill")`
+- unify `SkillCatalogProcessor` and `SkillReadProcessor` on the shared skill parser
+- add SDK regression coverage and docs
+- Status:
+- SDK integration and tests are in progress for this slice
+- upper-layer `agentworld_app` adoption is intentionally deferred
+
+## 2026-04-07 Addendum: Unified Content Network v1
+- New execution track: introduce the unified content-network model as the primary creative-content layer for `agentworld_app`.
+- Scope landed in this slice:
+- added unified persistence for `ContentDocument / ContentRevision / ContentBlock / ContentRelation / ContentScope`
+- completed `ContentNetworkService` with legacy backfill, native save/query/read flows, and snapshot payload generation
+- wired new semantic runtime tools:
+- `save_entity_doc`
+- `save_state_sheet`
+- `save_production_doc`
+- `publish_consensus_doc`
+- `query_content_documents`
+- `read_content_document`
+- `query_related_content`
+- integrated the service into `AgentWorldBackend`, `ServiceContainer`, runtime workspace registration, and snapshot building
+- kept legacy tables/tools as compatibility paths and added dirty/signature-based resync for legacy writes
+- added prompt-pack routing guidance in `runtime/prompts/prompt_packs/content_network_routing.md`
+- updated frontend snapshot typings for:
+- `content_documents`
+- `content_blocks`
+- `content_relations`
+- `content_scope_index`
+- Status:
+- core v1 backend implementation is complete for this slice
+- frontend still only consumes the new payload minimally; dedicated content-network UI remains a later slice
 - Completed in this slice:
 - added `agentworld_app/src/agentworld_app/domain/agent_optimizer.py` as an independent optimizer layer
 - the optimizer now reads the current effective prompt plus a recent evaluation window instead of only the latest review text
@@ -488,3 +525,71 @@
 - Keep React Query as the server-state layer.
 - Keep the current page structure and visual layout; this is a state-ownership refactor, not a UI redesign.
 - Do not change backend snapshot API signatures in this track.
+
+## 2026-04-07 Addendum: Runtime Skill Library And Controlled Skill Reading
+
+### Status
+- This slice is landed as a Stage 5 prompt/runtime-capability follow-up.
+- Goal: make skill usage an explicit controlled knowledge surface instead of hidden prompt literals or open filesystem access.
+
+### Completed
+- Added SDK-level skill parsing and resource loading in `agentflow/skills.py`.
+- Added builtin processor split between:
+- `list_skills` for catalog/discovery
+- `read_skill` for controlled content loading
+- Extended `read_skill` so:
+- `read_skill("skill_name")` reads `SKILL.md`
+- `read_skill("skill_name/filename")` reads a top-level attachment file in that skill directory
+- Updated `read_skill` schema description so agents can see currently readable skill names and descriptions directly from tool metadata.
+- Adjusted `SkillPlugin` so it injects the selected skill's full raw text.
+- Added `PromptPlugin` as an alias of `SkillPlugin` to reflect that this is effectively a prompt-injection layer.
+- Added app runtime skill roots under `agentworld_app/src/agentworld_app/runtime/prompts/skills/`.
+- Added initial runtime skills:
+- `novel_channel_workflow`
+- `script_to_novel_conversion`
+- `chapter_quality_gate`
+- Wired novel runtime agents so:
+- owner agents get `read_skill` and `list_skills`
+- specialist agents get `read_skill`
+- novel-writing agents still do not get general file-read or code-execution permissions by default
+
+### Verification
+- `python -m pytest tests/test_sdk_features.py -q`
+- `python -m pytest tests -q`
+- `python -m pytest agentworld_app/tests/test_prompt_loader.py -q`
+- `python -m pytest agentworld_app/tests/test_api.py -q`
+
+### Next
+- Decide whether app-level `list_skills` should stay runtime-library-only or later expose a broader global catalog for selected meta-agents.
+- Localize any remaining frontend `read_skill` / `list_skills` descriptions if Agent Details polish remains in scope.
+- Land this as a dedicated capability commit instead of mixing it with unrelated frontend changes.
+
+## 2026-04-07 Addendum: Prompt Packs, Source Refs Protocol, And Tool Memory
+
+### Status
+- This slice is landed as a lightweight runtime behavior layer.
+- Goal: add prompt-style reusable packs for direct injection, plus a minimal `REFS/TRACE` content protocol without introducing a heavy new persistence model.
+
+### Completed
+- Added app-level `prompt_pack` loading in `agentworld_app/src/agentworld_app/runtime/prompt_packs.py`.
+- Added prompt-pack layer composition into `resolve_agent_prompt(...)`.
+- Added default built-in prompt packs by agent role:
+- all non-user-proxy novel agents get `source_refs_protocol`
+- owner agents get `tool_memory/owner_workflow_tools`
+- chapter writers get `tool_memory/chapter_writer_tools`
+- acceptance reviewers get `tool_memory/acceptance_reviewer_tools`
+- Added runtime prompt-pack files under `agentworld_app/src/agentworld_app/runtime/prompts/prompt_packs/`.
+- Added a lightweight `REFS/TRACE` protocol helper in `agentflow/content_protocol.py`.
+- Updated `agentflow/agent.py` message-building path so non-user history strips `TRACE` blocks while keeping `REFS`.
+- Updated `agentworld_app/src/agentworld_app/web/snapshot_builder.py` so conversation, activity payloads, and stream preview hide `TRACE` while keeping `REFS`.
+- Exposed active prompt-pack descriptors in snapshot agent profiles for later UI use.
+
+### Verification
+- `python -m py_compile agentflow/content_protocol.py agentflow/agent.py agentworld_app/src/agentworld_app/runtime/prompt_packs.py agentworld_app/src/agentworld_app/runtime/agents.py agentworld_app/src/agentworld_app/web/snapshot_builder.py`
+- `python -m pytest tests -q`
+- `python -m pytest agentworld_app/tests -q`
+
+### Next
+- Decide whether prompt packs should later get explicit CRUD/review APIs like experience packs.
+- Decide whether optimizer should stay raw-text-on-raw-text for `REFS/TRACE`, or later add structured source extraction for repeated-failure clustering.
+- If accepted, commit this slice independently after the earlier skill-library slice.

@@ -16,6 +16,13 @@ from .packet import InfoPacket, PacketType
 from .processor import Processor
 from .specs import AgentSpec, BuiltinProcessorConfig, LLMConfig
 from .llm.base import LLMResponse
+from .skills import (
+    default_skill_roots,
+    list_skill_files,
+    load_skills_from_roots,
+    normalize_skill_roots,
+    resolve_skill_resource,
+)
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -586,13 +593,13 @@ class SkillCatalogProcessor(BuiltinProcessor):
         skill_roots: Optional[List[Union[str, Path]]] = None,
         max_results: int = 200,
     ):
-        normalized_roots = [str(Path(root).expanduser().resolve()) for root in (skill_roots or default_skill_roots())]
+        normalized_roots = [str(root) for root in normalize_skill_roots(skill_roots)]
         super().__init__(
             name=name,
             description="List installed local skills and their descriptions.",
             config={"skill_roots": normalized_roots, "max_results": max_results},
         )
-        self.skill_roots = [Path(root) for root in normalized_roots]
+        self.skill_roots = normalized_roots
         self.max_results = max_results
 
     def get_schema(self) -> Dict[str, Any]:
@@ -608,14 +615,20 @@ class SkillCatalogProcessor(BuiltinProcessor):
         content = _extract_builtin_content(packet)
         query = str(content.get("query", "")).lower().strip()
 
+        skills = load_skills_from_roots(self.skill_roots)
+        if query:
+            skills = [
+                skill
+                for skill in skills
+                if query in skill.name.lower()
+                or query in skill.description.lower()
+                or query in Path(skill.path).parent.name.lower()
+            ]
         items = []
-        for skill_file in iter_skill_files(self.skill_roots):
-            skill = parse_skill_file(skill_file)
-            if query and query not in skill["name"].lower() and query not in skill["description"].lower():
-                continue
-            items.append(skill)
-            if len(items) >= self.max_results:
-                break
+        for skill in skills[: self.max_results]:
+            payload = skill.to_summary_dict()
+            payload["files"] = list_skill_files(skill)
+            items.append(payload)
 
         return packet.create_child(
             sender_id=self.sender_id,
@@ -633,21 +646,27 @@ class SkillReadProcessor(BuiltinProcessor):
         skill_roots: Optional[List[Union[str, Path]]] = None,
         max_chars: int = 12000,
     ):
-        normalized_roots = [str(Path(root).expanduser().resolve()) for root in (skill_roots or default_skill_roots())]
+        normalized_roots = [str(root) for root in normalize_skill_roots(skill_roots)]
         super().__init__(
             name=name,
             description="Read the SKILL.md content for a named local skill.",
             config={"skill_roots": normalized_roots, "max_chars": max_chars},
         )
-        self.skill_roots = [Path(root) for root in normalized_roots]
+        self.skill_roots = normalized_roots
         self.max_chars = max_chars
 
     def get_schema(self) -> Dict[str, Any]:
+        description = self._build_description()
         return _function_schema(
             self.name,
-            self.description,
+            description,
             {
-                "name": {"type": "string", "description": "The skill name or a path to its SKILL.md file."},
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Use 'skill_name' to read SKILL.md, or 'skill_name/filename' to read a top-level file in that skill."
+                    ),
+                },
             },
             required=["name"],
         )
@@ -655,24 +674,49 @@ class SkillReadProcessor(BuiltinProcessor):
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         content = _extract_builtin_content(packet)
         requested = str(content["name"])
-        skill_file = resolve_skill_file(requested, self.skill_roots)
-        text = skill_file.read_text(encoding="utf-8")
+        resource = resolve_skill_resource(requested, self.skill_roots)
+        resource_path = Path(resource.path)
+        text = resource_path.read_text(encoding="utf-8")
         truncated = len(text) > self.max_chars
         if truncated:
             text = text[: self.max_chars]
 
-        skill = parse_skill_file(skill_file)
         return packet.create_child(
             sender_id=self.sender_id,
             content={
-                "name": skill["name"],
-                "path": str(skill_file),
-                "description": skill["description"],
+                "name": resource.skill.name,
+                "path": str(resource_path),
+                "relative_path": resource.relative_path,
+                "description": resource.skill.description,
                 "content": text,
                 "truncated": truncated,
+                "skill": resource.skill.to_summary_dict(),
+                "available_files": list(resource.available_files),
             },
             packet_type=PacketType.RESPONSE,
         )
+
+    def _build_description(self) -> str:
+        base = (
+            "Read a skill file from the configured skill library. "
+            "Use 'skill_name' for SKILL.md, or 'skill_name/filename' for a top-level attached file."
+        )
+        skills = load_skills_from_roots(self.skill_roots)
+        if not skills:
+            return base
+
+        summary_parts: List[str] = []
+        total_chars = 0
+        for skill in skills:
+            summary = f"{skill.name}: {skill.description or 'No description'}"
+            if total_chars + len(summary) > 1000 and summary_parts:
+                break
+            summary_parts.append(summary)
+            total_chars += len(summary)
+
+        if not summary_parts:
+            return base
+        return f"{base} Available skills: {'; '.join(summary_parts)}."
 
 
 class AgentCatalogProcessor(BuiltinProcessor):
@@ -778,66 +822,6 @@ class AgentCreateProcessor(BuiltinProcessor):
             },
             packet_type=PacketType.RESPONSE,
         )
-
-
-def default_skill_roots() -> List[Path]:
-    home = Path.home()
-    roots = [
-        home / ".agents" / "skills",
-        home / ".codex" / "skills",
-        home / ".codex" / "plugins" / "cache",
-    ]
-    return [root for root in roots if root.exists()]
-
-
-def iter_skill_files(skill_roots: List[Path]) -> List[Path]:
-    files: List[Path] = []
-    for root in skill_roots:
-        if not root.exists():
-            continue
-        files.extend(root.rglob("SKILL.md"))
-    files.sort()
-    return files
-
-
-def parse_skill_file(skill_file: Path) -> Dict[str, str]:
-    text = skill_file.read_text(encoding="utf-8")
-    lines = text.splitlines()
-
-    name = skill_file.parent.name
-    description = ""
-
-    for line in lines[:20]:
-        stripped = line.strip()
-        if stripped.startswith("name:"):
-            name = stripped.split(":", 1)[1].strip().strip('"').strip("'")
-        elif stripped.startswith("description:"):
-            description = stripped.split(":", 1)[1].strip().strip('"').strip("'")
-
-    if not description:
-        for line in lines:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#") and not stripped.startswith("---"):
-                description = stripped
-                break
-
-    return {"name": name, "description": description, "path": str(skill_file)}
-
-
-def resolve_skill_file(requested: str, skill_roots: List[Path]) -> Path:
-    candidate = Path(requested)
-    if candidate.exists():
-        if candidate.is_dir():
-            candidate = candidate / "SKILL.md"
-        return candidate.resolve()
-
-    normalized = requested.lower()
-    for skill_file in iter_skill_files(skill_roots):
-        parsed = parse_skill_file(skill_file)
-        if parsed["name"].lower() == normalized or skill_file.parent.name.lower() == normalized:
-            return skill_file.resolve()
-
-    raise FileNotFoundError(f"Skill '{requested}' was not found.")
 
 
 def create_builtin_processor(

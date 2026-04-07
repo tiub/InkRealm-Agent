@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import re
-from typing import Callable
+from typing import Any, Callable, cast
 
 from agentflow import (
     Agent,
     AllModelPlugin,
     BaseLLM,
     ContextRolloverPlugin,
+    HistoryQueryProcessor,
+    InfoManager,
     LLMConfig,
+    SkillCatalogProcessor,
+    SkillReadProcessor,
     ReasoningFilterPlugin,
     build_llm_from_config,
     load_env_values,
@@ -19,6 +25,7 @@ from agentflow import (
 from ..domain.models import AgentProfile
 from .base_prompt_supplements import extract_base_prompt_supplement
 from .experience_packs import extract_experience_pack_refs, render_experience_pack_layer
+from .prompt_packs import extract_prompt_pack_refs, render_prompt_pack_layer
 from .prompt_patches import compose_prompt, extract_prompt_patch
 from .prompt_loader import (
     configure_prompt_dir_override,
@@ -26,8 +33,17 @@ from .prompt_loader import (
     resolve_registered_owner_prompt,
     resolve_registered_specialist_prompt,
 )
+from .skills import runtime_skill_roots
 
 SPECIALIST_TOOL_PERMISSIONS = [
+    "read_skill",
+    "query_content_documents",
+    "read_content_document",
+    "query_related_content",
+    "save_entity_doc",
+    "save_state_sheet",
+    "save_production_doc",
+    "publish_consensus_doc",
     "query_canon",
     "load_latest_artifact",
     "save_artifact",
@@ -156,6 +172,7 @@ STRUCTURED_WRITABLE_RESOURCES = [
 ]
 
 BASE_OWNER_TOOL_PERMISSIONS = SPECIALIST_TOOL_PERMISSIONS + [
+    "list_skills",
     "publish_canon",
     "publish_foreshadow",
     "review_acceptance_result",
@@ -183,6 +200,129 @@ def owner_tool_permissions_for(agent_name: str | None) -> list[str]:
     if agent_name == "director_agent":
         return list(DIRECTOR_OWNER_TOOL_PERMISSIONS)
     return list(BASE_OWNER_TOOL_PERMISSIONS)
+
+
+def _merge_unique_names(*groups: list[str] | tuple[str, ...]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for item in group:
+            normalized = str(item or "").strip()
+            if not normalized or normalized in seen:
+                continue
+            merged.append(normalized)
+            seen.add(normalized)
+    return merged
+
+
+def default_prompt_pack_refs_for_profile(profile: AgentProfile) -> list[str]:
+    if profile.name == "user_proxy_agent":
+        return []
+
+    refs = ["source_refs_protocol"]
+    if profile.kind == "owner":
+        refs.append("content_network_routing")
+        refs.append("tool_memory/owner_workflow_tools")
+    elif profile.name == "chapter_writer_agent":
+        refs.append("content_network_routing")
+        refs.append("tool_memory/chapter_writer_tools")
+    elif profile.name == "acceptance_reviewer_agent":
+        refs.append("content_network_routing")
+        refs.append("tool_memory/acceptance_reviewer_tools")
+    return refs
+
+
+def _schema_to_tool_detail(tool_name: str, schema: dict[str, Any] | None) -> dict[str, Any]:
+    function_block = schema.get("function") if isinstance(schema, dict) else None
+    parameters = function_block.get("parameters") if isinstance(function_block, dict) else None
+    return {
+        "name": str(function_block.get("name") or tool_name) if isinstance(function_block, dict) else tool_name,
+        "description": str(function_block.get("description") or "").strip() if isinstance(function_block, dict) else "",
+        "parameters": parameters if isinstance(parameters, dict) else {"type": "object", "properties": {}},
+    }
+
+
+@lru_cache(maxsize=8)
+def _tool_detail_catalog(skill_roots_key: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    from .product_processors import (
+        AdvanceStoryStageProcessor,
+        ApproveCanonProcessor,
+        CompleteAcceptanceItemProcessor,
+        CreateProjectAgentProcessor,
+        CreateRollbackRequestProcessor,
+        EnsureSpecialistAgentProcessor,
+        InviteAgentToRoomProcessor,
+        ListProjectAgentsProcessor,
+        ListProjectRoomsProcessor,
+        LoadLatestArtifactProcessor,
+        OptimizeProjectAgentProcessor,
+        PublishConsensusDocProcessor,
+        PublishCanonProcessor,
+        PublishForeshadowProcessor,
+        QueryContentDocumentsProcessor,
+        QueryCanonProcessor,
+        QueryCharacterProfilesProcessor,
+        QueryForeshadowsProcessor,
+        QueryRelatedContentProcessor,
+        ReadContentDocumentProcessor,
+        ResolveForeshadowProcessor,
+        ResolveRollbackRequestProcessor,
+        ReviewAcceptanceResultProcessor,
+        ReviewProjectAgentProcessor,
+        ReviewStoryStateProcessor,
+        SaveAcceptanceResultProcessor,
+        SaveArtifactProcessor,
+        SaveEntityDocProcessor,
+        SaveProductionDocProcessor,
+        SaveStateSheetProcessor,
+        SummarizeProjectStateProcessor,
+        UpsertCharacterProfileProcessor,
+    )
+
+    dummy_services = cast(Any, None)
+    dummy_project_id = "__tool_catalog__"
+    processors = [
+        PublishCanonProcessor(dummy_services, dummy_project_id),
+        QueryCanonProcessor(dummy_services, dummy_project_id),
+        ApproveCanonProcessor(dummy_services, dummy_project_id),
+        SkillCatalogProcessor(skill_roots=list(skill_roots_key)),
+        SkillReadProcessor(skill_roots=list(skill_roots_key)),
+        QueryContentDocumentsProcessor(dummy_services, dummy_project_id),
+        ReadContentDocumentProcessor(dummy_services, dummy_project_id),
+        QueryRelatedContentProcessor(dummy_services, dummy_project_id),
+        SaveEntityDocProcessor(dummy_services, dummy_project_id),
+        SaveStateSheetProcessor(dummy_services, dummy_project_id),
+        SaveProductionDocProcessor(dummy_services, dummy_project_id),
+        PublishConsensusDocProcessor(dummy_services, dummy_project_id),
+        SaveArtifactProcessor(dummy_services, dummy_project_id),
+        SaveAcceptanceResultProcessor(dummy_services, dummy_project_id),
+        ReviewAcceptanceResultProcessor(dummy_services, dummy_project_id),
+        CompleteAcceptanceItemProcessor(dummy_services, dummy_project_id),
+        CreateRollbackRequestProcessor(dummy_services, dummy_project_id),
+        ResolveRollbackRequestProcessor(dummy_services, dummy_project_id),
+        LoadLatestArtifactProcessor(dummy_services, dummy_project_id),
+        SummarizeProjectStateProcessor(dummy_services, dummy_project_id),
+        UpsertCharacterProfileProcessor(dummy_services, dummy_project_id),
+        QueryCharacterProfilesProcessor(dummy_services, dummy_project_id),
+        PublishForeshadowProcessor(dummy_services, dummy_project_id),
+        QueryForeshadowsProcessor(dummy_services, dummy_project_id),
+        ResolveForeshadowProcessor(dummy_services, dummy_project_id),
+        ListProjectAgentsProcessor(dummy_services, dummy_project_id),
+        CreateProjectAgentProcessor(dummy_services, dummy_project_id),
+        EnsureSpecialistAgentProcessor(dummy_services, dummy_project_id),
+        ReviewProjectAgentProcessor(dummy_services, dummy_project_id),
+        OptimizeProjectAgentProcessor(dummy_services, dummy_project_id),
+        InviteAgentToRoomProcessor(dummy_services, dummy_project_id),
+        ListProjectRoomsProcessor(dummy_services, dummy_project_id),
+        ReviewStoryStateProcessor(dummy_services, dummy_project_id),
+        AdvanceStoryStageProcessor(dummy_services, dummy_project_id),
+        HistoryQueryProcessor(manager=InfoManager()),
+    ]
+    catalog: dict[str, dict[str, Any]] = {}
+    for processor in processors:
+        schema = processor.get_schema()
+        catalog[processor.name] = _schema_to_tool_detail(processor.name, schema)
+    return catalog
 
 
 def _clone_permission_resources(resources: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -397,8 +537,14 @@ def resolve_agent_prompt(profile: AgentProfile) -> str:
         else:
             base_prompt = resolve_registered_specialist_prompt(profile.label)
     prompt_with_base_review = compose_prompt(base_prompt, extract_base_prompt_supplement(profile.metadata))
-    prompt_with_experience = compose_prompt(
+    prompt_with_prompt_packs = compose_prompt(
         prompt_with_base_review,
+        render_prompt_pack_layer(
+            _merge_unique_names(default_prompt_pack_refs_for_profile(profile), extract_prompt_pack_refs(profile.metadata))
+        ),
+    )
+    prompt_with_experience = compose_prompt(
+        prompt_with_prompt_packs,
         render_experience_pack_layer(extract_experience_pack_refs(profile.metadata)),
     )
     return compose_prompt(prompt_with_experience, extract_prompt_patch(profile.metadata))
@@ -409,6 +555,9 @@ def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:
         tools = list(SPECIALIST_TOOL_PERMISSIONS)
     elif profile.name == "acceptance_reviewer_agent":
         tools = [
+            "query_content_documents",
+            "read_content_document",
+            "query_related_content",
             "query_canon",
             "load_latest_artifact",
             "summarize_project_state",
@@ -423,6 +572,18 @@ def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:
         tools = list(SPECIALIST_TOOL_PERMISSIONS)
     else:
         tools = []
+    tool_detail_catalog = _tool_detail_catalog(tuple(runtime_skill_roots()))
+    tool_details = [
+        deepcopy(
+            tool_detail_catalog.get(tool_name)
+            or {
+                "name": tool_name,
+                "description": "",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        )
+        for tool_name in tools
+    ]
 
     if profile.name == "world_spirit_agent":
         delegation = ["outline_agent", "director_agent", "项目内 specialist 协作者"]
@@ -454,12 +615,13 @@ def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:
 
     return {
         "tool_permissions": tools,
+        "tool_details": tool_details,
         "delegation_permissions": delegation,
         "readable_resources": readable_resources,
         "writable_resources": writable_resources,
         "file_access_scope": [
             "当前运行时未开放本地文件系统读写工具。",
-            "可访问内容仅限项目内结构化数据（设定、产物、角色、伏笔、历史消息）。",
+            "可访问内容仅限项目内结构化数据（设定、产物、角色、伏笔、历史消息）以及受控 skill 资料库。",
         ],
         "permission_note": "以下为该 Agent 在当前项目运行时下的可调用能力范围。",
     }

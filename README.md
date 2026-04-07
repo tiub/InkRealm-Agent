@@ -155,6 +155,8 @@ AgentFlow now includes two optional builtin plugins that are especially useful f
   Filters chain-of-thought style blocks such as `<think>...</think>` before they enter durable history, while keeping the final answer available to later turns.
 - `ContextRolloverPlugin`
   When a chain approaches a configured context threshold, it summarizes the current chain, opens a successor chain, and lets the agent continue on the new chain.
+- `SkillPlugin`
+  Loads Codex-style local `SKILL.md` files, selects the relevant ones for the current turn, and injects their instructions as extra system context.
 
 The rollover design is chain-first, not clone-first:
 
@@ -164,6 +166,84 @@ The rollover design is chain-first, not clone-first:
 - old chains can still be queried with `query_history(mode="chain-switch")`
 
 This makes long-lived assistants easier to sustain without turning history management into hidden prompt hacks.
+
+## Codex-Style Skills
+
+AgentFlow now supports Codex-style local skills as a first-class SDK concept.
+
+What this means:
+
+- local `SKILL.md` files can be discovered with `list_skills`
+- a specific skill file can be inspected with `read_skill`
+- `read_skill("skill_name")` reads the skill's `SKILL.md`
+- `read_skill("skill_name/filename")` reads a top-level attachment file from that skill
+- `SkillPlugin` can activate skills explicitly or auto-select them from the current user request
+- active skills are rendered into the agent's system context for that turn
+- skill configuration survives `AgentSpec` export/import
+
+Operational split:
+
+- `list_skills` is the catalog/discovery tool
+- `read_skill` is the actual controlled content-loading tool agents use when they need skill material
+- `SkillPlugin` injects the selected skill files' full original text into per-turn system context
+- `PromptPlugin` is available as an alias of `SkillPlugin` when you want the name to reflect that this is prompt injection, not a separate execution plugin
+
+Supported skill structure:
+
+- YAML frontmatter
+- `name`
+- `description`
+- `allowed-tools` / `allowed_tools`
+- `user-invocable` / `user_invocable`
+- `metadata`
+- `hooks`
+- markdown body
+
+Directory contract:
+
+- each skill lives in its own directory
+- `SKILL.md` is the default entry file
+- other top-level files in that same directory can be loaded with `read_skill("skill_name/filename")`
+- deeper nested files are not part of the v1 `read_skill` surface
+
+Minimal example:
+
+```python
+from agentflow import Agent, SkillPlugin
+
+assistant = Agent(
+    "assistant",
+    llm=llm,
+    system_prompt="You are a project assistant.",
+)
+assistant.add_plugin(
+    SkillPlugin(
+        skill_roots=["./skills"],
+        skill_names=["planning-with-files-zh"],
+        auto_select=True,
+        max_skills=3,
+    )
+)
+```
+
+If you prefer the prompt-oriented name:
+
+```python
+from agentflow import PromptPlugin
+
+assistant.add_plugin(
+    PromptPlugin(
+        skill_roots=["./skills"],
+        skill_names=["planning-with-files-zh"],
+    )
+)
+```
+
+By default, AgentFlow looks for local skills under:
+
+- `~/.agents/skills`
+- `~/.codex/skills`
+- `~/.codex/plugins/cache`
 
 ## Multi-Agent Without Special Cases
 

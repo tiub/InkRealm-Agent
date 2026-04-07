@@ -32,6 +32,18 @@ For onboarding:
 - `AllModelPlugin`
   Aggregates parallel call results into a structured packet.
 
+- `ReasoningFilterPlugin`
+  Sanitizes chain-of-thought style blocks before they enter durable history.
+
+- `ContextRolloverPlugin`
+  Opens a successor chain with a structured handoff summary when context gets too large.
+
+- `SkillPlugin`
+  Loads Codex-style `SKILL.md` files, auto-selects or explicitly activates skills, and injects them as per-turn system context.
+
+- `PromptPlugin`
+  Alias of `SkillPlugin`. Same behavior, different name for codebases that want to treat this as a prompt-injection layer.
+
 ## Builtin Processors
 
 Use `create_builtin_processor(...)` to create one processor, or `create_project_toolset(...)` to register a standard project assistant toolbox.
@@ -48,6 +60,24 @@ Use `create_builtin_processor(...)` to create one processor, or `create_project_
 - `export_agent`
 - `create_agent`
 
+Skill processor contract:
+
+- `list_skills`
+  Catalog/discovery tool. Lists installed skills with descriptions and top-level file names.
+- `read_skill`
+  Controlled skill-content loader. `name="skill_name"` reads `SKILL.md`; `name="skill_name/filename"` reads a top-level attachment file in that skill directory.
+
+The skill-related processors now return structured skill metadata in addition to raw file content:
+
+- parsed frontmatter
+- `allowed_tools`
+- `user_invocable`
+- `metadata`
+- `hooks`
+- `source_root`
+- `available_files`
+- `relative_path`
+
 ## Agent Specs
 
 - `LLMConfig`
@@ -61,6 +91,16 @@ Use `create_builtin_processor(...)` to create one processor, or `create_project_
 
 - `AgentSpec`
   Serializable agent definition, including prompt, plugins, builtin tools, and tool names.
+
+`AgentSpec.plugins` now supports `kind="skill"` with config fields:
+
+- `skill_roots`
+- `skill_names`
+- `auto_select`
+- `max_skills`
+- `max_skill_chars`
+
+`kind="prompt"` is also accepted as a compatibility-friendly alias for the same plugin behavior.
 
 ## Debug Helpers
 

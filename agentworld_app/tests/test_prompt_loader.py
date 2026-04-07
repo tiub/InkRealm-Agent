@@ -12,13 +12,15 @@ sys.path.insert(0, str(ROOT.parent))
 from agentworld_app.app import AgentWorldBackend
 from agentworld_app.config import AppConfig
 from agentworld_app.domain.models import AgentProfile
-from agentworld_app.runtime.agents import resolve_agent_prompt, resolve_agent_runtime_config
+from agentworld_app.runtime.agents import describe_agent_permissions, resolve_agent_prompt, resolve_agent_runtime_config
 from agentworld_app.runtime.experience_packs import (
     EXPERIENCE_PACK_REFS_METADATA_KEY,
     list_available_experience_packs,
 )
+from agentworld_app.runtime.prompt_packs import list_available_prompt_packs
 from agentworld_app.runtime.prompt_patches import PROMPT_PATCH_METADATA_KEY
 from agentworld_app.runtime.prompt_loader import configure_prompt_dir_override, load_prompt_text, resolve_builtin_prompt
+from agentworld_app.runtime.skills import runtime_skill_roots
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +59,10 @@ def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> N
         kind="owner",
         system_prompt="CUSTOM PROMPT",
     )
-    assert resolve_agent_prompt(explicit_profile) == "CUSTOM PROMPT"
+    explicit_prompt = resolve_agent_prompt(explicit_profile)
+    assert explicit_prompt.startswith("CUSTOM PROMPT")
+    assert "[Prompt Packs]" in explicit_prompt
+    assert "Source Refs Protocol" in explicit_prompt
 
     builtin_profile = _build_profile(
         name="world_spirit_agent",
@@ -67,6 +72,8 @@ def test_resolve_agent_prompt_prefers_explicit_then_builtin_then_fallback() -> N
     builtin_prompt = resolve_agent_prompt(builtin_profile)
     assert "publish_canon" in builtin_prompt
     assert "approve_canon" in builtin_prompt
+    assert "[Prompt Packs]" in builtin_prompt
+    assert "Source Refs Protocol" in builtin_prompt
     assert "{owner_coordination_guide}" not in builtin_prompt
     assert "{owner_staffing_guide}" not in builtin_prompt
 
@@ -121,10 +128,12 @@ def test_resolve_agent_prompt_includes_experience_packs_before_project_patch() -
     prompt = resolve_agent_prompt(profile)
 
     assert "approve_canon" in prompt
+    assert "[Prompt Packs]" in prompt
     assert "[Experience Packs]" in prompt
     assert "Collaboration First" in prompt
     assert "Structured Methodology Checklist" in prompt
     assert "[Project Prompt Patch]" in prompt
+    assert prompt.index("[Prompt Packs]") < prompt.index("[Experience Packs]")
     assert prompt.index("[Experience Packs]") < prompt.index("[Project Prompt Patch]")
 
 
@@ -138,6 +147,19 @@ def test_list_available_experience_packs_exposes_builtin_library() -> None:
     collaboration_pack = next(item for item in packs if item["name"] == "owner_collaboration_first")
     assert collaboration_pack["title"] == "Collaboration First"
     assert collaboration_pack["source"] == "builtin"
+
+
+def test_list_available_prompt_packs_exposes_builtin_protocol_and_tool_memory() -> None:
+    packs = list_available_prompt_packs()
+
+    names = {item["name"] for item in packs}
+    assert "source_refs_protocol" in names
+    assert "tool_memory/owner_workflow_tools" in names
+    assert "tool_memory/chapter_writer_tools" in names
+
+    source_pack = next(item for item in packs if item["name"] == "source_refs_protocol")
+    assert source_pack["title"] == "Source Refs Protocol"
+    assert source_pack["source"] == "builtin"
 
 
 def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Path) -> None:
@@ -190,8 +212,10 @@ def test_runtime_config_can_override_prompt_directory_from_env_file(tmp_path: Pa
             kind="specialist",
         )
     )
-    assert owner_prompt == "Owner fallback :: Custom Owner :: COORDINATION :: STAFFING"
-    assert specialist_prompt == "Specialist fallback :: Custom Specialist"
+    assert owner_prompt.startswith("Owner fallback :: Custom Owner :: COORDINATION :: STAFFING")
+    assert "[Prompt Packs]" in owner_prompt
+    assert specialist_prompt.startswith("Specialist fallback :: Custom Specialist")
+    assert "[Prompt Packs]" in specialist_prompt
 
 
 def test_load_prompt_text_falls_back_to_builtin_dir_when_override_file_is_missing(tmp_path: Path) -> None:
@@ -238,3 +262,40 @@ def test_specialist_library_uses_external_prompt_files_and_override_directory(tm
         assert created_agent.system_prompt == "CUSTOM HISTORY PROMPT"
     finally:
         backend.close()
+
+
+def test_runtime_skill_tools_are_visible_without_enabling_local_file_access() -> None:
+    owner_profile = _build_profile(
+        name="world_spirit_agent",
+        label="World Owner",
+        kind="owner",
+    )
+    specialist_profile = _build_profile(
+        name="chapter_writer_agent",
+        label="Chapter Writer",
+        kind="specialist",
+    )
+
+    owner_permissions = describe_agent_permissions(owner_profile)
+    specialist_permissions = describe_agent_permissions(specialist_profile)
+
+    assert "list_skills" in owner_permissions["tool_permissions"]
+    assert "read_skill" in owner_permissions["tool_permissions"]
+    assert "read_skill" in specialist_permissions["tool_permissions"]
+    assert "list_skills" not in specialist_permissions["tool_permissions"]
+
+    read_skill_detail = next(item for item in specialist_permissions["tool_details"] if item["name"] == "read_skill")
+    assert "novel_channel_workflow" in read_skill_detail["description"]
+    assert "script_to_novel_conversion" in read_skill_detail["description"]
+    assert "skill_name/filename" in read_skill_detail["parameters"]["properties"]["name"]["description"]
+
+    file_access_scope = "\n".join(specialist_permissions["file_access_scope"])
+    assert "未开放本地文件系统读写工具" in file_access_scope
+    assert "skill 资料库" in file_access_scope
+
+
+def test_runtime_skill_roots_include_builtin_skill_library() -> None:
+    roots = runtime_skill_roots()
+
+    assert roots
+    assert any(path.endswith("runtime\\prompts\\skills") or path.endswith("runtime/prompts/skills") for path in roots)

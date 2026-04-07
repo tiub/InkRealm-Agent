@@ -6,6 +6,7 @@ from typing import Any, Optional
 from .acceptance_services import ACCEPTANCE_OPEN_STATUSES, ACCEPTANCE_PRIORITY, AcceptanceChecklistService
 from .channel_post_services import ChannelPostService
 from .agent_services import AgentEvaluationService, AgentRegistryService
+from .content_network_services import ContentNetworkService
 from .content_services import (
     ArtifactService,
     CanonService,
@@ -58,6 +59,7 @@ class ServiceContainer:
     channel_post_service: ChannelPostService
     background_job_service: BackgroundJobService
     rollback_request_service: RollbackRequestService
+    content_network_service: ContentNetworkService
 
     def bootstrap_project(self, project_id: str) -> None:
         self.agent_registry_service.ensure_builtin_agents(project_id)
@@ -384,6 +386,12 @@ class ServiceContainer:
                 if (thread := self.room_thread_service.get_by_stage(project_id, room.stage)) is not None
             ],
         }
+
+    def ensure_content_network(self, project_id: str) -> dict[str, Any]:
+        return self.content_network_service.snapshot_payload(project_id)
+
+    def mark_content_network_dirty(self, project_id: str) -> None:
+        self.content_network_service.mark_project_dirty(project_id)
 
 
 __all__ = [
