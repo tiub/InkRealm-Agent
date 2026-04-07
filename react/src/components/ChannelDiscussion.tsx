@@ -633,6 +633,38 @@ type EventLocationHint = {
   detail: string;
 };
 
+function buildContentDocumentLocationHint(payload: Record<string, unknown>): EventLocationHint | null {
+  const documentId = readStructuredString(payload.document_id);
+  if (!documentId) {
+    return null;
+  }
+
+  const family = readStructuredString(payload.family);
+  const docType = readStructuredString(payload.doc_type);
+  const revisionId = readStructuredString(payload.current_revision_id);
+  const legacyProjection =
+    payload.legacy_projection && typeof payload.legacy_projection === "object" && !Array.isArray(payload.legacy_projection)
+      ? (payload.legacy_projection as Record<string, unknown>)
+      : null;
+  const projectedArtifact =
+    legacyProjection?.artifact && typeof legacyProjection.artifact === "object" && !Array.isArray(legacyProjection.artifact)
+      ? (legacyProjection.artifact as Record<string, unknown>)
+      : null;
+  const projectedArtifactId = readStructuredString(projectedArtifact?.artifact_id);
+  const parts = [
+    "已写入统一内容网络",
+    family || docType ? `${family ?? "document"} / ${docType ?? "unknown"}` : null,
+    `文档 ID：${documentId}`,
+    revisionId ? `当前版本：${revisionId}` : null,
+    projectedArtifactId ? `兼容投影产物：${projectedArtifactId}` : null,
+  ].filter(Boolean);
+
+  return {
+    label: "内容文档",
+    detail: `${parts.join("，")}。`,
+  };
+}
+
 function deriveEventLocationHints(item: ActivityFeedItem, payload: unknown): EventLocationHint[] {
   const normalizedPayload =
     payload && typeof payload === "object" && !Array.isArray(payload) ? (payload as Record<string, unknown>) : null;
@@ -649,8 +681,52 @@ function deriveEventLocationHints(item: ActivityFeedItem, payload: unknown): Eve
   const artifactId =
     readStructuredString(normalizedPayload?.linked_artifact_id) ?? readStructuredString(normalizedPayload?.artifact_id);
   const activeRoomStage = readStructuredString(normalizedPayload?.active_room_stage);
+  const toolName = item.toolName ?? null;
 
-  if (acceptanceItemId || resultId) {
+  if (normalizedPayload && toolName && ["save_entity_doc", "save_state_sheet", "save_production_doc", "publish_consensus_doc"].includes(toolName)) {
+    const contentDocHint = buildContentDocumentLocationHint(normalizedPayload);
+    if (contentDocHint) {
+      hints.push(contentDocHint);
+    }
+  }
+
+  if (toolName === "complete_acceptance_item") {
+    if (acceptanceItemId) {
+      hints.push({
+        label: "讨论项状态",
+        detail: `当前讨论项已完成，讨论项 ID：${acceptanceItemId}。`,
+      });
+    }
+    if (activeRoomStage) {
+      hints.push({
+        label: "频道焦点",
+        detail: `流程焦点已切到 ${activeRoomStage}，可在左侧频道列表进入对应频道。`,
+      });
+    }
+    return hints;
+  }
+
+  if (toolName === "review_acceptance_result" && (acceptanceItemId || resultId)) {
+    hints.push({
+      label: "评审结果",
+      detail: `已把当前讨论项的评审结果写入验收流${acceptanceItemId ? `，讨论项 ID：${acceptanceItemId}` : ""}${
+        resultId ? `，结果 ID：${resultId}` : ""
+      }。`,
+    });
+  } else if (toolName === "save_acceptance_result" && (acceptanceItemId || resultId)) {
+    hints.push({
+      label: "阶段交付",
+      detail: `已把本次阶段交付挂到当前讨论项${acceptanceItemId ? `，讨论项 ID：${acceptanceItemId}` : ""}${
+        resultId ? `，结果 ID：${resultId}` : ""
+      }。`,
+    });
+    hints.push({
+      label: "讨论项",
+      detail: `可在右侧“讨论项 / 验收项”查看${acceptanceItemId ? `，讨论项 ID：${acceptanceItemId}` : ""}${
+        resultId ? `，结果 ID：${resultId}` : ""
+      }。`,
+    });
+  } else if (acceptanceItemId || resultId) {
     hints.push({
       label: "讨论项",
       detail: `可在右侧“讨论项 / 验收项”查看${acceptanceItemId ? `，讨论项 ID：${acceptanceItemId}` : ""}${
@@ -658,6 +734,7 @@ function deriveEventLocationHints(item: ActivityFeedItem, payload: unknown): Eve
       }。`,
     });
   }
+
   if (canonId) {
     hints.push({
       label: "设定资料",

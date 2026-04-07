@@ -2789,6 +2789,54 @@ def test_wait_for_next_normal_packet_extends_total_timeout_when_chain_is_active(
         assert packet.content == "世界主理的最终回复。"
 
 
+def test_wait_for_next_normal_packet_can_fallback_to_terminal_tool_response(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+        previous_count = count_normal_packets(session.runtime, chain_id, ["world_spirit_agent"])
+
+        def emit_terminal_tool_response():
+            time.sleep(0.35)
+            _save_manual_packet(
+                manager,
+                packet_id="save-production-doc-response",
+                sender_id="save_production_doc_runtime",
+                chain_id=chain_id,
+                content='{"document_id":"doc-1","doc_type":"chapter_plan","title":"Chapter 1 Plan"}',
+                at=datetime.now(),
+                packet_type=PacketType.RESPONSE,
+                metadata={
+                    "tool_name": "save_production_doc",
+                    "requester": "world_spirit_agent_runtime",
+                },
+            )
+
+        worker = threading.Thread(target=emit_terminal_tool_response, daemon=True)
+        worker.start()
+
+        packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id,
+            previous_count=previous_count,
+            timeout=0.6,
+            sender_prefixes=["world_spirit_agent"],
+            max_total_timeout=0.8,
+            existing_packet_ids=set(),
+            allow_terminal_response=True,
+        )
+
+        worker.join(timeout=1.0)
+        assert packet.id == "save-production-doc-response"
+        assert packet.type == PacketType.RESPONSE
+        assert packet.get_metadata("tool_name") == "save_production_doc"
+
+
 def _save_manual_packet(
     manager,
     *,
@@ -4051,6 +4099,65 @@ def test_snapshot_conversation_includes_stage_tool_results(tmp_path: Path):
         assert "World Phase Closure" in conversation_text
         assert "World rules and core conflict are now stable." in conversation_text
         assert "2 条待确认设定" in conversation_text
+
+
+def test_snapshot_conversation_includes_content_network_tool_results(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        room = studio.backend.services.room_service.get_room_by_stage(project_id, "stage1_world")
+        assert room is not None
+        chain_id = "chain-content-network-visible"
+        studio.backend.services.room_thread_service.switch_chain(
+            room,
+            current_chain_id=chain_id,
+            previous_chain_id=None,
+            metadata={"updated_by": "test"},
+        )
+
+        response_packet = InfoPacket(
+            id="save-production-doc-response",
+            sender_id="save_production_doc_runtimeid",
+            parent_id="save-production-doc-call",
+            chain_id=chain_id,
+            content={
+                "document_id": "content-doc-1",
+                "doc_type": "chapter_plan",
+                "title": "Chapter 1 Plan",
+                "current_revision": {
+                    "raw_content": "Open with the broken gate clue, then escalate the debt pressure.",
+                },
+                "legacy_projection": {
+                    "artifact": {
+                        "artifact_id": "artifact-9",
+                        "title": "Chapter 1 Plan",
+                    }
+                },
+            },
+            type=PacketType.RESPONSE,
+            timestamp=datetime.now(),
+            _metadata={"tool_name": "save_production_doc", "requester": "world_spirit_agent_runtimeid"},
+        )
+        session.runtime.workspace.info_manager.save(response_packet)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage1_world",
+        )
+        latest_snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+        conversation_text = "\n".join(item["content"] for item in latest_snapshot["conversation"])
+
+        assert "Chapter 1 Plan" in conversation_text
+        assert "Open with the broken gate clue, then escalate the debt pressure." in conversation_text
+        assert "content-doc-1" in conversation_text
+        assert "artifact-9" in conversation_text
 
 
 def test_snapshot_includes_rollover_ancestor_chains(tmp_path: Path):

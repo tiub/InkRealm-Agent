@@ -200,6 +200,15 @@ def _matches_sender(packet: InfoPacket, sender_prefixes: Optional[Iterable[str]]
     return any(sender_id.startswith(prefix) for prefix in sender_prefixes)
 
 
+def _matches_requester(packet: InfoPacket, sender_prefixes: Optional[Iterable[str]]) -> bool:
+    if sender_prefixes is None:
+        return True
+    requester = packet.get_metadata("requester")
+    if not isinstance(requester, str):
+        return False
+    return any(requester.startswith(prefix) for prefix in sender_prefixes)
+
+
 def _is_visible_normal(packet: InfoPacket) -> bool:
     if packet.type != PacketType.NORMAL:
         return False
@@ -218,6 +227,44 @@ def _is_visible_normal(packet: InfoPacket) -> bool:
     if packet.get_metadata("rollover_handoff"):
         return False
     return True
+
+
+def _is_visible_response(packet: InfoPacket) -> bool:
+    if packet.type != PacketType.RESPONSE:
+        return False
+    if isinstance(packet.content, bytes):
+        if not packet.content.decode("utf-8", errors="replace").strip():
+            return False
+    elif not str(packet.content).strip():
+        return False
+    hidden_from_snapshot = bool(packet.get_metadata("hidden_from_snapshot"))
+    target_processor = packet.get_metadata("target_processor")
+    sender_id = str(packet.sender_id)
+    if hidden_from_snapshot and (not isinstance(target_processor, str) or not sender_id.startswith(target_processor)):
+        return False
+    if packet.get_metadata("rollover_handoff"):
+        return False
+    return True
+
+
+def _is_terminal_response_candidate(packet: InfoPacket) -> bool:
+    tool_name = packet.get_metadata("tool_name")
+    if not isinstance(tool_name, str):
+        return False
+    if tool_name.endswith("_agent"):
+        return True
+    return tool_name in {
+        "save_artifact",
+        "publish_canon",
+        "approve_canon",
+        "save_acceptance_result",
+        "review_acceptance_result",
+        "complete_acceptance_item",
+        "save_entity_doc",
+        "save_state_sheet",
+        "save_production_doc",
+        "publish_consensus_doc",
+    }
 
 
 def count_normal_packets(
@@ -243,6 +290,7 @@ def wait_for_next_normal_packet(
     max_total_timeout: Optional[float] = None,
     existing_error_ids: Optional[Iterable[str]] = None,
     existing_packet_ids: Optional[Iterable[str]] = None,
+    allow_terminal_response: bool = False,
 ):
     idle_timeout = max(timeout, 1.0)
     absolute_timeout = max_total_timeout if max_total_timeout is not None else max(idle_timeout * 3, idle_timeout + 30.0)
@@ -254,6 +302,7 @@ def wait_for_next_normal_packet(
     ignored_error_ids = set(existing_error_ids or [])
     seen_packet_ids = set(existing_packet_ids or [])
     detect_empty_replies = existing_packet_ids is not None
+    latest_response_candidate: Optional[InfoPacket] = None
 
     while True:
         chain_packets = get_chain_packets(runtime.workspace, chain_id)
@@ -273,6 +322,18 @@ def wait_for_next_normal_packet(
         ]
         if len(normals) > previous_count:
             return normals[-1]
+
+        if allow_terminal_response:
+            matching_responses = [
+                packet
+                for packet in chain_packets
+                if packet.id not in seen_packet_ids
+                and _is_visible_response(packet)
+                and _is_terminal_response_candidate(packet)
+                and _matches_requester(packet, sender_prefixes)
+            ]
+            if matching_responses:
+                latest_response_candidate = matching_responses[-1]
 
         if detect_empty_replies:
             matching_normals = [
@@ -301,6 +362,9 @@ def wait_for_next_normal_packet(
 
         next_poll_in = min(0.1, max(0.01, min(absolute_deadline, idle_deadline) - now))
         time.sleep(next_poll_in)
+
+    if allow_terminal_response and latest_response_candidate is not None:
+        return latest_response_candidate
 
     raise TimeoutError("Timed out waiting for a normal reply.")
 

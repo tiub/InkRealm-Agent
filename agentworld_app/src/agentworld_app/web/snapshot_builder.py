@@ -398,9 +398,54 @@ class SnapshotBuilder:
         }
         return mapping.get(kind, kind.replace("_", " "))
 
+    def _content_document_kind_label(self, tool_name: str, content: dict) -> str:
+        doc_type = str(content.get("doc_type") or "").strip()
+        if tool_name == "save_entity_doc":
+            return "实体文档"
+        if tool_name == "save_state_sheet":
+            return "状态文档"
+        if tool_name == "publish_consensus_doc":
+            return "公共共识"
+        if tool_name == "save_production_doc":
+            return self._artifact_kind_label(doc_type) if doc_type else "创作产物"
+        return doc_type or "内容文档"
+
+    def _content_document_body(self, content: dict) -> str:
+        revision = content.get("current_revision")
+        if isinstance(revision, dict):
+            raw_content = str(revision.get("raw_content") or "").strip()
+            if raw_content:
+                return raw_content
+        return str(content.get("raw_content") or "").strip()
+
+    def _content_document_location_lines(self, content: dict) -> list[str]:
+        lines: list[str] = []
+        document_id = str(content.get("document_id") or "").strip()
+        doc_type = str(content.get("doc_type") or "").strip()
+        if document_id:
+            lines.append(f"写入位置：统一内容网络 / {doc_type or 'document'} / {document_id}")
+
+        legacy_projection = content.get("legacy_projection")
+        if isinstance(legacy_projection, dict):
+            artifact = legacy_projection.get("artifact")
+            if isinstance(artifact, dict):
+                artifact_id = str(artifact.get("artifact_id") or "").strip()
+                artifact_title = str(artifact.get("title") or "").strip()
+                if artifact_id:
+                    projection_line = f"兼容投影：产物 {artifact_id}"
+                    if artifact_title:
+                        projection_line = f"{projection_line} / {artifact_title}"
+                    lines.append(projection_line)
+        return lines
+
     def _render_tool_response_summary(self, tool_name: str, content: object) -> str | None:
         if not isinstance(content, dict):
             return None
+
+        if tool_name in {"save_entity_doc", "save_state_sheet", "save_production_doc", "publish_consensus_doc"}:
+            title = str(content.get("title") or content.get("document_id") or "未命名内容").strip()
+            kind_label = self._content_document_kind_label(tool_name, content)
+            return f"已写入{kind_label}：{title}"
 
         if tool_name == "publish_canon":
             category = str(content.get("category") or "设定").strip()
@@ -437,6 +482,15 @@ class SnapshotBuilder:
     def _render_tool_response_conversation(self, tool_name: str, content: object) -> str | None:
         if not isinstance(content, dict):
             return None
+
+        if tool_name in {"save_entity_doc", "save_state_sheet", "save_production_doc", "publish_consensus_doc"}:
+            title = str(content.get("title") or content.get("document_id") or "未命名内容").strip()
+            kind_label = self._content_document_kind_label(tool_name, content)
+            body = self._content_document_body(content)
+            footer_lines = self._content_document_location_lines(content)
+            sections = [section for section in [body, *footer_lines] if section]
+            header = f"[{kind_label}] {title}".strip()
+            return f"{header}\n\n" + "\n\n".join(sections) if sections else header
 
         if tool_name == "save_artifact":
             kind = str(content.get("kind") or "artifact").strip().lower()
@@ -513,6 +567,11 @@ class SnapshotBuilder:
     def _tool_response_summary(self, tool_name: str, content: object) -> str | None:
         if not isinstance(content, dict):
             return None
+
+        if tool_name in {"save_entity_doc", "save_state_sheet", "save_production_doc", "publish_consensus_doc"}:
+            title = str(content.get("title") or content.get("document_id") or "未命名内容").strip()
+            kind_label = self._content_document_kind_label(tool_name, content)
+            return f"已写入{kind_label}：{title}"
 
         if tool_name == "publish_canon":
             category = str(content.get("category") or "设定").strip()

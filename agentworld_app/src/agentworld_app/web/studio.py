@@ -701,6 +701,7 @@ class AgentWorldStudio:
                 max_total_timeout=max(timeout * 2, timeout + 20.0),
                 existing_error_ids=previous_error_ids,
                 existing_packet_ids=previous_packet_ids,
+                allow_terminal_response=True,
             )
             current_target = relay_target
             visited_targets.add(relay_target)
@@ -854,6 +855,7 @@ class AgentWorldStudio:
             max_total_timeout=max(timeout * 2, timeout + 20.0),
             existing_error_ids=previous_error_ids,
             existing_packet_ids=previous_packet_ids,
+            allow_terminal_response=True,
         )
         reply_packet, session = self._follow_agent_mentions(
             session=session,
@@ -2501,6 +2503,7 @@ class AgentWorldStudio:
             sender_prefixes=[target_processor],
             max_total_timeout=max(timeout * 2, timeout + 20.0),
             existing_error_ids=previous_error_ids,
+            allow_terminal_response=True,
         )
         reply_packet, session = self._follow_agent_mentions(
             session=session,

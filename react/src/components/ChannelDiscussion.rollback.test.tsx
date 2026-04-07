@@ -801,6 +801,99 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(screen.getAllByText(/artifact-1/).length).toBeGreaterThan(0);
   });
 
+  it("shows content network write location for content document tools", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          activity: [
+            {
+              id: "activity-response-content-doc",
+              packet_id: "packet-response-content-doc",
+              chain_id: "chain-stage2",
+              acceptance_item_id: null,
+              kind: "response",
+              label: OWNER_LABEL,
+              content: "save_production_doc completed",
+              tool_name: "save_production_doc",
+              signal: "tool",
+              structured_content: {
+                document_id: "content-doc-1",
+                family: "production_doc",
+                doc_type: "chapter_plan",
+                current_revision_id: "rev-1",
+                legacy_projection: {
+                  artifact: {
+                    artifact_id: "artifact-9",
+                    title: "Chapter 1 Plan",
+                  },
+                },
+              },
+              timestamp: "2026-04-02T10:00:00Z",
+            },
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const expandButton = screen.getAllByRole("button").find((button) => button.textContent?.includes("展开"));
+    expect(expandButton).toBeTruthy();
+    await user.click(expandButton!);
+
+    expect(screen.getByText("内容文档")).toBeTruthy();
+    expect(screen.getByText(/统一内容网络/)).toBeTruthy();
+    expect(screen.getAllByText(/content-doc-1/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/artifact-9/).length).toBeGreaterThan(0);
+  });
+
+  it("shows completion status instead of a fake write target for complete_acceptance_item", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot({
+          activity: [
+            {
+              id: "activity-response-complete-item",
+              packet_id: "packet-response-complete-item",
+              chain_id: "chain-stage1",
+              acceptance_item_id: "acc-42",
+              kind: "response",
+              label: OWNER_LABEL,
+              content: "complete_acceptance_item completed",
+              tool_name: "complete_acceptance_item",
+              signal: "tool",
+              structured_content: {
+                item_id: "acc-42",
+                active_room_stage: "stage2_outline",
+              },
+              timestamp: "2026-04-02T10:00:00Z",
+            },
+          ],
+        })}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    const expandButton = screen.getAllByRole("button").find((button) => button.textContent?.includes("展开"));
+    expect(expandButton).toBeTruthy();
+    await user.click(expandButton!);
+
+    expect(screen.getByText("讨论项状态")).toBeTruthy();
+    expect(screen.getByText(/当前讨论项已完成/)).toBeTruthy();
+    expect(screen.queryByText(/可在右侧“讨论项 \/ 验收项”查看/)).toBeNull();
+  });
+
   it("shows a pending assistant placeholder as soon as the message starts sending", async () => {
     const user = userEvent.setup();
     let releaseStream: (() => void) | null = null;
