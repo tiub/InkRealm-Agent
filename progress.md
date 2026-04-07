@@ -884,3 +884,54 @@
 ### Next
 - Decide whether `consensus_doc` should also project into legacy `public_material` views, or whether future UI should read unified content directly.
 - Design the first real UI consumers for chapter / entity / time / location filtering on top of the new scope index.
+## 2026-04-07 Implementation Track: Content Network Frontend Explorer
+
+### Started
+- Re-read the planning files and confirmed this should be tracked as a new execution lane rather than folded into the earlier prompt/state-management tracks.
+- Re-checked the current frontend entry points:
+- `react/src/pages/WorkDetail.tsx`
+- `react/src/pages/work-detail-view-state.ts`
+- `react/src/lib/types.ts`
+- Re-checked the current backend/frontend handoff for the unified content network:
+- snapshot already exposes `content_documents`, `content_blocks`, `content_relations`, and `content_scope_index`
+- no dedicated frontend consumer exists yet
+- Confirmed the current user-approved direction before editing:
+- add a top-level content-network workspace
+- let `entity_doc` browse by type/area
+- treat `state_doc` as a dedicated 状态台 instead of only another flat list
+
+### In Progress
+- Updating plan files for this track.
+- Preparing the frontend slice that adds:
+- a new `content` tab
+- URL/view-state support
+- a new content-network browser component
+- focused tests for the new workspace
+
+### Next
+- Implement `WorkDetail` and `work-detail-view-state.ts` support for the new `content` tab.
+- Add `ContentNetworkView.tsx` with v1 family/type/scope browsing.
+- Run focused frontend tests and `npm run build`.
+- Commit the slice with a detailed message once verification passes.
+
+### Completed
+- Added `react/src/components/ContentNetworkView.tsx`.
+- Added a new top-level `content` tab in `react/src/pages/WorkDetail.tsx`.
+- Extended `react/src/pages/work-detail-view-state.ts` so `content` is a first-class URL-backed tab.
+- Implemented v1 browsing behavior:
+- entity documents: type/search/list/detail
+- state documents: chapter/checkpoint/entity filtering plus slice detail
+- production/consensus documents: same content-browser surface
+- Added focused frontend coverage in:
+- `react/src/components/ContentNetworkView.test.tsx`
+- `react/src/pages/WorkDetail.test.tsx`
+
+### Verification
+- `node .\node_modules\typescript\lib\tsc.js -p tsconfig.app.json --noEmit` -> success
+- `npm run test -- src\components\ContentNetworkView.test.tsx src\pages\WorkDetail.test.tsx` -> `8 passed`
+- `npm run test` -> `55 passed`
+- `npm run build` -> success, generated `index-DGKo647-.js` and `index-4Pau3Fky.css`
+
+### Current Position
+- This frontend content-explorer slice is functionally landed.
+- The current UI is list/detail driven and scope-first; graph / timeline / map views remain future slices.

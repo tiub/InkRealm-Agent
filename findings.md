@@ -716,3 +716,50 @@
 ### 5. Snapshot exposure needs the whole graph, not just document rows
 - `content_documents` alone is not enough for later UI work.
 - `content_blocks`, `content_relations`, and a scope index are also required so future chapter/time/location/entity views can be built without another storage migration.
+## 2026-04-07 Content Network Frontend Findings
+
+### 1. The backend is already exposing enough data for a useful v1 frontend
+- `content_documents`, `content_blocks`, `content_relations`, and `content_scope_index` are already present in snapshot payloads.
+- The missing piece is not storage or API shape anymore; it is a frontend browsing model that turns these graph-like records into something usable.
+
+### 2. `entity_doc` and `state_doc` should not share exactly the same UI
+- `entity_doc` behaves like a stable knowledge library and fits list/detail browsing with type filters.
+- `state_doc` is closer to an operational console. The more useful first view is a slice view keyed by chapter / checkpoint / scope, not a flat document list.
+
+### 3. A dedicated `content` workspace is cleaner than hiding content-network UI inside overview or materials
+- `overview` is still a mixed summary surface.
+- `materials` is specifically about reviewed public materials.
+- The unified content network now has enough breadth that it deserves its own top-level workspace.
+
+### 4. The first frontend slice should prioritize scope navigation over relation visualization
+- The future model clearly points toward graph, time, geography, and entity cross-links.
+- But the current user problem is discoverability and operability.
+- A practical v1 should therefore start with family/type/scope filters and a strong detail panel before graph rendering.
+
+### 5. `state_sheet` needs two eventual reading modes, but v1 can land with one
+- The accepted product direction has two orthogonal needs:
+- “按阶段看所有实体状态”
+- “按实体看跨阶段状态”
+- For this slice, the safer first cut is the slice view:
+- pick chapter / checkpoint / other scope
+- show the matching state sheet
+- group its blocks by block subtype / entity-related scope
+
+### 6. Scope chips are the most important connective tissue in v1
+- The content network model is intentionally “作用域属性优先” rather than “属于哪个对象”.
+- The frontend detail panel therefore needs to surface scopes prominently, or the new model will still feel opaque.
+
+### 7. A unified list/detail shell works well across all four content families
+- Even though `entity_doc`, `state_doc`, `production_doc`, and `consensus_doc` have different semantics, a shared three-column shell still works:
+- left: family + filter controls
+- middle: filtered document list
+- right: selected document detail
+- This keeps the first slice learnable while still allowing `state_doc` to add family-specific filters.
+
+### 8. `state_doc` can share the same shell while still feeling like a 状态台
+- The key difference is not a separate page chrome.
+- The key difference is state-specific filters:
+- chapter
+- checkpoint
+- entity track
+- Once those are in place, `state_doc` already behaves differently enough from plain documents for v1.

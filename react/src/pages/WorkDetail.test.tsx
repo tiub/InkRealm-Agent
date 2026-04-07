@@ -88,6 +88,10 @@ vi.mock("@/components/PublicMaterialsView", () => ({
   ),
 }));
 
+vi.mock("@/components/ContentNetworkView", () => ({
+  default: () => <div data-testid="content-view">content network</div>,
+}));
+
 vi.mock("@/components/ProjectOverview", () => ({
   default: ({
     onJumpToChapter,
@@ -490,6 +494,14 @@ describe("WorkDetail URL view state", () => {
     await waitFor(() => {
       expect(fetchProjectSnapshot).toHaveBeenCalledWith("project-1", "stage2_outline", "post-outline");
     });
+  });
+
+  it("opens the content view directly from URL query", async () => {
+    setUrl("?project=project-1&tab=content");
+
+    renderWorkDetail();
+
+    expect(await screen.findByTestId("content-view")).toBeTruthy();
   });
 
   it("normalizes invalid room and post query values back into URL", async () => {

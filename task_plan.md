@@ -593,3 +593,74 @@
 - Decide whether prompt packs should later get explicit CRUD/review APIs like experience packs.
 - Decide whether optimizer should stay raw-text-on-raw-text for `REFS/TRACE`, or later add structured source extraction for repeated-failure clustering.
 - If accepted, commit this slice independently after the earlier skill-library slice.
+## 2026-04-07 Implementation Track: Content Network Frontend Explorer
+
+### Objective
+- Add a first real frontend browsing surface for the unified content network instead of only showing `document_id` hints in activity items.
+- Keep this slice frontend-only: consume the existing snapshot payload and do not change backend snapshot contracts.
+- Land a usable v1 that matches the current product direction:
+- `entity_doc` as a structured browser by type and scope
+- `state_doc` as a dedicated 状态台 with at least a first “切片视图”
+- `production_doc` / `consensus_doc` as browsable document families, but not yet full graph / map / timeline UI
+
+### Status
+- Track status: `in_progress`
+- Current phase: planning and implementation
+
+### Slice 1: Add a top-level content-network workspace
+- [ ] Add a new `content` tab to `WorkDetail` and URL/view-state support in `work-detail-view-state.ts`.
+- [ ] Create a dedicated frontend component for the new content-network workspace.
+- [ ] Keep the overall page layout stable; add the new view as another workspace panel rather than redesigning the whole screen.
+
+### Slice 2: Deliver v1 content explorer behavior
+- [ ] Build a family switch for:
+- `entity_doc`
+- `state_doc`
+- `production_doc`
+- `consensus_doc`
+- [ ] For `entity_doc`, provide:
+- type grouping
+- search
+- scope summary
+- list -> detail browsing
+- [ ] For `state_doc`, provide a dedicated 状态台 v1:
+- chapter selector
+- checkpoint selector
+- entity-type tab or block-type grouping
+- current slice detail panel
+- [ ] For `production_doc` / `consensus_doc`, provide:
+- type filtering
+- list/detail browsing
+- relation and scope summary
+- [ ] Reuse existing snapshot data only:
+- `content_documents`
+- `content_blocks`
+- `content_relations`
+- `content_scope_index`
+
+### Slice 3: Testing and verification
+- [ ] Add focused component tests for the new content-network view.
+- [ ] Extend `WorkDetail` tests so the new `content` tab participates in URL/view-state coverage.
+- [ ] Run focused frontend tests.
+- [ ] Run `npm run build`.
+
+### Guardrails
+- Do not change backend APIs or add new snapshot fields in this slice.
+- Do not fold this work back into posts/materials/channel UX cleanup.
+- Do not jump straight to graph / map / timeline rendering in v1.
+- Prefer a clear browsing model first, then expand into richer visualization later.
+
+### Completion Notes
+- Landed a new top-level `content` workspace in `WorkDetail` and wired it into URL/view-state handling.
+- Added `ContentNetworkView.tsx` as the first dedicated unified-content browser.
+- Implemented first-pass browsing for:
+- `entity_doc`
+- `state_doc`
+- `production_doc`
+- `consensus_doc`
+- Added focused frontend coverage for both the new component and the new `content` tab route.
+- Verified with:
+- `node .\node_modules\typescript\lib\tsc.js -p tsconfig.app.json --noEmit`
+- `npm run test -- src\components\ContentNetworkView.test.tsx src\pages\WorkDetail.test.tsx`
+- `npm run test`
+- `npm run build`

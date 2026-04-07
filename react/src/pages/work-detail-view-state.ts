@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 
 import type { ProjectSnapshot } from "@/lib/types";
 
-export type NavTab = "channels" | "posts" | "materials" | "overview" | "chapters";
+export type NavTab = "channels" | "posts" | "materials" | "content" | "overview" | "chapters";
 
 export interface WorkDetailViewState {
   tab: NavTab;
@@ -34,7 +34,7 @@ type ViewStateUpdater =
 
 const WORK_DETAIL_VIEW_STORAGE_KEY = "agentworld:work-detail-view";
 const DEFAULT_TAB: NavTab = "channels";
-const VALID_TABS = new Set<NavTab>(["channels", "posts", "materials", "overview", "chapters"]);
+const VALID_TABS = new Set<NavTab>(["channels", "posts", "materials", "content", "overview", "chapters"]);
 const VIEW_QUERY_KEYS = ["tab", "room", "post", "chapter"] as const;
 
 function normalizeNullableString(value: string | null | undefined): string | null {

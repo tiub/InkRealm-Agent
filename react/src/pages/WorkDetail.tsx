@@ -4,6 +4,7 @@ import {
   Bot,
   BookText,
   FileText,
+  GitBranch,
   Hash,
   LayoutDashboard,
   LibraryBig,
@@ -16,6 +17,7 @@ import { toast } from "sonner";
 import ChannelDiscussion from "@/components/ChannelDiscussion";
 import ChapterDetail from "@/components/ChapterDetail";
 import ChannelPostWorkspace from "@/components/ChannelPostWorkspace";
+import ContentNetworkView from "@/components/ContentNetworkView";
 import ProjectOverview from "@/components/ProjectOverview";
 import PublicMaterialsView from "@/components/PublicMaterialsView";
 import { Button } from "@/components/ui/button";
@@ -247,6 +249,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     { id: "channels", label: "频道讨论", icon: Hash },
     { id: "posts", label: "频道帖子", icon: FileText },
     { id: "materials", label: "公共资料", icon: LibraryBig },
+    { id: "content", label: "内容网络", icon: GitBranch },
     { id: "overview", label: "项目概览", icon: LayoutDashboard },
     { id: "chapters", label: "章节细节", icon: BookText },
   ];
@@ -424,6 +427,8 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
               onOpenPost={handleOpenPost}
             />
           ) : null}
+
+          {activeTab === "content" ? <ContentNetworkView snapshot={snapshot} /> : null}
 
           {activeTab === "overview" ? (
             <ProjectOverview
