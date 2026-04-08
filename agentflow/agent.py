@@ -223,7 +223,15 @@ class Agent(Processor):
                 chain_id=packet.chain_id
             )
             for key, value in packet.metadata.items():
-                if key in {"requester", "tool_name", "tool_call_id", "batch_id", "batch_origin_id"}:
+                if key in {
+                    "requester",
+                    "tool_name",
+                    "tool_call_id",
+                    "batch_id",
+                    "batch_origin_id",
+                    "force_tool_choice_required",
+                    "preferred_tool_name",
+                }:
                     continue
                 call_packet.add_metadata(key, value)
             call_packet.add_metadata("requester", self.sender_id)
@@ -246,8 +254,9 @@ class Agent(Processor):
         tools = self._get_available_schemas()
 
         chat_kwargs: Dict[str, Any] = {}
-        if self._should_force_tool_choice(packet, tools):
-            chat_kwargs["tool_choice"] = "required"
+        tool_choice = self._resolve_tool_choice(packet, tools)
+        if tool_choice is not None:
+            chat_kwargs["tool_choice"] = tool_choice
 
         response = await self.llm.chat(messages, tools=tools, **chat_kwargs)
 
@@ -272,8 +281,9 @@ class Agent(Processor):
         messages = self._build_messages(packet)
         tools = self._get_available_schemas()
         chat_kwargs: Dict[str, Any] = {}
-        if self._should_force_tool_choice(packet, tools):
-            chat_kwargs["tool_choice"] = "required"
+        tool_choice = self._resolve_tool_choice(packet, tools)
+        if tool_choice is not None:
+            chat_kwargs["tool_choice"] = tool_choice
 
         def on_token(token: str) -> None:
             stream_packet = self._create_packet(
@@ -326,13 +336,41 @@ class Agent(Processor):
         packet: InfoPacket,
         tools: Optional[List[Dict[str, Any]]],
     ) -> bool:
-        if not self.force_tool_choice_on_first_turn or not tools:
+        if not tools:
+            return False
+        if bool(packet.get_metadata("force_tool_choice_required")):
+            return True
+        if not self.force_tool_choice_on_first_turn:
             return False
         if packet.type == PacketType.CALL and self._is_call_packet_for_current_agent(packet):
             return True
         if packet.type == PacketType.NORMAL and packet.sender_id != self.sender_id and not self._is_all_result_packet(packet):
             return True
         return False
+
+    def _resolve_tool_choice(
+        self,
+        packet: InfoPacket,
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> Any:
+        if not tools:
+            return None
+
+        preferred_tool_name = str(packet.get_metadata("preferred_tool_name") or "").strip()
+        if preferred_tool_name:
+            available_tool_names = {
+                str(function.get("name") or "").strip()
+                for tool in tools
+                if isinstance(tool, dict)
+                for function in [tool.get("function")]
+                if isinstance(function, dict)
+            }
+            if preferred_tool_name in available_tool_names:
+                return {"type": "function", "function": {"name": preferred_tool_name}}
+
+        if self._should_force_tool_choice(packet, tools):
+            return "required"
+        return None
 
     def _get_chain_packets_for_messages(self, packet: InfoPacket) -> List[InfoPacket]:
         memory_plugin = self._get_memory_plugin()

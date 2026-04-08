@@ -310,6 +310,52 @@
 ## 2026-04-07 Addendum: Unified Content Network v1
 - New execution track: introduce the unified content-network model as the primary creative-content layer for `agentworld_app`.
 - Scope landed in this slice:
+
+## 2026-04-08 Addendum: Browser Validation And Submission Gate
+
+### Status
+- This slice is now the active closure track for the recent send / regenerate / tool-call stability fixes.
+- Shipping gate for this slice is explicitly tightened:
+- real browser validation must pass before the work counts as done
+- passing tests alone are not sufficient
+
+### Completed
+- Confirmed the current high-risk regression surface is concentrated in:
+- room send flow
+- enter-to-send behavior
+- regenerate flow
+- tool-call execution visibility
+- assistant reply persistence after streaming
+- Confirmed the current fix direction is correct at the SDK / adapter layer rather than as another frontend-only patch:
+- `agentflow/llm/openai_adapter.py` now tolerates OpenAI-compatible providers that emit pseudo tool calls as plain text
+- text forms such as `[Tool Call] ...` and JSON-shaped `{"name": ..., "arguments": ...}` are normalized back into real tool calls
+- Created and reused a real browser validation track under `tmp/browser-validation/20260408-live/`
+- Re-validated live project interaction instead of relying only on mocked tests or API assertions
+
+### Remaining To Close
+- Update plan/progress/findings and the local project-understanding document with this validation standard
+- Re-run the critical automated suites after the latest browser verification
+- Submit the current tracked fixes as a detailed commit
+
+### Guardrails
+- Do not treat "UI looks less broken after refresh" as success
+- Do not submit screenshot dumps or `tmp/` evidence by default unless explicitly needed
+- Keep the fix centered on shared runtime / adapter behavior when the bug is cross-provider or cross-room
+
+## 2026-04-08 Addendum: Project Entry URL Sync
+
+### Status
+- Landed as part of this same closure slice.
+
+### Completed
+- Fixed the project-entry URL race by moving project selection sync onto React Router state in `react/src/pages/Index.tsx`
+- Added immediate `projects` query backfill for newly created projects so create-and-enter does not depend on list refetch timing
+- Added focused frontend regression coverage in `react/src/pages/Index.test.tsx`
+- Re-validated in a real browser session that create -> enter workspace now keeps the `project` query parameter
+
+### Remaining Follow-up
+- Browser automation accessibility refs are still less reliable than DOM-triggered clicks for some hover-heavy card actions
+- That is now an automation ergonomics issue, not the current product-state bug
 - added unified persistence for `ContentDocument / ContentRevision / ContentBlock / ContentRelation / ContentScope`
 - completed `ContentNetworkService` with legacy backfill, native save/query/read flows, and snapshot payload generation
 - wired new semantic runtime tools:

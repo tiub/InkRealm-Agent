@@ -1,32 +1,49 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 
 import { createProject, deleteProject, fetchHealth, listProjects } from "@/lib/api";
-import type { CreateProjectInput } from "@/lib/types";
+import type { CreateProjectInput, NovelProject } from "@/lib/types";
 import WorkDetail from "./WorkDetail";
 import WorksLibrary from "./WorksLibrary";
 
 const PROJECT_PARAM = "project";
+const WORK_DETAIL_QUERY_KEYS = ["tab", "room", "post", "chapter"] as const;
 
-function readSelectedProject() {
-  const params = new URLSearchParams(window.location.search);
+function readSelectedProject(search: string) {
+  const params = new URLSearchParams(search);
   return params.get(PROJECT_PARAM);
 }
 
-function writeSelectedProject(projectId: string | null) {
-  const url = new URL(window.location.href);
+function buildSelectedProjectSearch(search: string, projectId: string | null) {
+  const params = new URLSearchParams(search);
   if (projectId) {
-    url.searchParams.set(PROJECT_PARAM, projectId);
+    params.set(PROJECT_PARAM, projectId);
   } else {
-    url.searchParams.delete(PROJECT_PARAM);
+    params.delete(PROJECT_PARAM);
+    for (const key of WORK_DETAIL_QUERY_KEYS) {
+      params.delete(key);
+    }
   }
-  window.history.replaceState({}, "", url);
+  const next = params.toString();
+  return next ? `?${next}` : "";
 }
 
 const Index = () => {
+  const location = useLocation();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => readSelectedProject());
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => readSelectedProject(window.location.search));
+  const updateSelectedProjectId = useCallback((projectId: string | null) => {
+    navigate(
+      {
+        search: buildSelectedProjectSearch(location.search, projectId),
+      },
+      { replace: true }
+    );
+    setSelectedProjectId(projectId);
+  }, [location.search, navigate]);
 
   const projectsQuery = useQuery({
     queryKey: ["projects"],
@@ -42,8 +59,13 @@ const Index = () => {
     mutationFn: (input: CreateProjectInput) => createProject(input),
     onSuccess: (snapshot) => {
       queryClient.setQueryData(["snapshot", snapshot.project.project_id], snapshot);
+      queryClient.setQueryData<NovelProject[]>(["projects"], (current) => {
+        const nextProject = snapshot.project;
+        const existing = current ?? [];
+        return [nextProject, ...existing.filter((project) => project.project_id !== nextProject.project_id)];
+      });
       queryClient.invalidateQueries({ queryKey: ["projects"] });
-      setSelectedProjectId(snapshot.project.project_id);
+      updateSelectedProjectId(snapshot.project.project_id);
       toast.success(`已创建作品《${snapshot.project.title}》`);
     },
     onError: (error: Error) => {
@@ -57,7 +79,7 @@ const Index = () => {
       queryClient.removeQueries({ queryKey: ["snapshot", projectId] });
       queryClient.invalidateQueries({ queryKey: ["projects"] });
       if (selectedProjectId === projectId) {
-        setSelectedProjectId(null);
+        updateSelectedProjectId(null);
       }
       toast.success(`已删除作品《${result.title}》`);
     },
@@ -67,8 +89,11 @@ const Index = () => {
   });
 
   useEffect(() => {
-    writeSelectedProject(selectedProjectId);
-  }, [selectedProjectId]);
+    const nextSelectedProjectId = readSelectedProject(location.search);
+    if (nextSelectedProjectId !== selectedProjectId) {
+      setSelectedProjectId(nextSelectedProjectId);
+    }
+  }, [location.search, selectedProjectId]);
 
   useEffect(() => {
     if (!projectsQuery.data?.length) {
@@ -77,17 +102,20 @@ const Index = () => {
     if (!selectedProjectId) {
       return;
     }
+    if (projectsQuery.isFetching) {
+      return;
+    }
     if (!projectsQuery.data.some((project) => project.project_id === selectedProjectId)) {
-      const timer = window.setTimeout(() => setSelectedProjectId(null), 0);
+      const timer = window.setTimeout(() => updateSelectedProjectId(null), 0);
       return () => window.clearTimeout(timer);
     }
-  }, [projectsQuery.data, selectedProjectId]);
+  }, [projectsQuery.data, projectsQuery.isFetching, selectedProjectId, updateSelectedProjectId]);
 
   if (selectedProjectId) {
     return (
       <WorkDetail
         projectId={selectedProjectId}
-        onBack={() => setSelectedProjectId(null)}
+        onBack={() => updateSelectedProjectId(null)}
       />
     );
   }
@@ -100,7 +128,7 @@ const Index = () => {
       onCreateProject={(input) => createProjectMutation.mutateAsync(input)}
       onDeleteProject={(projectId) => deleteProjectMutation.mutateAsync(projectId)}
       deletingProjectId={deleteProjectMutation.isPending ? (deleteProjectMutation.variables ?? null) : null}
-      onSelectProject={(projectId) => setSelectedProjectId(projectId)}
+      onSelectProject={(projectId) => updateSelectedProjectId(projectId)}
       isCreating={createProjectMutation.isPending}
     />
   );

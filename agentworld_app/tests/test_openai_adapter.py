@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -46,6 +47,15 @@ class FakeClient:
                 completion_result=completion_result,
             )
         )
+
+
+class ClosableFakeClient(FakeClient):
+    def __init__(self):
+        super().__init__(stream_result=EmptyAsyncStream(), completion_result=SimpleNamespace(choices=[]))
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
 
 
 @pytest.mark.asyncio
@@ -111,3 +121,56 @@ def test_extract_text_tool_calls_accepts_index_suffix_in_tool_name():
     assert len(tool_calls) == 1
     assert tool_calls[0].name == "trad_xuanhuan_strategist_agent"
     assert tool_calls[0].get_arguments_dict() == {"request": "expand world rules"}
+
+
+def test_extract_text_tool_calls_accepts_brace_payload_without_arguments_keyword():
+    tool_calls = OpenAIAdapter._extract_text_tool_calls(
+        '[Tool Call] list_project_agents:0 {"kind":"specialist"}'
+    )
+
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    assert tool_calls[0].name == "list_project_agents"
+    assert tool_calls[0].get_arguments_dict() == {"kind": "specialist"}
+
+
+def test_extract_text_tool_calls_accepts_single_json_object_payload():
+    tool_calls = OpenAIAdapter._extract_text_tool_calls(
+        '{"name":"ensure_specialist_agent","arguments":{"specialty":"史学结构","invite_to_channel":true},"id":"ensure_specialist_agent:1"}'
+    )
+
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    assert tool_calls[0].name == "ensure_specialist_agent"
+    assert tool_calls[0].id == "ensure_specialist_agent:1"
+    assert tool_calls[0].get_arguments_dict() == {"specialty": "史学结构", "invite_to_channel": True}
+
+
+def test_ensure_client_returns_fresh_client_per_asyncio_run(monkeypatch: pytest.MonkeyPatch):
+    created_clients: list[ClosableFakeClient] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            client = ClosableFakeClient()
+            created_clients.append(client)
+            self.chat = client.chat
+            self.close = client.close
+
+    import openai
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", FakeAsyncOpenAI)
+
+    adapter = OpenAIAdapter(model="kimi-k2", api_key="test", base_url="https://example.invalid")
+
+    async def create_and_close_client():
+        client = await adapter._ensure_client()
+        await adapter._close_client(client)
+        return client
+
+    first_client = asyncio.run(create_and_close_client())
+    second_client = asyncio.run(create_and_close_client())
+
+    assert first_client is not second_client
+    assert len(created_clients) == 2
+    assert created_clients[0].closed is True
+    assert created_clients[1].closed is True

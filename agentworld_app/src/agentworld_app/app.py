@@ -357,10 +357,13 @@ def wait_for_next_normal_packet(
                 absolute_deadline = min(max_absolute_deadline, max(absolute_deadline, now + idle_timeout * 2))
 
         now = time.time()
-        if now >= absolute_deadline or now >= idle_deadline:
+        if now >= absolute_deadline:
+            break
+        if not allow_terminal_response and now >= idle_deadline:
             break
 
-        next_poll_in = min(0.1, max(0.01, min(absolute_deadline, idle_deadline) - now))
+        next_deadline = absolute_deadline if allow_terminal_response else min(absolute_deadline, idle_deadline)
+        next_poll_in = min(0.1, max(0.01, next_deadline - now))
         time.sleep(next_poll_in)
 
     if allow_terminal_response and latest_response_candidate is not None:

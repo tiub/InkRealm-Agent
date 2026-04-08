@@ -355,6 +355,35 @@
 ### 1. The half-finished variant extraction was the direct source of the frontend breakage
 - `buttonVariants` and `toggleVariants` had already been moved out of the component files.
 - The app only broke because `pagination.tsx` and `toggle-group.tsx` were still importing those symbols from the old component modules.
+
+## 2026-04-08 Browser Validation Findings
+
+### 1. 这轮剩余高风险问题的真正根因在适配器层，不在前端显示层
+- OpenAI-compatible provider 在部分响应里会把工具调用伪装成普通文本。
+- 如果不在 `agentflow/llm/openai_adapter.py` 统一识别并归一化，前端再怎么补展示，也只会看到“像工具调用的文本”，不会有真实工具执行结果。
+
+### 2. “刷新后正常”本身就是一个故障信号
+- 这类现象说明运行期状态和持久化状态没有在同一时刻被前端正确消费。
+- 当前已验证通过的修复路径表明，问题不只是流式渲染，而是“assistant/tool 结果有没有真正落链、有没有被前端及时拿到”。
+
+### 3. 真实浏览器验证比单测更能暴露发送链和流式链的组合问题
+- 单测可以证明接口和组件局部逻辑正确。
+- 但像“重新生成后一直转圈”“工具看起来调用了其实没执行”“assistant 回复半截卡住”这类问题，只有真实页面联调才能有效发现。
+
+### 4. 当前最重要的交付标准已经变化
+- 之前的默认完成标准更偏向代码和测试通过。
+- 用户现在明确把“真实浏览器验证 + 截图复核”提升为交付门槛。
+- 这意味着后续每次涉及会话、流式、工具调用、前端状态切换的改动，都要默认带一轮真实浏览器检查。
+
+## 2026-04-08 Router URL Sync Findings
+
+### 1. `Index` 直接写 `window.history` 会和 `WorkDetail` 的 React Router 导航打架
+- 进入项目时，`Index` 想补 `project=...`，`WorkDetail` 又会立刻用 Router 写入 `tab/room/post/chapter`。
+- 两边不共用同一套 Router 状态时，最终 URL 会丢掉 `project`，表现成“已经进了工作台，但地址栏像没进项目”。
+
+### 2. 正确修法不是继续赌 effect 时序，而是让 `project` 也走 Router
+- 选中项目、返回作品库、删除当前项目导致的退出，都应该通过 Router 同步更新查询参数。
+- 只要 `project` 不在同一条 Router 状态链里，后续还会继续出现刷新丢上下文的问题。
 - This was a true “interrupted maintenance slice”, not a broader architectural regression.
 
 ### 2. The shared UI primitive warning cleanup is now complete

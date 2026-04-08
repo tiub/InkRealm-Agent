@@ -422,6 +422,29 @@ describe("useConversationController", () => {
     expect(screen.getByLabelText("status").textContent).toBe("sync_failed_but_persisted");
   });
 
+  it("restores the draft when the stream closes without a terminal event", async () => {
+    const user = userEvent.setup();
+
+    vi.mocked(streamChat).mockRejectedValue(new Error("Stream ended without terminal event."));
+
+    render(
+      <Harness
+        roomStage="stage1_world"
+        chainId="chain-room"
+        fetchLatestSnapshot={vi.fn()}
+        onSnapshotChange={vi.fn()}
+      />
+    );
+
+    await user.type(screen.getByRole("textbox", { name: "draft" }), "retry me");
+    await user.click(screen.getByRole("button", { name: "send" }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("status").textContent).toBe("failed_not_persisted");
+    });
+    expect((screen.getByRole("textbox", { name: "draft" }) as HTMLInputElement).value).toBe("retry me");
+  });
+
   it("rolls back only against the active chain context", async () => {
     const user = userEvent.setup();
     const refreshedSnapshot = createSnapshot("rolled-back");

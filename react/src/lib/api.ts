@@ -722,6 +722,13 @@ async function streamRequest(path: string, body: unknown, handlers: StreamHandle
   if (tail) {
     const payload = JSON.parse(tail.data) as ChatJobResponse;
     dispatchStreamEvent(tail.event, payload, handlers);
+    if (tail.event === "complete" || tail.event === "error") {
+      terminalEventSeen = true;
+    }
+  }
+
+  if (!terminalEventSeen) {
+    throw new Error("Stream ended without terminal event.");
   }
 }
 

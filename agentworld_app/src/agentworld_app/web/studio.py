@@ -12,7 +12,13 @@ from typing import Callable, Optional
 
 from agentflow import PacketType, get_chain_packets
 
-from ..app import AgentWorldBackend, count_normal_packets, wait_for_next_normal_packet, wait_for_next_normal_reply
+from ..app import (
+    AgentWorldBackend,
+    _is_visible_normal,
+    count_normal_packets,
+    wait_for_next_normal_packet,
+    wait_for_next_normal_reply,
+)
 from ..config import AppConfig
 from ..domain.review_policy import REVIEW_POLICY_METADATA_KEY, merge_review_policy, read_review_policy
 from ..domain.room_services import room_stage_rank
@@ -489,6 +495,113 @@ class AgentWorldStudio:
             "acceptance_review_basis_created_at": str(latest_result.get("created_at") or "").strip(),
         }
 
+    def _infer_tool_execution_metadata(self, user_message: str) -> dict[str, object]:
+        text = str(user_message or "").strip()
+        if not text:
+            return {}
+
+        lowered = text.lower()
+        has_blocker_escape = any(
+            phrase in text or phrase in lowered
+            for phrase in (
+                "如果不能",
+                "如果还不能",
+                "如果现在还不能",
+                "不行就",
+                "缺什么",
+                "缺少什么",
+                "if you can't",
+                "if you cannot",
+                "if it can't",
+                "if it cannot",
+                "if this can't",
+                "if this cannot",
+                "missing",
+                "what is missing",
+            )
+        )
+
+        preferred_tool_name = ""
+        requires_tool_first = False
+
+        outline_creation_requested = (
+            ("大纲" in text or "outline" in lowered)
+            and any(
+                phrase in text or phrase in lowered
+                for phrase in (
+                    "整理成正式",
+                    "写成",
+                    "扩写成",
+                    "生成",
+                    "补成",
+                    "整理为",
+                    "整理成",
+                    "formal outline",
+                    "official outline",
+                    "write into",
+                    "turn into",
+                    "draft",
+                    "create",
+                )
+            )
+        )
+        commit_requested = any(
+            phrase in text or phrase in lowered
+            for phrase in (
+                "保存",
+                "落库",
+                "复核",
+                "评审",
+                "发起复核",
+                "发起评审",
+                "save",
+                "persist",
+                "request review",
+                "start review",
+                "review",
+            )
+        )
+        if outline_creation_requested and commit_requested:
+            preferred_tool_name = "save_production_doc"
+            requires_tool_first = True
+
+        if not requires_tool_first and not has_blocker_escape:
+            if "complete_acceptance_item" in lowered or any(
+                phrase in text or phrase in lowered
+                for phrase in ("直接完结", "立即完结", "完结这条验收", "完结该验收", "complete acceptance", "complete this item")
+            ):
+                preferred_tool_name = "complete_acceptance_item"
+                requires_tool_first = True
+            elif "advance_story_stage" in lowered or any(
+                phrase in text or phrase in lowered
+                for phrase in ("推进阶段", "进入下一阶段", "切到下一阶段", "advance stage", "next stage")
+            ):
+                preferred_tool_name = "advance_story_stage"
+                requires_tool_first = True
+            elif "create_rollback_request" in lowered or any(
+                phrase in text or phrase in lowered
+                for phrase in ("创建 rollback", "创建回退", "发起回退", "发起打回", "create rollback", "open rollback")
+            ):
+                preferred_tool_name = "create_rollback_request"
+                requires_tool_first = True
+            elif "resolve_rollback_request" in lowered or any(
+                phrase in text or phrase in lowered
+                for phrase in ("解决 rollback", "关闭 rollback", "恢复下游", "解除回退", "resolve rollback", "close rollback")
+            ):
+                preferred_tool_name = "resolve_rollback_request"
+                requires_tool_first = True
+
+        if not requires_tool_first:
+            return {}
+
+        payload: dict[str, object] = {
+            "force_tool_choice_required": True,
+            "explicit_tool_action": True,
+        }
+        if preferred_tool_name:
+            payload["preferred_tool_name"] = preferred_tool_name
+        return payload
+
     def _build_internal_message(
         self,
         project_id: str,
@@ -497,6 +610,7 @@ class AgentWorldStudio:
         acceptance_item_id: str | None = None,
         post_id: str | None = None,
         allow_room_default: bool = True,
+        tool_execution_metadata: dict[str, object] | None = None,
     ) -> str:
         project = self.backend.get_project(project_id)
         room = self.backend.services.room_service.get_room_by_stage(project_id, room_stage)
@@ -581,6 +695,17 @@ class AgentWorldStudio:
         posts_block = ""
         if room_post_lines:
             posts_block = "\n<<ROOM_POSTS>>\n" + "\n".join(room_post_lines) + "\n<<END_ROOM_POSTS>>"
+        tool_policy_block = ""
+        if tool_execution_metadata and bool(tool_execution_metadata.get("explicit_tool_action")):
+            preferred_tool_name = str(tool_execution_metadata.get("preferred_tool_name") or "").strip()
+            tool_policy_block = "\n<<TOOL_EXECUTION_POLICY>>\nexplicit_tool_action=true\n"
+            if preferred_tool_name:
+                tool_policy_block += f"preferred_first_tool={preferred_tool_name}\n"
+            tool_policy_block += (
+                "rule=本轮用户明确要求执行动作而不是继续讨论。若能执行，请先调用必要工具，再根据工具返回继续后续步骤；"
+                "不要先口头声称“已经保存/已复核/已推进”。如果缺少前置条件，只能明确说明缺什么。\n"
+                "<<END_TOOL_EXECUTION_POLICY>>"
+            )
         return (
             f"<<ROOM_CONTEXT>> project_title={project.title if project else ''} "
             f"project_genre={project.genre if project else ''} "
@@ -594,7 +719,7 @@ class AgentWorldStudio:
             f"room_acceptance_completed={room_acceptance_summary.get('is_completed', False)} "
             f"project_pending_acceptance_rooms={','.join(project_acceptance_summary.get('pending_room_stages', []))} "
             f"rollback_blocking_room_stage={rollback_summary.get('blocking_target_room_stage') or ''}"
-            f"{acceptance_block}{post_block}{materials_block}{posts_block}\n\n"
+            f"{acceptance_block}{post_block}{materials_block}{posts_block}{tool_policy_block}\n\n"
             f"{user_message.strip()}"
         )
 
@@ -634,6 +759,26 @@ class AgentWorldStudio:
                 continue
             packet.add_metadata(str(key), value)
         runtime.workspace.input(packet)
+
+    def _is_empty_reply_error(self, exc: Exception) -> bool:
+        return "智能体返回了空回复" in str(exc)
+
+    def _recover_visible_reply_packet(
+        self,
+        runtime: NovelRuntime,
+        chain_id: str,
+        previous_packet_ids: set[str],
+    ):
+        candidates = [
+            packet
+            for packet in get_chain_packets(runtime.workspace, chain_id)
+            if packet.id not in previous_packet_ids
+            and _is_visible_normal(packet)
+            and str(packet.sender_id) not in {"user", "user_proxy_agent", "user_proxy"}
+        ]
+        if not candidates:
+            return None
+        return candidates[-1]
 
     def _follow_agent_mentions(
         self,
@@ -1054,6 +1199,7 @@ class AgentWorldStudio:
         acceptance_request_metadata = self._acceptance_request_metadata(resolved_acceptance_item)
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
+        tool_execution_metadata = self._infer_tool_execution_metadata(display_message or message)
         request_message = self._build_internal_message(
             project_id,
             stage,
@@ -1061,6 +1207,7 @@ class AgentWorldStudio:
             acceptance_item_id=resolved_acceptance_item_id,
             post_id=post_id,
             allow_room_default=allow_room_default_acceptance,
+            tool_execution_metadata=tool_execution_metadata,
         )
         previous_count = count_normal_packets(session.runtime, active_chain_id, [target_processor])
         previous_error_ids = {
@@ -1077,29 +1224,37 @@ class AgentWorldStudio:
             target_processor=target_processor,
             acceptance_item_id=resolved_acceptance_item_id,
             display_content=display_message or message.strip(),
-            extra_metadata=acceptance_request_metadata,
+            extra_metadata={**acceptance_request_metadata, **tool_execution_metadata},
         )
-        reply_packet = wait_for_next_normal_packet(
-            session.runtime,
-            chain_id=active_chain_id,
-            previous_count=previous_count,
-            timeout=timeout,
-            sender_prefixes=[target_processor],
-            max_total_timeout=max(timeout * 2, timeout + 20.0),
-            existing_error_ids=previous_error_ids,
-            existing_packet_ids=previous_packet_ids,
-            allow_terminal_response=True,
-        )
-        reply_packet, session = self._follow_agent_mentions(
-            session=session,
-            project_id=project_id,
-            stage=stage,
-            chain_id=active_chain_id,
-            initial_packet=reply_packet,
-            initial_target=target_processor,
-            timeout=timeout,
-            acceptance_item_id=resolved_acceptance_item_id,
-        )
+        try:
+            reply_packet = wait_for_next_normal_packet(
+                session.runtime,
+                chain_id=active_chain_id,
+                previous_count=previous_count,
+                timeout=timeout,
+                sender_prefixes=[target_processor],
+                max_total_timeout=max(timeout * 2, timeout + 20.0),
+                existing_error_ids=previous_error_ids,
+                existing_packet_ids=previous_packet_ids,
+                allow_terminal_response=True,
+            )
+            reply_packet, session = self._follow_agent_mentions(
+                session=session,
+                project_id=project_id,
+                stage=stage,
+                chain_id=active_chain_id,
+                initial_packet=reply_packet,
+                initial_target=target_processor,
+                timeout=timeout,
+                acceptance_item_id=resolved_acceptance_item_id,
+            )
+        except RuntimeError as exc:
+            if not self._is_empty_reply_error(exc):
+                raise
+            session = self._get_or_create_session(project_id)
+            reply_packet = self._recover_visible_reply_packet(session.runtime, active_chain_id, previous_packet_ids)
+            if reply_packet is None:
+                raise
         reply = str(reply_packet.content)
         session = self._get_or_create_session(project_id)
         stage_advance = self._extract_stage_advance(session.runtime, active_chain_id, previous_packet_ids)
@@ -1617,11 +1772,32 @@ class AgentWorldStudio:
         metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
         return {"steps": steps, "snapshot": self.get_snapshot(project_id), "metrics": metrics}
 
-    def _mark_stale_job_if_needed(self, job: dict, stale_after_seconds: float = 120.0) -> dict:
+    def _mark_stale_job_if_needed(
+        self,
+        job: dict,
+        stale_after_seconds: float = 120.0,
+        max_running_seconds: float | None = None,
+    ) -> dict:
         if job["status"] != "running":
             return job
+        now = datetime.now()
+        created_at = datetime.fromisoformat(job["created_at"])
         updated_at = datetime.fromisoformat(job["updated_at"])
-        if (datetime.now() - updated_at).total_seconds() <= stale_after_seconds:
+        total_age_seconds = (now - created_at).total_seconds()
+        if max_running_seconds is not None and total_age_seconds > max_running_seconds:
+            persisted = self.backend.services.background_job_service.upsert(
+                job_id=job["job_id"],
+                project_id=job["project_id"],
+                kind=job["kind"],
+                chain_id=job["chain_id"],
+                status="failed",
+                payload=job.get("payload", {}),
+                result=job.get("result"),
+                steps=job.get("steps", []),
+                error="Background job exceeded the maximum runtime and was closed automatically.",
+            )
+            return persisted.to_dict()
+        if (now - updated_at).total_seconds() <= stale_after_seconds:
             return job
         persisted = self.backend.services.background_job_service.upsert(
             job_id=job["job_id"],
@@ -2870,6 +3046,7 @@ class AgentWorldStudio:
         acceptance_request_metadata = self._acceptance_request_metadata(resolved_acceptance_item)
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
+        tool_execution_metadata = self._infer_tool_execution_metadata(display_message or source_message)
         request_message = self._build_internal_message(
             project_id,
             stage,
@@ -2877,6 +3054,7 @@ class AgentWorldStudio:
             acceptance_item_id=resolved_acceptance_item_id,
             post_id=post_id,
             allow_room_default=allow_room_default_acceptance,
+            tool_execution_metadata=tool_execution_metadata,
         )
         previous_count = count_normal_packets(session.runtime, regenerated_chain_id, [target_processor])
         previous_error_ids = {
@@ -2895,28 +3073,36 @@ class AgentWorldStudio:
             target_processor=target_processor,
             acceptance_item_id=resolved_acceptance_item_id,
             hidden_from_snapshot=True,
-            extra_metadata=acceptance_request_metadata,
+            extra_metadata={**acceptance_request_metadata, **tool_execution_metadata},
         )
-        reply_packet = wait_for_next_normal_packet(
-            session.runtime,
-            chain_id=regenerated_chain_id,
-            previous_count=previous_count,
-            timeout=timeout,
-            sender_prefixes=[target_processor],
-            max_total_timeout=max(timeout * 2, timeout + 20.0),
-            existing_error_ids=previous_error_ids,
-            allow_terminal_response=True,
-        )
-        reply_packet, session = self._follow_agent_mentions(
-            session=session,
-            project_id=project_id,
-            stage=stage,
-            chain_id=regenerated_chain_id,
-            initial_packet=reply_packet,
-            initial_target=target_processor,
-            timeout=timeout,
-            acceptance_item_id=resolved_acceptance_item_id,
-        )
+        try:
+            reply_packet = wait_for_next_normal_packet(
+                session.runtime,
+                chain_id=regenerated_chain_id,
+                previous_count=previous_count,
+                timeout=timeout,
+                sender_prefixes=[target_processor],
+                max_total_timeout=max(timeout * 2, timeout + 20.0),
+                existing_error_ids=previous_error_ids,
+                allow_terminal_response=True,
+            )
+            reply_packet, session = self._follow_agent_mentions(
+                session=session,
+                project_id=project_id,
+                stage=stage,
+                chain_id=regenerated_chain_id,
+                initial_packet=reply_packet,
+                initial_target=target_processor,
+                timeout=timeout,
+                acceptance_item_id=resolved_acceptance_item_id,
+            )
+        except RuntimeError as exc:
+            if not self._is_empty_reply_error(exc):
+                raise
+            session = self._get_or_create_session(project_id)
+            reply_packet = self._recover_visible_reply_packet(session.runtime, regenerated_chain_id, previous_packet_ids)
+            if reply_packet is None:
+                raise
         reply = str(reply_packet.content)
         session = self._get_or_create_session(project_id)
         stage_advance = self._extract_stage_advance(session.runtime, regenerated_chain_id, previous_packet_ids)
@@ -3178,7 +3364,17 @@ class AgentWorldStudio:
         job = self.backend.services.background_job_service.get(job_id)
         if job is None or job.kind not in {"chat", "chat_regenerate"}:
             raise ValueError(f"Unknown job_id: {job_id}")
-        payload = self._mark_stale_job_if_needed(job.to_dict(), stale_after_seconds=max(90.0, float(job.payload.get("timeout", 60.0)) + 20.0))
+        try:
+            requested_timeout = float(job.payload.get("timeout", 60.0))
+        except (TypeError, ValueError):
+            requested_timeout = 60.0
+        idle_timeout_seconds = max(90.0, requested_timeout + 20.0)
+        total_timeout_seconds = max(idle_timeout_seconds + 60.0, (requested_timeout * 2.0) + 30.0)
+        payload = self._mark_stale_job_if_needed(
+            job.to_dict(),
+            stale_after_seconds=idle_timeout_seconds,
+            max_running_seconds=total_timeout_seconds,
+        )
         payload["snapshot"] = self.get_snapshot(
             payload["project_id"],
             chain_id=payload["chain_id"],

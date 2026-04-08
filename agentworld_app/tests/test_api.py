@@ -596,6 +596,105 @@ def build_complete_rollback_item_test_app(tmp_path: Path):
     )
 
 
+class ToolChoiceExecutionLLM(BaseLLM):
+    call_log: list[dict[str, object]] = []
+
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"tool-choice-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+        combined_text = "\n".join(
+            str(getattr(message, "content", ""))
+            for message in messages
+        )
+
+        ToolChoiceExecutionLLM.call_log.append(
+            {
+                "agent_name": self.agent_name,
+                "tool_choice": kwargs.get("tool_choice"),
+                "last_message": last_message[-240:],
+            }
+        )
+
+        if self.agent_name == "world_spirit_agent":
+            if "[Tool Result] save_acceptance_result" in last_message:
+                return LLMResponse(content="正式大纲已落库，当前讨论结果也已保存，接下来可以进入复核。", finish_reason="stop")
+            if "[Tool Result] save_production_doc" in last_message:
+                item_id_match = re.search(
+                    r"(?:acceptance_item_id|room_acceptance_current_item_id)=([A-Za-z0-9_-]+)",
+                    combined_text,
+                )
+                item_id = item_id_match.group(1) if item_id_match else None
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="save-acceptance-result-1",
+                            name="save_acceptance_result",
+                            arguments={
+                                "item_id": item_id,
+                                "result_type": "artifact",
+                                "title": "阶段一正式大纲结果",
+                                "summary": "正式大纲草案已经形成并写入内容网络，可进入复核。",
+                                "content": "已基于当前讨论整理正式大纲草案，并作为本轮阶段结果保存。",
+                            }
+                            if item_id
+                            else {
+                                "result_type": "artifact",
+                                "title": "阶段一正式大纲结果",
+                                "summary": "正式大纲草案已经形成并写入内容网络，可进入复核。",
+                                "content": "已基于当前讨论整理正式大纲草案，并作为本轮阶段结果保存。",
+                            },
+                        )
+                    ],
+                )
+            if kwargs.get("tool_choice") == {"type": "function", "function": {"name": "save_production_doc"}}:
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="save-production-doc-1",
+                            name="save_production_doc",
+                            arguments={
+                                "doc_type": "outline",
+                                "title": "正式大纲草案",
+                                "raw_content": "第一卷大纲：先立世界规则与核心代价，再逐步收束主角的阶段性目标。",
+                            },
+                        )
+                    ],
+                )
+            return LLMResponse(content="没有收到明确的首步工具执行信号。", finish_reason="stop")
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def tool_choice_execution_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return ToolChoiceExecutionLLM(agent_name)
+
+
+def build_tool_choice_execution_test_app(tmp_path: Path):
+    ToolChoiceExecutionLLM.call_log = []
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=tool_choice_execution_llm_factory,
+        )
+    )
+
+
 class CreateRollbackRequestLLM(BaseLLM):
     def __init__(self, agent_name: str):
         super().__init__(model=f"create-rollback-{agent_name}")
@@ -3170,6 +3269,163 @@ def test_chat_stream_direct_mention_to_specialist_completes_with_real_reply(tmp_
         assert complete_payload["snapshot"]["stream_preview"] == []
 
 
+def test_chat_job_marks_running_job_failed_after_total_runtime_cap(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+
+        job = studio.backend.services.background_job_service.upsert(
+            job_id="job-stuck-runtime-cap",
+            project_id=project_id,
+            kind="chat",
+            chain_id=chain_id,
+            status="running",
+            payload={
+                "message": "stuck job",
+                "timeout": 60.0,
+                "room_stage": "stage1_world",
+                "post_id": None,
+                "acceptance_item_id": None,
+            },
+            steps=[],
+        )
+
+        with studio.backend.database.lock:
+            studio.backend.database.connection.execute(
+                "UPDATE background_jobs SET created_at = ?, updated_at = ? WHERE job_id = ?",
+                (
+                    (datetime.now() - timedelta(seconds=400)).isoformat(),
+                    datetime.now().isoformat(),
+                    job.job_id,
+                ),
+            )
+            studio.backend.database.connection.commit()
+
+        response = client.get(f"/api/chat-jobs/{job.job_id}")
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["status"] == "failed"
+        assert "maximum runtime" in payload["error"]
+
+
+def test_chat_preserves_visible_reply_when_followup_hits_empty_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+
+        def fail_followup(**kwargs):
+            raise RuntimeError("智能体返回了空回复。")
+
+        monkeypatch.setattr(studio, "_follow_agent_mentions", fail_followup)
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请一句话说明当前还缺什么。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"].startswith("[world_spirit_agent]")
+        assert payload["snapshot"]["conversation"][-1]["role"] == "assistant"
+
+
+def test_chat_stream_emits_terminal_error_when_stream_generator_crashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        now = datetime.now().isoformat()
+
+        initial_job = {
+            "job_id": "job-stream-crash",
+            "project_id": project_id,
+            "chain_id": chain_id,
+            "status": "running",
+            "payload": {"message": "hello"},
+            "created_at": now,
+            "updated_at": now,
+        }
+        preview_payload = {
+            "job_id": initial_job["job_id"],
+            "project_id": project_id,
+            "chain_id": chain_id,
+            "status": "running",
+            "error": None,
+            "message": "hello",
+            "created_at": now,
+            "updated_at": now,
+            "preview": {
+                "conversation": [],
+                "activity": [],
+                "stream_preview": [],
+            },
+        }
+        stream_calls = {"count": 0}
+
+        def fake_create_chat_job(**kwargs):
+            return dict(initial_job)
+
+        def fake_get_chat_job_stream_payload(job_id: str, include_snapshot: bool = False):
+            stream_calls["count"] += 1
+            if stream_calls["count"] == 1:
+                return dict(preview_payload)
+            raise RuntimeError("stream payload exploded")
+
+        monkeypatch.setattr(studio, "create_chat_job", fake_create_chat_job)
+        monkeypatch.setattr(studio, "get_chat_job_stream_payload", fake_get_chat_job_stream_payload)
+
+        events: list[tuple[str, dict]] = []
+        current_event = "message"
+
+        with client.stream(
+            "POST",
+            f"/api/projects/{project_id}/chat-stream",
+            json={"message": "hello", "chain_id": chain_id},
+        ) as response:
+            assert response.status_code == 200
+
+            for raw_line in response.iter_lines():
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+                if line.startswith("event:"):
+                    current_event = line.split(":", 1)[1].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                payload = json.loads(line.split(":", 1)[1].strip())
+                events.append((current_event, payload))
+                if current_event == "error":
+                    break
+
+        assert [name for name, _ in events] == ["job", "error"]
+        error_payload = events[-1][1]
+        assert error_payload["status"] == "failed"
+        assert "stream payload exploded" in error_payload["error"]
+
+
 def test_chat_regenerate_stream_emits_complete_event(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -3330,6 +3586,80 @@ def test_wait_for_next_normal_packet_extends_total_timeout_when_chain_is_active(
         assert packet.id == "world-final-reply"
         assert packet.content == "世界主理的最终回复。"
 
+def test_wait_for_next_normal_packet_waits_past_idle_timeout_for_terminal_reply(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+        previous_count = count_normal_packets(session.runtime, chain_id, ["world_spirit_agent"])
+
+        def emit_late_normal_reply():
+            time.sleep(0.7)
+            _save_manual_packet(
+                manager,
+                packet_id="world-late-reply",
+                sender_id="world_spirit_agent_runtime",
+                chain_id=chain_id,
+                content="杩欐槸瓒呰繃 idle timeout 浣嗕粛鍦ㄦ€荤瓑寰呬笂闄愬唴鐨勬甯稿洖澶嶃€?",
+                at=datetime.now(),
+            )
+
+        worker = threading.Thread(target=emit_late_normal_reply, daemon=True)
+        worker.start()
+
+        packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id,
+            previous_count=previous_count,
+            timeout=0.4,
+            sender_prefixes=["world_spirit_agent"],
+            max_total_timeout=1.2,
+            allow_terminal_response=True,
+        )
+
+        worker.join(timeout=1.0)
+        assert packet.id == "world-late-reply"
+        assert packet.content == "杩欐槸瓒呰繃 idle timeout 浣嗕粛鍦ㄦ€荤瓑寰呬笂闄愬唴鐨勬甯稿洖澶嶃€?"
+
+
+def test_infer_tool_execution_metadata_prefers_save_production_doc_for_outline_commit(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        metadata = studio._infer_tool_execution_metadata(
+            "按你倾向的 A 方案，先整理成正式大纲草案，保存当前讨论结果并发起复核。"
+        )
+
+        assert metadata == {
+            "force_tool_choice_required": True,
+            "explicit_tool_action": True,
+            "preferred_tool_name": "save_production_doc",
+        }
+
+
+def test_infer_tool_execution_metadata_does_not_force_when_message_allows_blocker_fallback(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        metadata = studio._infer_tool_execution_metadata(
+            "不要继续讨论，请直接调用 save_acceptance_result 保存当前讨论结果；如果现在还不能保存，就明确说缺什么。"
+        )
+
+        assert metadata == {}
+
 
 def test_wait_for_next_normal_packet_can_fallback_to_terminal_tool_response(tmp_path: Path):
     app = build_live_test_app(tmp_path)
@@ -3377,6 +3707,66 @@ def test_wait_for_next_normal_packet_can_fallback_to_terminal_tool_response(tmp_
         assert packet.id == "save-production-doc-response"
         assert packet.type == PacketType.RESPONSE
         assert packet.get_metadata("tool_name") == "save_production_doc"
+
+
+def test_explicit_outline_commit_request_prefers_save_production_doc_and_then_saves_acceptance_result(tmp_path: Path):
+    app = build_tool_choice_execution_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "Create a formal outline draft, save the current result, and request review.",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"] == "正式大纲已落库，当前讨论结果也已保存，接下来可以进入复核。"
+
+        world_calls = [
+            entry
+            for entry in ToolChoiceExecutionLLM.call_log
+            if entry["agent_name"] == "world_spirit_agent"
+        ]
+        assert len(world_calls) >= 2
+        assert world_calls[0]["tool_choice"] == {"type": "function", "function": {"name": "save_production_doc"}}
+
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        packets = session.runtime.workspace.info_manager.query()
+
+        tool_call_names = [
+            str(packet.get_metadata("tool_name") or "")
+            for packet in packets
+            if packet.type == PacketType.CALL
+        ]
+        assert "save_production_doc" in tool_call_names
+        assert "save_acceptance_result" in tool_call_names
+
+        tool_response_names = [
+            str(packet.get_metadata("tool_name") or "")
+            for packet in packets
+            if packet.type == PacketType.RESPONSE
+        ]
+        assert "save_production_doc" in tool_response_names
+        assert "save_acceptance_result" in tool_response_names
+
+        acceptance_items = payload["snapshot"]["acceptance_items_by_room"]["stage1_world"]
+        current_item = next(
+            item
+            for item in acceptance_items
+            if isinstance(item.get("latest_result"), dict)
+            and item["latest_result"].get("title") == "阶段一正式大纲结果"
+        )
+        assert current_item["latest_result"]["title"] == "阶段一正式大纲结果"
+        assert current_item["latest_result"]["summary"] == "正式大纲草案已经形成并写入内容网络，可进入复核。"
 
 
 def _save_manual_packet(

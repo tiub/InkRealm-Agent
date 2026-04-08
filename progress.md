@@ -273,6 +273,68 @@
 ## 2026-04-07 Implementation Track: AgentFlow SDK Skill Support
 
 ### Completed
+
+## 2026-04-08 Implementation Track: Live Browser Validation For Send/Regenerate/Tool Calls
+
+### Completed
+- 复用并核对了最近一轮真实浏览器验证工程目录：`d:\V2\tmp\browser-validation\20260408-live`
+- 核对了真实运行服务：`http://127.0.0.1:8011`
+- 复核了最近一轮用于页面验证的浏览器会话：`codex-validation-20260408`
+- 复核了最近一轮测试项目：`project-f2cae52fa4b2`
+- 核对并确认以下真实页面链路已被实际操作验证：
+- 普通发送正常
+- 回车发送正常
+- 重新生成会弹确认框，确认后不再长期卡在“回复中”
+- 强制工具调用会真实落 `call/response` 包，并在活动区看到完成记录
+- assistant 会在工具调用后正常总结回复，而不是只保留用户消息
+
+### Verification
+- `python -m pytest tests -q` -> `33 passed`
+- `python -m pytest agentworld_app/tests -q` -> `132 passed`
+- `npm run test` in `d:\V2\react` -> `62 passed`
+- `npm run build` in `d:\V2\react` -> success
+
+### Evidence
+- 关键截图位于 `d:\V2\tmp\browser-validation\20260408-live\`
+- 重点证据包括：
+- `screenshot-1775626419518.png`
+- `screenshot-1775626529817.png`
+- `screenshot-1775626595422.png`
+- `screenshot-1775626679712.png`
+
+### Current Position
+- 当前这批“发送 / 重新生成 / 工具调用”修复已进入提交前收口阶段。
+- 剩余工作不应再理解为“主要还在找根因”，而是：
+- 补齐文档记录
+- 复跑必要校验
+- 整理并提交当前跟踪改动
+
+## 2026-04-08 Follow-up: Project Entry And URL Sync Closure
+
+### Completed
+- 在真实浏览器里额外发现并确认了入口问题：
+- 创建作品后虽然能进入工作台，但 URL 一度丢失 `project` 参数
+- 这会让地址栏和当前实际页面状态不一致，也会放大刷新回退类问题
+- 更新 `react/src/pages/Index.tsx`：
+- 创建、选择、返回、删除当前项目时，统一通过 React Router 更新 `project` 查询参数
+- 不再依赖 `window.history` 和 `WorkDetail` 的 Router 状态各自写 URL
+- 保留创建后对 `projects` 列表的即时回填，避免刚创建项目时被旧列表清掉
+- 新增 `react/src/pages/Index.test.tsx`，覆盖“创建后立即进入工作台”的入口竞态
+
+### Browser Verification
+- 使用 `agent-browser` 新开会话复测创建入口
+- 通过页面 DOM 提交创建后，真实页面进入工作台，标题正确，URL 现为：
+- `http://127.0.0.1:8011/?project=project-b4d1804af8fb&tab=channels&room=stage1_world`
+- 关键截图：
+- `d:\V2\tmp\browser-validation\20260408-live\screenshot-1775628384606.png`
+- 备注：
+- `agent-browser` 直接点作品卡的 accessibility ref 仍不稳定
+- 但页面 DOM 直接触发同一卡片点击后，项目进入与 URL 同步都正常，说明产品逻辑已通
+
+### Verification
+- `npm run test -- src/pages/Index.test.tsx src/lib/api.test.ts` -> `3 passed`
+- `npm run test` in `d:\V2\react` -> `63 passed`
+- `npm run build` in `d:\V2\react` -> success, generated `index-cduE-_Aw.js`
 - Added `agentflow/skills.py` as the shared Codex-style skill parsing layer.
 - Added `agentflow/plugins/skill_plugin.py` as an agent-level skill context plugin.
 - Updated `agentflow/agent.py` so plugins can inject per-turn system messages and so skill plugins round-trip through `AgentSpec`.
