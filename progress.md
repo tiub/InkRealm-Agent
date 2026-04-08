@@ -244,6 +244,32 @@
 - `python -m pytest tests -q` -> `28 passed`
 - `python -m pytest d:\V2\agentworld_app\tests\test_api.py -k "rollback" -q` -> `5 passed`
 
+## 2026-04-08 Implementation Track: Room-Level Review Policy
+
+### Completed
+- Added real `per_room` review-policy behavior across backend workflow, reviewer tooling, API, snapshot payloads, and frontend checklist UI.
+- Added room-stage review request endpoint and reviewer tool wiring for `review_room_stage`.
+- Updated `ChannelDiscussion` so checklist items no longer foreground per-item review buttons when the room is using `per_room`.
+- Added backend regression coverage for:
+- review-policy update accepting `per_room`
+- room-stage review request flow
+- completion without item-level review under `per_room`
+- stage advance consuming room-level review instead of owner-provided quality
+- Added frontend regression coverage for:
+- switching review policy to `per_room`
+- requesting room-stage review from the checklist panel
+
+### Verification
+- `node .\\node_modules\\typescript\\lib\\tsc.js -p d:\\V2\\react\\tsconfig.app.json --noEmit` -> success
+- `python -m pytest d:\\V2\\agentworld_app\\tests\\test_api.py` -> `93 passed`
+- `npm.cmd run test -- --run src/components/ChannelDiscussion.rollback.test.tsx` -> `22 passed`
+- `npm.cmd run test` -> `59 passed`
+- `npm.cmd run build` -> success, generated `agentworld_app/src/agentworld_app/web/static/assets/index-B03eZdlT.js`
+
+### Notes
+- The main bug fixed in this slice was not just missing UI wiring.
+- The deeper issue was that room-review freshness originally depended on timestamp changes and that `per_room` was still reopening a system `quality` acceptance item, which made room review impossible to keep current.
+
 ## 2026-04-07 Implementation Track: AgentFlow SDK Skill Support
 
 ### Completed

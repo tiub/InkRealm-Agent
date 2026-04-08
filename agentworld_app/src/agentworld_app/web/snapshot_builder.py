@@ -101,6 +101,32 @@ class SnapshotBuilder:
             passed = content.get("review_passed")
             return f"验收复核{'通过' if passed else '未通过'}：{score} 分"
 
+        if tool_name == "review_room_stage":
+            room_stage = str(content.get("room_stage") or "current_room").strip()
+            score = content.get("review_score")
+            passed = content.get("review_passed")
+            return f"频道复核{'通过' if passed else '未通过'}：{room_stage} / {score} 分"
+
+        if tool_name == "review_room_stage":
+            room_stage = str(content.get("room_stage") or "current_room").strip()
+            score = content.get("review_score")
+            passed = content.get("review_passed")
+            reason = str(content.get("review_reason") or "").strip()
+            gaps = [str(item).strip() for item in (content.get("review_gaps") or []) if str(item).strip()]
+            basis = content.get("basis") if isinstance(content.get("basis"), dict) else {}
+            lines = [f"频道：{room_stage}", f"结论：{'通过' if passed else '未通过'}"]
+            if score is not None:
+                lines.append(f"评分：{score}")
+            if reason:
+                lines.append(f"原因：{reason}")
+            if gaps:
+                lines.append(f"待补项：{'；'.join(gaps)}")
+            if basis:
+                lines.append(
+                    f"复核基线：{int(basis.get('completed_items') or 0)}/{int(basis.get('total_items') or 0)} 已完成，open_items={int(basis.get('open_items') or 0)}"
+                )
+            return "[频道复核]\n\n" + "\n".join(lines)
+
         if tool_name == "complete_acceptance_item":
             title = str(content.get("title") or "验收项").strip()
             return f"已完结验收项：{title}"
@@ -1048,6 +1074,7 @@ class SnapshotBuilder:
         gate_summary = room_gate_summary(room_workflows)
         persisted = self.services.workflow_state_service.get(project_id)
         review_policy = read_review_policy(persisted.metadata if persisted is not None else None)
+        room_stage_reviews = self.services.room_stage_reviews(project_id)
         acceptance_state = self.services.build_acceptance_snapshot(project_id)
         rollback_requests = [
             request.to_dict()
@@ -1066,6 +1093,7 @@ class SnapshotBuilder:
         workflow_payload["rollback_summary"] = rollback_summary
         workflow_payload["rollback_blocking_room_stages"] = list(rollback_summary["blocking_room_stages"])
         workflow_payload["review_policy"] = review_policy
+        workflow_payload["room_stage_reviews"] = room_stage_reviews
         workflow_payload["can_generate_chapter"] = (
             bool(workflow.chapter_gate.get("allowed"))
             and bool(acceptance_state["project_summary"]["all_rooms_completed"])

@@ -268,6 +268,7 @@ def _tool_detail_catalog(skill_roots_key: tuple[str, ...]) -> dict[str, dict[str
         ResolveForeshadowProcessor,
         ResolveRollbackRequestProcessor,
         ReviewAcceptanceResultProcessor,
+        ReviewRoomStageProcessor,
         ReviewProjectAgentProcessor,
         ReviewStoryStateProcessor,
         SaveAcceptanceResultProcessor,
@@ -297,6 +298,7 @@ def _tool_detail_catalog(skill_roots_key: tuple[str, ...]) -> dict[str, dict[str
         SaveArtifactProcessor(dummy_services, dummy_project_id),
         SaveAcceptanceResultProcessor(dummy_services, dummy_project_id),
         ReviewAcceptanceResultProcessor(dummy_services, dummy_project_id),
+        ReviewRoomStageProcessor(dummy_services, dummy_project_id),
         CompleteAcceptanceItemProcessor(dummy_services, dummy_project_id),
         CreateRollbackRequestProcessor(dummy_services, dummy_project_id),
         ResolveRollbackRequestProcessor(dummy_services, dummy_project_id),
@@ -565,6 +567,7 @@ def describe_agent_permissions(profile: AgentProfile) -> dict[str, object]:
             "query_foreshadows",
             "query_history",
             "review_acceptance_result",
+            "review_room_stage",
         ]
     elif profile.kind == "owner":
         tools = owner_tool_permissions_for(profile.name)

@@ -8,7 +8,7 @@ DEFAULT_REVIEW_POLICY = {
     "granularity": "per_item",
     "trigger": "manual",
 }
-REVIEW_POLICY_GRANULARITY_ENUM = ("per_item",)
+REVIEW_POLICY_GRANULARITY_ENUM = ("per_item", "per_room")
 REVIEW_POLICY_TRIGGER_ENUM = ("manual", "auto")
 
 

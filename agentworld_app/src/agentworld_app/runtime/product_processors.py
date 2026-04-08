@@ -13,8 +13,9 @@ from ..domain.content_network import (
     CONTENT_BLOCK_TYPES,
 )
 from ..domain.models import AgentProfile
+from ..domain.review_policy import read_review_policy
 from ..domain.services import ServiceContainer
-from ..domain.workflow import evaluate_stage_gate
+from ..domain.workflow import WorkflowState, evaluate_stage_gate
 
 CANON_CATEGORY_ENUM = [
     "world",
@@ -115,6 +116,11 @@ def _require_fresh_acceptance_review(packet: InfoPacket) -> None:
     if bool(packet.get_metadata("acceptance_review_refreshed_for_request")):
         return
     raise ValueError("当前有新的用户反馈，本轮必须先重新调用 review_acceptance_result，再决定是否完结或推进阶段。")
+
+
+def _project_review_policy(services: ServiceContainer, project_id: str) -> dict[str, str]:
+    persisted = services.workflow_state_service.get(project_id)
+    return read_review_policy(persisted.metadata if persisted is not None else None)
 
 
 OWNER_GOVERNANCE_CALL_TOOLS = (
@@ -759,6 +765,95 @@ class ReviewAcceptanceResultProcessor(Processor):
         return response
 
 
+class ReviewRoomStageProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "review_room_stage"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Review the current room stage as a whole after all discussion items are completed, and record a room-level handoff review.",
+            {
+                "room_stage": {
+                    "type": "string",
+                    "description": "Room stage to review.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
+                "review_score": {"type": "integer", "description": "Structured score from 0 to 100."},
+                "review_passed": {"type": "boolean", "description": "Whether this room is ready to hand off."},
+                "review_reason": {"type": "string", "description": "Main review reason."},
+                "review_gaps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional remaining room-level gaps before handoff.",
+                },
+            },
+            required=["room_stage", "review_score", "review_passed", "review_reason"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        room_stage = str(args["room_stage"])
+        basis = self.services.acceptance_checklist_service.build_room_review_basis(self.project_id, room_stage)
+        if not basis["reviewable"]:
+            raise ValueError("Current room still has unfinished discussion items and cannot enter room-level review.")
+
+        review_score = int(args["review_score"])
+        review_passed = bool(args["review_passed"])
+        review_reason = str(args["review_reason"] or "").strip()
+        review_gaps = [str(item).strip() for item in (args.get("review_gaps") or []) if str(item).strip()]
+
+        persisted = self.services.workflow_state_service.get(self.project_id)
+        active_room_stage = persisted.active_room_stage if persisted is not None else room_stage
+        metadata = dict(persisted.metadata) if persisted is not None else {}
+        raw_reviews = metadata.get("room_stage_reviews")
+        room_stage_reviews = (
+            {str(stage): dict(payload) for stage, payload in raw_reviews.items() if isinstance(payload, dict)}
+            if isinstance(raw_reviews, dict)
+            else {}
+        )
+        room_stage_reviews[room_stage] = {
+            "quality_score": review_score,
+            "quality_reason": review_reason,
+            "allowed": review_passed,
+            "missing_items": list(review_gaps),
+            "review_score": review_score,
+            "review_passed": review_passed,
+            "review_reason": review_reason,
+            "review_gaps": list(review_gaps),
+            "checked_at": packet.timestamp.isoformat(),
+            "review_source": "acceptance_reviewer_agent",
+            "review_granularity": "per_room",
+            "basis_signature": basis["signature"],
+        }
+        metadata["room_stage_reviews"] = room_stage_reviews
+        workflow = WorkflowState(
+            stage=persisted.current_stage if persisted is not None else room_stage,
+            approved_canon=0,
+            proposed_canon=0,
+            artifacts=[],
+            recommended_action="",
+            next_chapter_number=1,
+        )
+        self.services.workflow_state_service.upsert(
+            self.project_id,
+            workflow,
+            active_room_stage=active_room_stage,
+            metadata=metadata,
+        )
+        self.services.compute_room_workflows(self.project_id)
+        payload = dict(room_stage_reviews[room_stage])
+        payload["room_stage"] = room_stage
+        payload["basis"] = basis
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content=payload,
+            packet_type=PacketType.RESPONSE,
+        )
+
+
 class CompleteAcceptanceItemProcessor(Processor):
     def __init__(self, services: ServiceContainer, project_id: str, name: str = "complete_acceptance_item"):
         super().__init__(name)
@@ -776,9 +871,14 @@ class CompleteAcceptanceItemProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
-        _require_fresh_acceptance_review(packet)
+        require_passing_review = _project_review_policy(self.services, self.project_id).get("granularity") != "per_room"
+        if require_passing_review:
+            _require_fresh_acceptance_review(packet)
         item_id = _resolve_acceptance_item_id(packet, args)
-        item = self.services.acceptance_checklist_service.complete_item(item_id)
+        item = self.services.acceptance_checklist_service.complete_item(
+            item_id,
+            require_passing_review=require_passing_review,
+        )
         payload = item.to_dict()
         resolved_rollback, active_room_stage = self.services.rollback_request_service.resolve_from_completed_target_item(item.item_id)
         if resolved_rollback is not None:
@@ -1197,9 +1297,18 @@ class AdvanceStoryStageProcessor(Processor):
         current_stage = str(args["current_stage"])
         target_stage = str(args.get("target_stage") or self._default_target_stage(current_stage))
         reason = str(args["reason"]).strip()
-        quality_score = int(args.get("quality_score", 0))
-        quality_reason = str(args.get("quality_reason", "")).strip()
-        _require_fresh_acceptance_review(packet)
+        review_policy = _project_review_policy(self.services, self.project_id)
+        if review_policy.get("granularity") == "per_room":
+            room_review = self.services.room_stage_reviews(self.project_id).get(current_stage, {})
+            quality_score = int(room_review.get("quality_score") or 0) if room_review.get("quality_score") is not None else 0
+            quality_reason = str(room_review.get("quality_reason") or "").strip()
+            room_review_gaps = [str(item).strip() for item in (room_review.get("review_gaps") or []) if str(item).strip()]
+        else:
+            quality_score = int(args.get("quality_score", 0))
+            quality_reason = str(args.get("quality_reason", "")).strip()
+            room_review = {}
+            room_review_gaps = []
+            _require_fresh_acceptance_review(packet)
 
         rooms = {room.stage: room for room in self.services.room_service.list_rooms(self.project_id)}
         canon_entries = self.services.canon_service.query_entries(project_id=self.project_id, limit=200)
@@ -1220,6 +1329,8 @@ class AdvanceStoryStageProcessor(Processor):
             quality_score=quality_score,
             quality_reason=quality_reason,
         )
+        if room_review_gaps:
+            stage_gate["missing_items"] = list(dict.fromkeys(list(stage_gate.get("missing_items", [])) + room_review_gaps))
         checks = list(stage_gate["checks"])
         current_acceptance_item = self.services.acceptance_checklist_service.current_item_for_room(
             self.project_id,
@@ -1288,6 +1399,13 @@ class AdvanceStoryStageProcessor(Processor):
                 "missing_items": list(stage_gate["missing_items"]),
                 "quality_score": quality_score,
                 "quality_reason": quality_reason,
+                "review_policy": review_policy,
+                "review_score": room_review.get("review_score"),
+                "review_passed": room_review.get("review_passed"),
+                "review_reason": room_review.get("review_reason"),
+                "review_gaps": room_review_gaps,
+                "basis_signature": room_review.get("basis_signature"),
+                "review_source": room_review.get("review_source"),
             },
             packet_type=PacketType.RESPONSE,
         )

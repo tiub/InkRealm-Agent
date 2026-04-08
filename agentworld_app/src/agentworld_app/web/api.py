@@ -30,6 +30,7 @@ from .schemas import (
     RegenerateChatReplyRequest,
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
+    RoomStageReviewRequest,
     ReviewPolicyRequest,
     ReviewAgentBasePromptProposalRequest,
     ReviewAgentExperiencePackProposalRequest,
@@ -430,6 +431,26 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return studio(request).request_acceptance_review(
                 project_id=project_id,
                 item_id=item_id,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            return JSONResponse(status_code=504, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    @app.post("/api/projects/{project_id}/rooms/{room_stage}/review-request")
+    async def request_room_stage_review(
+        request: Request,
+        project_id: str,
+        room_stage: str,
+        payload: RoomStageReviewRequest,
+    ) -> dict:
+        try:
+            return studio(request).request_room_stage_review(
+                project_id=project_id,
+                room_stage=room_stage,
                 note=payload.note,
             )
         except ValueError as exc:

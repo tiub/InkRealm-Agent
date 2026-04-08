@@ -393,6 +393,37 @@ class AcceptanceReviewFlowLLM(BaseLLM):
             )
 
         if self.agent_name == "acceptance_reviewer_agent":
+            is_room_review_request = (
+                "[Tool Result] review_room_stage" in last_message
+                or ("当前频道" in last_message and "复核" in last_message)
+            )
+            if is_room_review_request:
+                room_stage = next(
+                    (stage for stage in ("stage1_world", "stage2_outline", "stage3_director") if stage in last_message),
+                    "stage1_world",
+                )
+                if "[Tool Result] review_room_stage" in last_message:
+                    return LLMResponse(
+                        content="频道复核已完成，交接结论已经写回。",
+                        finish_reason="stop",
+                    )
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="review-room-stage-1",
+                            name="review_room_stage",
+                            arguments={
+                                "room_stage": room_stage,
+                                "review_score": 91,
+                                "review_passed": True,
+                                "review_reason": "当前频道已经收口，可以交接给下一个频道。",
+                                "review_gaps": [],
+                            },
+                        )
+                    ],
+                )
             if "[Tool Result] review_acceptance_result" in last_message:
                 return LLMResponse(content="复核已完成，结果已经写回当前讨论项。", finish_reason="stop")
             return LLMResponse(
@@ -424,6 +455,55 @@ class AcceptanceReviewFlowLLM(BaseLLM):
 
 def acceptance_review_flow_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
     return AcceptanceReviewFlowLLM(agent_name)
+
+
+class RoomStageReviewFlowLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"room-stage-review-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "acceptance_reviewer_agent":
+            room_stage = next(
+                (stage for stage in ("stage1_world", "stage2_outline", "stage3_director") if stage in last_message),
+                "stage1_world",
+            )
+            if "[Tool Result] review_room_stage" in last_message:
+                return LLMResponse(content="频道复核已完成，交接结论已经写回。", finish_reason="stop")
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall(
+                        id="review-room-stage-1",
+                        name="review_room_stage",
+                        arguments={
+                            "room_stage": room_stage,
+                            "review_score": 91,
+                            "review_passed": True,
+                            "review_reason": "当前频道已经收口，可以交接给下一个频道。",
+                            "review_gaps": [],
+                        },
+                    )
+                ],
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def room_stage_review_flow_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return RoomStageReviewFlowLLM(agent_name)
 
 
 def build_live_test_app(tmp_path: Path):
@@ -458,6 +538,15 @@ def build_acceptance_review_test_app(tmp_path: Path):
         AppConfig.from_data_dir(
             tmp_path / "agentworld-data",
             llm_factory=acceptance_review_flow_llm_factory,
+        )
+    )
+
+
+def build_room_stage_review_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=room_stage_review_flow_llm_factory,
         )
     )
 
@@ -743,6 +832,49 @@ def prepare_stage1_result_without_review(client: TestClient, project_id: str) ->
         linked_artifact_id=services.artifact_service.load_latest_artifact(project_id, "outline").artifact_id,
     )
     return item.item_id
+
+
+def prepare_stage1_room_completed_without_item_review(client: TestClient, project_id: str) -> list[str]:
+    studio = client.app.state.studio
+    services = studio.backend.services
+
+    services.canon_service.publish_entry(
+        project_id=project_id,
+        category="world",
+        title="已确认世界设定",
+        content="世界规则已经确认。",
+    )
+    services.canon_service.approve_all(project_id)
+    outline = services.artifact_service.save_artifact(
+        project_id=project_id,
+        kind="outline",
+        title="故事大纲",
+        content="题材 世界 主角 冲突 " + ("设定" * 600),
+        source_chain_id=None,
+        created_by="test",
+        room_stage="stage1_world",
+    )
+
+    completed_item_ids: list[str] = []
+    for item in services.acceptance_checklist_service.list_items_by_room(
+        project_id,
+        "stage1_world",
+        include_archived=False,
+    ):
+        if item.status in {"completed", "archived"}:
+            continue
+        if not item.latest_result_id:
+            services.acceptance_checklist_service.save_result(
+                item_id=item.item_id,
+                result_type="outline",
+                title=f"{item.title} 结果",
+                summary="当前讨论项结果已经收口，可进入频道复核。",
+                content="当前讨论项结果已经收口，可进入频道复核。",
+                linked_artifact_id=outline.artifact_id,
+            )
+        services.acceptance_checklist_service.complete_item(item.item_id, require_passing_review=False)
+        completed_item_ids.append(item.item_id)
+    return completed_item_ids
 
 
 def mark_channel_post_review_passed(client: TestClient, post_id: str, *, summary: str, content: str):
@@ -1708,6 +1840,65 @@ def test_update_review_policy_endpoint_returns_snapshot_with_review_policy(tmp_p
         assert payload["snapshot"]["workflow"]["review_policy"] == {"granularity": "per_item", "trigger": "auto"}
 
 
+def test_update_review_policy_endpoint_accepts_per_room(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        response = client.post(
+            f"/api/projects/{project_id}/review-policy",
+            json={"granularity": "per_room", "trigger": "manual"},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["review_policy"] == {"granularity": "per_room", "trigger": "manual"}
+        assert payload["snapshot"]["workflow"]["review_policy"] == {"granularity": "per_room", "trigger": "manual"}
+
+
+def test_request_room_stage_review_endpoint_runs_reviewer_and_updates_room_review(tmp_path: Path):
+    app = build_room_stage_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        policy_response = client.post(
+            f"/api/projects/{project_id}/review-policy",
+            json={"granularity": "per_room", "trigger": "manual"},
+        )
+        assert policy_response.status_code == 200
+
+        completed_item_ids = prepare_stage1_room_completed_without_item_review(client, project_id)
+        assert completed_item_ids
+
+        response = client.post(
+            f"/api/projects/{project_id}/rooms/stage1_world/review-request",
+            json={"note": "请复核当前频道是否可以交接。"},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        review = payload["snapshot"]["workflow"]["room_stage_reviews"]["stage1_world"]
+        assert payload["reply"]
+        assert review["review_passed"] is True
+        assert review["review_score"] == 91
+        assert review["review_source"] == "acceptance_reviewer_agent"
+        assert review["is_current"] is True
+        assert review["basis"]["reviewable"] is True
+
+        studio = client.app.state.studio
+        thread = studio.backend.services.room_thread_service.get_by_stage(project_id, "stage1_world")
+        assert thread is not None
+        session = studio._get_or_create_session(project_id)
+        reviewer_packets = [
+            packet
+            for packet in get_chain_packets(session.runtime.workspace, thread.current_chain_id)
+            if str(packet.sender_id).startswith("acceptance_reviewer_agent")
+        ]
+        assert reviewer_packets
+
+
 def test_chat_mention_routes_to_acceptance_reviewer_agent(tmp_path: Path):
     app = build_acceptance_review_test_app(tmp_path)
 
@@ -1793,6 +1984,113 @@ def test_manual_review_policy_does_not_auto_review_after_owner_saves_result(tmp_
         )
         assert reviewed_item["status"] == "review_pending"
         assert reviewed_item["latest_result"]["review_passed"] is None
+
+
+def test_complete_acceptance_item_allows_completion_under_per_room_policy_without_item_review(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        policy_response = client.post(
+            f"/api/projects/{project_id}/review-policy",
+            json={"granularity": "per_room", "trigger": "manual"},
+        )
+        assert policy_response.status_code == 200
+
+        item_id = prepare_stage1_result_without_review(client, project_id)
+        processor = session.runtime.workspace.get_processor("complete_acceptance_item")
+        assert processor is not None
+
+        response = processor.core_process(
+            InfoPacket(
+                id="complete-per-room-item",
+                sender_id="world_spirit_agent_runtimeid",
+                parent_id="complete-per-room-item-parent",
+                chain_id=snapshot["chain_id"],
+                content={"item_id": item_id},
+                type=PacketType.CALL,
+                timestamp=datetime.now(),
+                _metadata={"acceptance_item_id": item_id},
+            )
+        )
+
+        assert response.content["status"] == "completed"
+        item = studio.backend.services.acceptance_checklist_service.get_item(item_id)
+        assert item is not None
+        assert item.status == "completed"
+
+
+def test_advance_story_stage_uses_room_review_under_per_room_policy(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+
+        policy_response = client.post(
+            f"/api/projects/{project_id}/review-policy",
+            json={"granularity": "per_room", "trigger": "manual"},
+        )
+        assert policy_response.status_code == 200
+
+        completed_item_ids = prepare_stage1_room_completed_without_item_review(client, project_id)
+        assert completed_item_ids
+
+        review_processor = session.runtime.workspace.get_processor("review_room_stage")
+        assert review_processor is not None
+        review_response = review_processor.core_process(
+            InfoPacket(
+                id="stage1-room-review",
+                sender_id="acceptance_reviewer_agent_runtimeid",
+                parent_id="stage1-room-review-parent",
+                chain_id=snapshot["chain_id"],
+                content={
+                    "room_stage": "stage1_world",
+                    "review_score": 87,
+                    "review_passed": True,
+                    "review_reason": "当前频道已经完整收口，可以交接。",
+                    "review_gaps": [],
+                },
+                type=PacketType.CALL,
+                timestamp=datetime.now(),
+            )
+        )
+        assert review_response.content["review_passed"] is True
+
+        advance_processor = session.runtime.workspace.get_processor("advance_story_stage")
+        assert advance_processor is not None
+        advance_response = advance_processor.core_process(
+            InfoPacket(
+                id="advance-stage-with-room-review",
+                sender_id="world_spirit_agent_runtimeid",
+                parent_id="advance-stage-with-room-review-parent",
+                chain_id=snapshot["chain_id"],
+                content={
+                    "current_stage": "stage1_world",
+                    "target_stage": "stage2_outline",
+                    "reason": "推进到大纲频道。",
+                    "quality_score": 0,
+                    "quality_reason": "per_room 下应忽略这里的 owner 评分",
+                },
+                type=PacketType.CALL,
+                timestamp=datetime.now(),
+            )
+        )
+
+        assert advance_response.content["allowed"] is True
+        assert advance_response.content["to_stage"] == "stage2_outline"
+        assert advance_response.content["review_policy"] == {"granularity": "per_room", "trigger": "manual"}
+        assert advance_response.content["review_score"] == 87
+        assert advance_response.content["review_passed"] is True
+        assert advance_response.content["review_source"] == "acceptance_reviewer_agent"
+        assert advance_response.content["quality_score"] == 87
+        assert advance_response.content["quality_reason"] == "当前频道已经完整收口，可以交接。"
 
 
 def test_cancel_confirmed_canon_entry_updates_snapshot(tmp_path: Path):

@@ -6,6 +6,7 @@ import {
   fetchProjectSnapshot,
   listExperiencePacks,
   requestAcceptanceReview,
+  requestRoomStageReview,
   reviewAgentBasePromptProposal,
   reviewAgentExperiencePackProposal,
   streamRegenerateChatReply,
@@ -41,6 +42,7 @@ vi.mock("@/lib/api", () => ({
   inviteAgentToRoom: vi.fn(),
   listExperiencePacks: vi.fn(async () => []),
   requestAcceptanceReview: vi.fn(),
+  requestRoomStageReview: vi.fn(),
   reorderAcceptanceItems: vi.fn(),
   reorderRooms: vi.fn(),
   reviewAgentBasePromptProposal: vi.fn(),
@@ -467,6 +469,34 @@ describe("ChannelDiscussion rollback interactions", () => {
     });
   });
 
+  it("switches the review policy to per room from the checklist panel", async () => {
+    const user = userEvent.setup();
+    const nextSnapshot = createSnapshot();
+    nextSnapshot.workflow.review_policy = { granularity: "per_room", trigger: "manual" };
+    vi.mocked(updateReviewPolicy).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={createSnapshot()}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /推进清单/i }));
+    await user.click(screen.getByRole("button", { name: "频道复核" }));
+
+    await waitFor(() => {
+      expect(updateReviewPolicy).toHaveBeenCalledWith("project-1", {
+        granularity: "per_room",
+        trigger: "manual",
+      });
+    });
+  });
+
   it("requests acceptance review for the current item from the checklist panel", async () => {
     const user = userEvent.setup();
     const snapshot = createSnapshot();
@@ -521,6 +551,79 @@ describe("ChannelDiscussion rollback interactions", () => {
 
     await waitFor(() => {
       expect(requestAcceptanceReview).toHaveBeenCalledWith("project-1", "acc-source");
+    });
+  });
+
+  it("requests room stage review from the checklist panel in per-room mode", async () => {
+    const user = userEvent.setup();
+    const snapshot = createSnapshot();
+    snapshot.workflow.review_policy = { granularity: "per_room", trigger: "manual" };
+    snapshot.acceptance_items_by_room.stage3_director[0] = {
+      ...snapshot.acceptance_items_by_room.stage3_director[0],
+      status: "completed",
+      latest_result_id: "result-1",
+      latest_result: {
+        result_id: "result-1",
+        item_id: "acc-source",
+        result_type: "outline",
+        title: "阶段结果",
+        summary: "当前频道讨论项已经收口，可以进入频道复核。",
+        content: "完整阶段结果",
+        linked_canon_id: null,
+        linked_artifact_id: null,
+        linked_chapter_id: null,
+        source_chain_id: "chain-stage3",
+        source_packet_id: "packet-result",
+        review_score: null,
+        review_passed: null,
+        review_reason: null,
+        review_gaps: [],
+        created_at: "2026-04-02T10:20:00Z",
+      },
+      results: [],
+      is_current: false,
+    };
+    snapshot.acceptance_summary_by_room.stage3_director = {
+      ...snapshot.acceptance_summary_by_room.stage3_director,
+      pending: 0,
+      discussing: 0,
+      review_pending: 0,
+      completed: 1,
+      open_items: 0,
+      is_completed: true,
+      current_item_id: null,
+    };
+
+    const nextSnapshot = createSnapshot();
+    nextSnapshot.workflow.review_policy = { granularity: "per_room", trigger: "manual" };
+    nextSnapshot.workflow.room_stage_reviews = {
+      stage3_director: {
+        review_score: 90,
+        review_passed: true,
+        review_reason: "频道交接质量满足要求。",
+        review_source: "acceptance_reviewer_agent",
+        is_current: true,
+        status: "current",
+      },
+    };
+    vi.mocked(requestRoomStageReview).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /推进清单/i }));
+    await user.click(screen.getByRole("button", { name: "发起频道复核" }));
+
+    await waitFor(() => {
+      expect(requestRoomStageReview).toHaveBeenCalledWith("project-1", "stage3_director");
     });
   });
 

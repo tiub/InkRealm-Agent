@@ -18,8 +18,34 @@ export interface RoomGateSummary {
 }
 
 export interface ReviewPolicy {
-  granularity: "per_item";
+  granularity: "per_item" | "per_room";
   trigger: "manual" | "auto";
+}
+
+export interface RoomStageReviewRecord {
+  quality_score?: number | null;
+  quality_reason?: string | null;
+  allowed?: boolean;
+  missing_items?: string[];
+  checked_at?: string;
+  review_score?: number | null;
+  review_passed?: boolean | null;
+  review_reason?: string | null;
+  review_gaps?: string[];
+  review_source?: string | null;
+  review_granularity?: string | null;
+  basis_signature?: string | null;
+  basis_signature_current?: string | null;
+  is_current?: boolean;
+  status?: string;
+  basis?: {
+    room_stage?: string;
+    total_items?: number;
+    open_items?: number;
+    completed_items?: number;
+    reviewable?: boolean;
+    signature?: string;
+  };
 }
 
 export interface StageGate {
@@ -66,6 +92,7 @@ export interface WorkflowState {
   rollback_blocking_room_stages?: string[];
   acceptance_summary?: ProjectAcceptanceSummary;
   review_policy?: ReviewPolicy;
+  room_stage_reviews?: Record<string, RoomStageReviewRecord>;
   can_confirm: boolean;
   can_generate_outline: boolean;
   can_generate_chapter: boolean;

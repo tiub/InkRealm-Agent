@@ -40,6 +40,7 @@ from .product_processors import (
     QueryRelatedContentProcessor,
     ReadContentDocumentProcessor,
     ReviewAcceptanceResultProcessor,
+    ReviewRoomStageProcessor,
     ResolveForeshadowProcessor,
     ResolveRollbackRequestProcessor,
     ReviewProjectAgentProcessor,
@@ -97,6 +98,7 @@ def build_runtime(
     publish_consensus_doc = PublishConsensusDocProcessor(services=services, project_id=project.project_id)
     save_acceptance_result = SaveAcceptanceResultProcessor(services=services, project_id=project.project_id)
     review_acceptance_result = ReviewAcceptanceResultProcessor(services=services, project_id=project.project_id)
+    review_room_stage = ReviewRoomStageProcessor(services=services, project_id=project.project_id)
     complete_acceptance_item = CompleteAcceptanceItemProcessor(services=services, project_id=project.project_id)
     create_rollback_request = CreateRollbackRequestProcessor(services=services, project_id=project.project_id)
     resolve_rollback_request = ResolveRollbackRequestProcessor(services=services, project_id=project.project_id)
@@ -145,6 +147,7 @@ def build_runtime(
         publish_consensus_doc,
         save_acceptance_result,
         review_acceptance_result,
+        review_room_stage,
         complete_acceptance_item,
         create_rollback_request,
         resolve_rollback_request,
@@ -252,6 +255,7 @@ def build_runtime(
         query_foreshadows,
         query_history,
         review_acceptance_result,
+        review_room_stage,
     ]:
         acceptance_reviewer_agent.register_call_target(target)
 

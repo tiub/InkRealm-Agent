@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Optional
 
 from agentflow.id_generator import IDGenerator
@@ -185,6 +187,7 @@ class AcceptanceChecklistService:
         room_workflows: dict[str, WorkflowState],
         *,
         custom_required_items: Optional[dict[str, list[str]]] = None,
+        review_policy: Optional[dict[str, str]] = None,
     ) -> list[AcceptanceItem]:
         existing_items = self.items.list_by_project(project_id, include_archived=True)
         existing_by_key = {
@@ -193,6 +196,7 @@ class AcceptanceChecklistService:
             if item.source_type == "system"
         }
         desired_keys: set[tuple[str, str]] = set()
+        review_granularity = str((review_policy or {}).get("granularity") or "per_item").strip() or "per_item"
 
         for room in self.rooms.list_rooms(project_id):
             if room.stage not in STAGE_REQUIREMENTS:
@@ -203,6 +207,8 @@ class AcceptanceChecklistService:
                 room_workflows.get(room.stage),
                 custom_required_items=(custom_required_items or {}).get(artifact_kind, []),
             )
+            if review_granularity == "per_room":
+                checks = [check for check in checks if str(check.get("category") or "") != "quality"]
             for index, check in enumerate(checks, start=1):
                 source_key = str(check["key"])
                 desired_key = (room.stage, source_key)
@@ -252,6 +258,41 @@ class AcceptanceChecklistService:
 
     def list_items_by_room(self, project_id: str, room_stage: str, include_archived: bool = True) -> list[AcceptanceItem]:
         return self.items.list_by_room(project_id, room_stage, include_archived=include_archived)
+
+    def build_room_review_basis(self, project_id: str, room_stage: str) -> dict[str, Any]:
+        items = sorted(
+            self.items.list_by_room(project_id, room_stage, include_archived=False),
+            key=lambda item: (ACCEPTANCE_PRIORITY.get(item.status, 99), item.sort_order, item.created_at),
+        )
+        basis_items: list[dict[str, Any]] = []
+        open_items = 0
+        completed_items = 0
+        for item in items:
+            if item.status in ACCEPTANCE_OPEN_STATUSES:
+                open_items += 1
+            if item.status == "completed":
+                completed_items += 1
+            basis_items.append(
+                {
+                    "item_id": item.item_id,
+                    "source_key": item.source_key,
+                    "source_type": item.source_type,
+                    "status": item.status,
+                    "latest_result_id": item.latest_result_id,
+                }
+            )
+
+        signature_source = json.dumps(basis_items, ensure_ascii=False, sort_keys=True)
+        signature = hashlib.sha1(signature_source.encode("utf-8")).hexdigest()
+        return {
+            "room_stage": room_stage,
+            "total_items": len(items),
+            "open_items": open_items,
+            "completed_items": completed_items,
+            "reviewable": len(items) > 0 and open_items == 0,
+            "signature": signature,
+            "items": basis_items,
+        }
 
     def list_results(self, item_id: str) -> list[AcceptanceItemResult]:
         return self.results.list_by_item(item_id)
@@ -456,12 +497,14 @@ class AcceptanceChecklistService:
         )
         return result
 
-    def complete_item(self, item_id: str) -> AcceptanceItem:
+    def complete_item(self, item_id: str, *, require_passing_review: bool = True) -> AcceptanceItem:
         item = self.items.get(item_id)
         if item is None or not item.latest_result_id:
             raise ValueError(f"Acceptance item has no latest result: {item_id}")
         latest_result = self.results.get(item.latest_result_id)
-        if latest_result is None or latest_result.review_passed is not True:
+        if latest_result is None:
+            raise ValueError(f"Acceptance item has no latest result: {item_id}")
+        if require_passing_review and latest_result.review_passed is not True:
             raise ValueError("Acceptance item can only be completed after a passing review.")
         updated = self.items.update(item_id, status="completed", has_history=True)
         if updated is None:

@@ -49,6 +49,7 @@ import {
   inviteAgentToRoom,
   listExperiencePacks,
   requestAcceptanceReview,
+  requestRoomStageReview,
   reorderAcceptanceItems,
   reorderRooms,
   reviewAgentBasePromptProposal,
@@ -93,6 +94,7 @@ import type {
   CreateAcceptanceItemInput,
   ProjectAcceptanceSummary,
   ProjectSnapshot,
+  RoomStageReviewRecord,
   ReviewPolicy,
   RollbackRequest,
   RollbackSummary,
@@ -1805,6 +1807,38 @@ function canRequestAcceptanceReview(item: AcceptanceItem): boolean {
   return Boolean(item.latest_result_id);
 }
 
+function canRequestRoomStageReview(summary: AcceptanceRoomSummary | null | undefined): boolean {
+  return Boolean(summary && summary.total > 0 && summary.open_items === 0);
+}
+
+function resolveRoomStageReviewMeta(
+  review: RoomStageReviewRecord | null | undefined,
+  summary: AcceptanceRoomSummary | null | undefined
+): { label: string; description: string } {
+  if (!summary || summary.total === 0) {
+    return { label: "暂无频道复核", description: "当前频道还没有可复核的讨论项。" };
+  }
+  if (!canRequestRoomStageReview(summary)) {
+    return {
+      label: "未到频道复核",
+      description: `当前还有 ${summary.open_items} 个未完成讨论项，先把频道内讨论项收口。`,
+    };
+  }
+  if (!review) {
+    return { label: "待频道复核", description: "当前频道讨论项已收口，但还没有 reviewer 的频道级复核结果。" };
+  }
+  if (review.is_current === false || review.status === "stale") {
+    return { label: "频道复核已失效", description: "频道内容在复核后又发生了变化，需要重新发起频道复核。" };
+  }
+  if (review.review_passed === true) {
+    return { label: "频道复核通过", description: "reviewer 已确认当前频道可以作为交接结果。" };
+  }
+  if (review.review_passed === false) {
+    return { label: "频道复核未通过", description: "reviewer 已给出频道级缺口，需要补齐后再复核。" };
+  }
+  return { label: "频道复核待定", description: "频道级复核已触发，但当前还没有明确结论。" };
+}
+
 function moveItem<T>(items: T[], fromId: string, toId: string, getId: (item: T) => string): T[] {
   if (fromId === toId) {
     return items;
@@ -2166,6 +2200,7 @@ const ChannelDiscussion = ({
   const [acceptanceEditor, setAcceptanceEditor] = useState<AcceptanceEditorState | null>(null);
   const [isMutatingAcceptance, setIsMutatingAcceptance] = useState(false);
   const [requestingReviewItemId, setRequestingReviewItemId] = useState<string | null>(null);
+  const [requestingRoomReviewStage, setRequestingRoomReviewStage] = useState<string | null>(null);
   const [isUpdatingReviewPolicy, setIsUpdatingReviewPolicy] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("details");
   const [leftWidth, setLeftWidth] = useState(320);
@@ -2408,6 +2443,8 @@ const ChannelDiscussion = ({
     roomAcceptanceItems.find((item) => item.status === "discussing" || item.status === "review_pending") ??
     null;
   const reviewPolicy = snapshot.workflow.review_policy ?? DEFAULT_REVIEW_POLICY;
+  const currentRoomStageReview = snapshot.workflow.room_stage_reviews?.[roomStage] ?? null;
+  const currentRoomStageReviewMeta = resolveRoomStageReviewMeta(currentRoomStageReview, roomAcceptanceSummary);
   const activeComposerAcceptanceItemId = currentAcceptanceItem?.item_id ?? roomAcceptanceSummary?.current_item_id ?? null;
   const currentAcceptanceItems = useMemo(
     () => {
@@ -4889,6 +4926,42 @@ const ChannelDiscussion = ({
     }
   }
 
+  async function handleRequestRoomStageReview() {
+    if (!canRequestRoomStageReview(roomAcceptanceSummary)) {
+      toast.error("当前频道还有未完成讨论项，不能发起频道复核。");
+      return;
+    }
+    setRequestingRoomReviewStage(roomStage);
+    try {
+      const nextSnapshot = await requestRoomStageReview(projectId, roomStage);
+      onSnapshotChange(nextSnapshot);
+      toast.success(currentRoomStageReview?.review_passed === false ? "已重新发起频道复核。" : "已发起频道复核。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "发起频道复核失败。");
+    } finally {
+      setRequestingRoomReviewStage(null);
+    }
+  }
+
+  async function handleUpdateReviewPolicyGranularity(granularity: ReviewPolicy["granularity"]) {
+    if (isUpdatingReviewPolicy || reviewPolicy.granularity === granularity) {
+      return;
+    }
+    setIsUpdatingReviewPolicy(true);
+    try {
+      const nextSnapshot = await updateReviewPolicy(projectId, {
+        granularity,
+        trigger: reviewPolicy.trigger,
+      });
+      onSnapshotChange(nextSnapshot);
+      toast.success(granularity === "per_room" ? "已切换为频道复核模式。" : "已切换为逐项复核模式。");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "更新复核策略失败。");
+    } finally {
+      setIsUpdatingReviewPolicy(false);
+    }
+  }
+
   async function handleUpdateReviewPolicyTrigger(trigger: ReviewPolicy["trigger"]) {
     if (isUpdatingReviewPolicy || reviewPolicy.trigger === trigger) {
       return;
@@ -4900,7 +4973,8 @@ const ChannelDiscussion = ({
         trigger,
       });
       onSnapshotChange(nextSnapshot);
-      toast.success(trigger === "auto" ? "已切换为自动逐项复核。" : "已切换为手动复核。");
+      const modeLabel = reviewPolicy.granularity === "per_room" ? "频道复核" : "逐项复核";
+      toast.success(trigger === "auto" ? `已切换为自动${modeLabel}。` : `已切换为手动${modeLabel}。`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "更新复核策略失败。");
     } finally {
@@ -5499,15 +5573,41 @@ const ChannelDiscussion = ({
                       <div className="min-w-0 flex-1">
                         <div className="text-xs font-medium text-muted-foreground">复核策略</div>
                         <div className="mt-1 text-sm font-medium text-foreground">
-                          {reviewPolicy.trigger === "auto" ? "自动逐项复核" : "手动复核"}
+                          {reviewPolicy.granularity === "per_room"
+                            ? reviewPolicy.trigger === "auto"
+                              ? "自动频道复核"
+                              : "手动频道复核"
+                            : reviewPolicy.trigger === "auto"
+                              ? "自动逐项复核"
+                              : "手动逐项复核"}
                         </div>
                         <div className="mt-1 text-xs leading-5 text-muted-foreground">
-                          当前只支持“逐项复核”。手动模式下需要点按钮或在对话里 `@复核`；自动模式下 owner 保存阶段结果后会自动拉 reviewer 复核。
+                          {reviewPolicy.granularity === "per_room"
+                            ? "频道复核模式下，讨论项可以先收口；当前频道讨论项全部完成后，再由 reviewer 做频道级交接复核。手动模式下可点按钮或 `@复核`；自动模式下会在频道可复核时自动拉 reviewer。"
+                            : "逐项复核模式下，讨论项结果先过 reviewer，再继续收口。手动模式下可点按钮或 `@复核`；自动模式下 owner 产出阶段结果后会自动拉 reviewer。"}
                         </div>
                       </div>
-                      <Badge variant="outline">逐项复核</Badge>
+                      <Badge variant="outline">{reviewPolicy.granularity === "per_room" ? "频道复核" : "逐项复核"}</Badge>
                     </div>
                     <div className="mt-3 flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant={reviewPolicy.granularity === "per_item" ? "default" : "outline"}
+                        disabled={isUpdatingReviewPolicy}
+                        onClick={() => void handleUpdateReviewPolicyGranularity("per_item")}
+                      >
+                        逐项复核
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant={reviewPolicy.granularity === "per_room" ? "default" : "outline"}
+                        disabled={isUpdatingReviewPolicy}
+                        onClick={() => void handleUpdateReviewPolicyGranularity("per_room")}
+                      >
+                        频道复核
+                      </Button>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-2">
                       <Button
                         size="sm"
                         variant={reviewPolicy.trigger === "manual" ? "default" : "outline"}
@@ -5528,9 +5628,55 @@ const ChannelDiscussion = ({
                         {isUpdatingReviewPolicy && reviewPolicy.trigger !== "auto" ? (
                           <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
                         ) : null}
-                        自动逐项复核
+                        {reviewPolicy.granularity === "per_room" ? "自动频道复核" : "自动逐项复核"}
                       </Button>
                     </div>
+                    {reviewPolicy.granularity === "per_room" ? (
+                      <div className="mt-3 rounded-2xl border border-border bg-accent/15 px-3 py-3">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium text-muted-foreground">当前频道复核状态</div>
+                            <div className="mt-1 text-sm font-medium text-foreground">{currentRoomStageReviewMeta.label}</div>
+                            <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                              {currentRoomStageReviewMeta.description}
+                            </div>
+                            {currentRoomStageReview?.review_reason ? (
+                              <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                                reviewer 说明：{currentRoomStageReview.review_reason}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <Badge variant="outline">
+                              {canRequestRoomStageReview(roomAcceptanceSummary) ? "可发起频道复核" : "尚未可复核"}
+                            </Badge>
+                            {currentRoomStageReview?.review_score != null ? (
+                              <Badge variant="outline">评审 {currentRoomStageReview.review_score}</Badge>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={
+                              requestingRoomReviewStage === roomStage || !canRequestRoomStageReview(roomAcceptanceSummary)
+                            }
+                            onClick={() => void handleRequestRoomStageReview()}
+                            title={
+                              canRequestRoomStageReview(roomAcceptanceSummary)
+                                ? undefined
+                                : "先完成当前频道内全部讨论项后才能发起频道复核"
+                            }
+                          >
+                            {requestingRoomReviewStage === roomStage ? (
+                              <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                            ) : null}
+                            {currentRoomStageReview?.review_passed === false ? "重新发起频道复核" : "发起频道复核"}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="mt-3 grid gap-2 md:grid-cols-3">
@@ -5612,18 +5758,24 @@ const ChannelDiscussion = ({
                                     <Button size="sm" variant="outline" onClick={() => handleOpenAcceptanceDetail(item)}>
                                       查看详情
                                     </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="outline"
-                                      disabled={requestingReviewItemId === item.item_id || !canRequestAcceptanceReview(item)}
-                                      onClick={() => void handleRequestAcceptanceReview(item)}
-                                      title={canRequestAcceptanceReview(item) ? undefined : "先产出阶段结果后才能发起复核"}
-                                    >
-                                      {requestingReviewItemId === item.item_id ? (
-                                        <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
-                                      ) : null}
-                                      {item.latest_result?.review_passed === false ? "重新复核" : "发起复核"}
-                                    </Button>
+                                    {reviewPolicy.granularity === "per_item" ? (
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={requestingReviewItemId === item.item_id || !canRequestAcceptanceReview(item)}
+                                        onClick={() => void handleRequestAcceptanceReview(item)}
+                                        title={canRequestAcceptanceReview(item) ? undefined : "先产出阶段结果后才能发起复核"}
+                                      >
+                                        {requestingReviewItemId === item.item_id ? (
+                                          <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                                        ) : null}
+                                        {item.latest_result?.review_passed === false ? "重新复核" : "发起复核"}
+                                      </Button>
+                                    ) : (
+                                      <div className="flex items-center rounded-full border border-border bg-white/80 px-3 py-1 text-[11px] text-muted-foreground">
+                                        频道复核模式下，本项会在全部讨论项完成后统一复核
+                                      </div>
+                                    )}
                                     {item.can_edit ? (
                                       <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(item)}>
                                         <PencilLine className="mr-1.5 size-3.5" />
@@ -7754,25 +7906,31 @@ const ChannelDiscussion = ({
                       <ArrowUpRight className="mr-1.5 size-3.5" />
                       跳回讨论区
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={
-                        requestingReviewItemId === selectedDetail.item.item_id ||
-                        !canRequestAcceptanceReview(selectedDetail.item)
-                      }
-                      onClick={() => void handleRequestAcceptanceReview(selectedDetail.item)}
-                      title={
-                        canRequestAcceptanceReview(selectedDetail.item)
-                          ? undefined
-                          : "先产出阶段结果后才能发起复核"
-                      }
-                    >
-                      {requestingReviewItemId === selectedDetail.item.item_id ? (
-                        <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
-                      ) : null}
-                      {selectedDetail.item.latest_result?.review_passed === false ? "重新复核" : "发起复核"}
-                    </Button>
+                    {reviewPolicy.granularity === "per_item" ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={
+                          requestingReviewItemId === selectedDetail.item.item_id ||
+                          !canRequestAcceptanceReview(selectedDetail.item)
+                        }
+                        onClick={() => void handleRequestAcceptanceReview(selectedDetail.item)}
+                        title={
+                          canRequestAcceptanceReview(selectedDetail.item)
+                            ? undefined
+                            : "先产出阶段结果后才能发起复核"
+                        }
+                      >
+                        {requestingReviewItemId === selectedDetail.item.item_id ? (
+                          <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+                        ) : null}
+                        {selectedDetail.item.latest_result?.review_passed === false ? "重新复核" : "发起复核"}
+                      </Button>
+                    ) : (
+                      <div className="flex items-center rounded-full border border-border bg-accent/15 px-3 py-1 text-[11px] text-muted-foreground">
+                        当前是频道复核模式，本项会跟随频道统一复核
+                      </div>
+                    )}
                     {selectedDetail.item.can_edit && selectedDetail.item.status !== "archived" ? (
                       <Button size="sm" variant="outline" onClick={() => openAcceptanceEditor(selectedDetail.item)}>
                         <PencilLine className="mr-1.5 size-3.5" />

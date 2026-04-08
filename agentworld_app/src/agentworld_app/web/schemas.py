@@ -107,8 +107,12 @@ class AcceptanceReviewRequest(BaseModel):
     note: str = Field(default="", max_length=4000)
 
 
+class RoomStageReviewRequest(BaseModel):
+    note: str = Field(default="", max_length=4000)
+
+
 class ReviewPolicyRequest(BaseModel):
-    granularity: str = Field(default="per_item", pattern="^(per_item)$")
+    granularity: str = Field(default="per_item", pattern="^(per_item|per_room)$")
     trigger: str = Field(default="manual", pattern="^(manual|auto)$")
 
 

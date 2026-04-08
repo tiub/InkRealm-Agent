@@ -441,6 +441,21 @@ export async function requestAcceptanceReview(
   return response.snapshot;
 }
 
+export async function requestRoomStageReview(
+  projectId: string,
+  roomStage: string,
+  note = ""
+): Promise<ProjectSnapshot> {
+  const response = await request<{ room_stage: string; reply: string; snapshot: ProjectSnapshot }>(
+    `/api/projects/${projectId}/rooms/${roomStage}/review-request`,
+    {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }
+  );
+  return response.snapshot;
+}
+
 export async function updateReviewPolicy(
   projectId: string,
   input: {

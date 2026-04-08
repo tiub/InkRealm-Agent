@@ -281,6 +281,20 @@
 ## 2026-04-01 Addendum: Stage 5 Independent Optimizer Layer
 - Stage 5 remains `in_progress`, but the optimization path is no longer only "latest review -> template patch".
 
+## 2026-04-08 Addendum: Room-Level Review Policy
+- Status: completed for the first usable `per_room` slice.
+- Landed in this slice:
+- added true review-policy granularity switching: `per_item | per_room`
+- added reviewer-owned `review_room_stage` flow and room-stage review records in workflow metadata / snapshot
+- added manual room-review request API and auto-trigger plumbing for room-level review
+- updated the checklist UI so `per_room` exposes room review state and stops foregrounding per-item review actions
+- Important implementation rule:
+- in `per_room` mode, system checklist sync no longer keeps `quality` as a normal open acceptance item
+- room-review freshness signatures are now semantic and no longer depend on timestamp churn
+- Remaining follow-up candidates:
+- decide whether room review should also be surfaced more prominently in room list / workflow overview cards
+- decide whether reviewer room-review outcomes should feed additional optimizer/governance signals
+
 ## 2026-04-07 Addendum: AgentFlow SDK Skill Support
 - New execution track: add Codex-style skill support to the `agentflow` SDK layer before wiring it into upper application layers.
 - Scope for this slice:

@@ -16,6 +16,7 @@ from .content_services import (
     ProjectService,
 )
 from .models import AcceptanceItem, AcceptanceItemResult, Artifact, BackgroundJob, ChapterRecord, WorkflowStateRecord
+from .review_policy import read_review_policy
 from .rollback_services import RollbackRequestService
 from .room_services import RoomService, RoomThreadService, WorkflowStateService, room_stage_rank
 from .workflow import (
@@ -70,7 +71,11 @@ class ServiceContainer:
             self.room_thread_service.ensure_thread(room)
         self.compute_room_workflows(project_id)
 
-    def _workflow_quality_reviews(self, persisted: Optional[WorkflowStateRecord]) -> dict[str, dict]:
+    def read_review_policy(self, project_id: str) -> dict[str, str]:
+        persisted = self.workflow_state_service.get(project_id)
+        return read_review_policy(persisted.metadata if persisted is not None else None)
+
+    def _room_stage_review_records(self, project_id: str, persisted: Optional[WorkflowStateRecord]) -> dict[str, dict]:
         if persisted is None:
             return {}
 
@@ -79,7 +84,23 @@ class ServiceContainer:
         if isinstance(raw_reviews, dict):
             for stage, payload in raw_reviews.items():
                 if isinstance(payload, dict):
-                    reviews[str(stage)] = dict(payload)
+                    review = dict(payload)
+                    basis_signature = str(review.get("basis_signature") or "").strip()
+                    if basis_signature:
+                        basis = self.acceptance_checklist_service.build_room_review_basis(project_id, str(stage))
+                        is_current = basis["signature"] == basis_signature
+                        review["basis"] = basis
+                        review["basis_signature_current"] = basis["signature"]
+                        review["is_current"] = is_current
+                        review["status"] = "current" if is_current else "stale"
+                        if not is_current:
+                            review["allowed"] = False
+                            review["quality_score"] = None
+                            review["quality_reason"] = ""
+                    else:
+                        review.setdefault("is_current", True)
+                        review.setdefault("status", "current")
+                    reviews[str(stage)] = review
 
         stage_advance = persisted.metadata.get("stage_advance") or {}
         if isinstance(stage_advance, dict):
@@ -94,9 +115,24 @@ class ServiceContainer:
                     review["allowed"] = bool(stage_advance.get("allowed"))
                 if isinstance(stage_advance.get("missing_items"), list):
                     review["missing_items"] = list(stage_advance["missing_items"])
+                if stage_advance.get("review_score") is not None:
+                    review["review_score"] = stage_advance.get("review_score")
+                if stage_advance.get("review_reason") is not None:
+                    review["review_reason"] = stage_advance.get("review_reason")
+                if "review_passed" in stage_advance:
+                    review["review_passed"] = bool(stage_advance.get("review_passed"))
+                if isinstance(stage_advance.get("review_gaps"), list):
+                    review["review_gaps"] = list(stage_advance["review_gaps"])
+                if stage_advance.get("basis_signature") is not None:
+                    review["basis_signature"] = stage_advance.get("basis_signature")
+                if stage_advance.get("review_source") is not None:
+                    review["review_source"] = stage_advance.get("review_source")
                 reviews[from_stage] = review
 
         return reviews
+
+    def room_stage_reviews(self, project_id: str) -> dict[str, dict]:
+        return self._room_stage_review_records(project_id, self.workflow_state_service.get(project_id))
 
     def _workflow_context(
         self,
@@ -111,7 +147,7 @@ class ServiceContainer:
             custom_required_items = persisted.metadata.get("custom_required_items") or {}
         artifacts = self.artifact_service.list_project_artifacts(project_id)
         chapters = self.chapter_sequence_service.list_project_chapters(project_id)
-        room_stage_reviews = self._workflow_quality_reviews(persisted)
+        room_stage_reviews = self._room_stage_review_records(project_id, persisted)
         return approved_canon, proposed_canon, artifacts, chapters, custom_required_items, room_stage_reviews, persisted
 
     def _should_hold_room_focus(self, project_id: str, room_stage: str) -> bool:
@@ -173,6 +209,7 @@ class ServiceContainer:
             project_id,
             room_workflows,
             custom_required_items=custom_required_items,
+            review_policy=read_review_policy(persisted.metadata if persisted is not None else None),
         )
         target_room_stage = workflow_room_stage(workflow)
         if target_room_stage in room_workflows:
@@ -197,7 +234,7 @@ class ServiceContainer:
             chapters,
             custom_required_items,
             room_stage_reviews,
-            _,
+            persisted,
         ) = self._workflow_context(project_id)
         room_workflows = build_room_workflows(
             approved_canon,
@@ -211,6 +248,7 @@ class ServiceContainer:
             project_id,
             room_workflows,
             custom_required_items=custom_required_items,
+            review_policy=read_review_policy(persisted.metadata if persisted is not None else None),
         )
         return room_workflows
 

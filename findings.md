@@ -325,6 +325,22 @@
 
 ### 1. Stable empty constants are enough to silence the local hook-dependency warnings
 - The noisy `react-hooks/exhaustive-deps` warnings in `ChannelDiscussion.tsx` were caused by inline `?? {}` and `?? []` fallbacks creating fresh references every render.
+
+## 2026-04-08 Room-Level Review Findings
+
+### 1. `per_room` cannot reuse the old per-item quality item as-is
+- If the system checklist still keeps a `quality` item open in `per_room` mode, the room can never stably enter room-level review.
+- The correct boundary is:
+- per-item checklist handles deliverable completeness
+- room-level reviewer handles final handoff quality
+
+### 2. Room-review freshness must be based on semantic state, not timestamps
+- Using `updated_at` inside the room-review basis signature made fresh reviews become stale immediately after harmless system-item resyncs.
+- The signature now tracks item identity / result identity / status only.
+
+### 3. Frontend review affordance must follow the active policy
+- Leaving "发起复核" on every checklist item while the room is in `per_room` mode creates contradictory guidance.
+- The UI now shifts emphasis to room-review state and room-review actions when `per_room` is selected.
 - Lifting those defaults to module-level constants removes the warning without changing behavior.
 
 ### 2. Dialog accessibility descriptions are worth adding even when they are visually hidden
