@@ -3079,34 +3079,131 @@ def test_auto_run_recovers_when_owner_emits_empty_reply_before_terminal_tool_res
         assert "Recovered Plan" in completed_steps[-1]["reply"]
 
 
-def test_autopilot_instruction_prefers_acceptance_blocking_room_when_target_chapter_readiness_is_pending(tmp_path: Path):
+def test_ready_for_next_chapter_pending_room_remains_current_progression_focus(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
         snapshot = create_project(client)
         project_id = snapshot["project"]["project_id"]
         studio = client.app.state.studio
+        services = studio.backend.services
 
-        prepare_project_for_ready_for_chapter(client, project_id)
+        prepare_project_for_direct_chapter_generation(client, project_id)
+
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="outline",
+            title="故事大纲（已补质量结论）",
+            content="题材 世界 主角 剧情 质量结论：当前 outline 已满足章节生成前置要求，评分 85 分。" + ("设定" * 600),
+            source_chain_id=None,
+            created_by="test",
+            room_stage="stage1_world",
+        )
+
+        chapter2_plan = services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="chapter_plan",
+            title="第二章计划",
+            content="章节目标 冲突 结果 质量结论：当前 chapter plan 已满足章节生成前置要求，评分 85 分。" + ("计划" * 320),
+            source_chain_id=None,
+            created_by="test",
+            chapter_number=2,
+            volume_number=1,
+            room_stage="stage2_outline",
+        )
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="director_notes",
+            title="第二章导演笔记",
+            content="场景 角色 重点 质量结论：当前 director notes 已满足章节生成前置要求，评分 85 分。" + ("笔记" * 220),
+            source_chain_id=None,
+            created_by="test",
+            chapter_number=2,
+            volume_number=1,
+            room_stage="stage3_director",
+        )
+
+        stage2_items = services.acceptance_checklist_service.list_items_by_room(
+            project_id,
+            "stage2_outline",
+            include_archived=False,
+        )
+        assert stage2_items
+        current_stage2_item = stage2_items[0]
+        services.acceptance_checklist_service.save_result(
+            item_id=current_stage2_item.item_id,
+            result_type="stage_result",
+            title="第二章计划结果",
+            summary="第二章计划已收口。",
+            content="第二章计划已收口。",
+            linked_artifact_id=chapter2_plan.artifact_id,
+        )
+        services.acceptance_checklist_service.review_result(
+            current_stage2_item.item_id,
+            review_score=85,
+            review_passed=True,
+            review_reason="第二章计划已通过。",
+            review_gaps=[],
+        )
+
+        latest_snapshot = studio.get_snapshot(project_id)
+        project_summary = latest_snapshot["project_acceptance_summary"]
+        stage2_summary = latest_snapshot["acceptance_summary_by_room"]["stage2_outline"]
+
+        assert "stage2_outline" in project_summary["pending_room_stages_for_target_chapter"]
+        assert project_summary["current_room_stage"] == "stage2_outline"
+        assert project_summary["current_item_id"] == stage2_summary["current_item_id"]
+        assert latest_snapshot["workflow"]["current_lead_stage"] == "stage2_outline"
+        assert latest_snapshot["workflow"]["blocking_room_stage"] == "stage2_outline"
+        assert latest_snapshot["workflow"]["blocking_item_id"] == stage2_summary["current_item_id"]
+
+
+def test_autopilot_instruction_uses_progression_blocking_item_for_rollback_focus(tmp_path: Path):
+    app = build_create_rollback_request_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        prepare_project_with_stage3_as_current_lead(client, project_id)
+
+        created_item = client.post(
+            f"/api/projects/{project_id}/acceptance-items",
+            json={
+                "room_stage": "stage3_director",
+                "title": "Director found an upstream gap",
+                "supplemental_content": "A required outline constraint is still missing.",
+                "expected_result": "Send the issue back to stage2_outline.",
+                "discussion_direction": "Block downstream work until the outline constraint is explicit.",
+                "acceptance_criteria": ["The outline constraint is documented upstream."],
+            },
+        )
+        assert created_item.status_code == 200
+        source_item_id = created_item.json()["item"]["item_id"]
+
+        created_rollback = client.post(
+            f"/api/projects/{project_id}/rollback-requests",
+            json={
+                "source_room_stage": "stage3_director",
+                "target_room_stage": "stage2_outline",
+                "severity": "hard",
+                "reason": "The upstream outline constraint is still incomplete.",
+                "expected_fix": "Document the missing outline constraint.",
+                "source_acceptance_item_id": source_item_id,
+            },
+        )
+        assert created_rollback.status_code == 200
+        rollback_request = created_rollback.json()["rollback_request"]
+        rollback_item_id = rollback_request["target_acceptance_item_id"]
+        assert rollback_item_id
 
         workflow = studio._workflow(project_id)
-        acceptance_state = studio.backend.services.build_acceptance_snapshot(project_id)
-        target_item_id = acceptance_state["summary_by_room"]["stage1_world"]["current_item_id"]
-        target_item = next(item for item in acceptance_state["items_by_room"]["stage1_world"] if item["item_id"] == target_item_id)
-
-        assert workflow.stage == "ready_for_chapter"
-        assert acceptance_state["project_summary"]["current_room_stage"] == "stage1_world"
-        assert acceptance_state["project_summary"]["all_rooms_ready_for_target_chapter"] is False
-        assert acceptance_state["items_by_room"]["stage2_outline"]
-        assert acceptance_state["items_by_room"]["stage3_director"]
-        assert acceptance_state["summary_by_room"]["stage2_outline"]["current_item_id"] is not None
-        assert acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"] is not None
-
         room_stage, acceptance_item_id, instruction = studio._build_autopilot_instruction_v3(project_id, workflow)
 
-        assert room_stage == "stage1_world"
-        assert acceptance_item_id == target_item_id
-        assert target_item["title"] in instruction
+        assert room_stage == "stage2_outline"
+        assert acceptance_item_id == rollback_item_id
+        assert "当前验收项" in instruction or "Rollback from stage3_director to stage2_outline" in instruction
 
 
 def test_auto_run_refreshes_acceptance_review_before_completion(tmp_path: Path):

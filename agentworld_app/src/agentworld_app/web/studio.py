@@ -1942,6 +1942,20 @@ class AgentWorldStudio:
                 return value
         return 1
 
+    def _autopilot_progression(self, project_id: str, workflow: WorkflowState) -> dict[str, object]:
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        rollback_summary = self.backend.services.rollback_request_service.summarize_project_requests(project_id)
+        return self.backend.services.compute_progression_state(
+            project_id,
+            workflow=workflow,
+            acceptance_state=acceptance_state,
+            rollback_summary=rollback_summary,
+        )
+
+    def _autopilot_room_stage(self, project_id: str, workflow: WorkflowState) -> str:
+        progression = self._autopilot_progression(project_id, workflow)
+        return str(progression.get("current_lead_stage") or workflow_room_stage(workflow)).strip() or workflow_room_stage(workflow)
+
     def _chapter_planning_instruction(self, target_chapter_number: int) -> str:
         return (
             f"@director 请读取当前已确认设定、正式大纲、第 {target_chapter_number} 章的 chapter plan、director notes 与既有章节进展，"
@@ -1992,9 +2006,12 @@ class AgentWorldStudio:
         if workflow.stage == "awaiting_canon_confirmation":
             return "stage1_world", "我确认这些设定，并继续生成故事大纲。"
 
-        acceptance_summary = self.backend.services.build_acceptance_snapshot(project_id)["project_summary"]
-        pending_target_stages = list(acceptance_summary.get("pending_room_stages_for_target_chapter") or [])
-        blocking_stage = pending_target_stages[0] if pending_target_stages else None
+        progression = self._autopilot_progression(project_id, workflow)
+        blocking_stage = str(
+            progression.get("blocking_room_stage")
+            or progression.get("current_lead_stage")
+            or ""
+        ).strip()
         if blocking_stage == "stage1_world":
             return "stage1_world", "请先补齐并打磨当前大纲，让大纲频道的推进清单通过。"
         if blocking_stage == "stage2_outline":
@@ -2017,8 +2034,12 @@ class AgentWorldStudio:
 
     def _build_autopilot_instruction_v3(self, project_id: str, workflow: WorkflowState) -> tuple[str, str | None, str]:
         target_room_stage, fallback_instruction = self._build_autopilot_instruction_v2(project_id, workflow)
+        progression = self._autopilot_progression(project_id, workflow)
         acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
-        target_item_id = acceptance_state["summary_by_room"].get(target_room_stage, {}).get("current_item_id")
+        target_item_id = (
+            progression.get("blocking_item_id")
+            or acceptance_state["summary_by_room"].get(target_room_stage, {}).get("current_item_id")
+        )
         if target_item_id:
             target_item = next(
                 (
@@ -2040,7 +2061,7 @@ class AgentWorldStudio:
                     instruction += f" 讨论方向：{direction}"
                 if expected:
                     instruction += f" 目标结果：{expected}"
-                return target_room_stage, target_item_id, instruction
+                return target_room_stage, str(target_item_id), instruction
 
         return target_room_stage, None, fallback_instruction
 
@@ -2173,18 +2194,19 @@ class AgentWorldStudio:
 
                 stage_before = workflow.stage
                 target_chapter_number_before = metrics.get("target_chapter_number_final")
+                autopilot_room_stage = self._autopilot_room_stage(project_id, workflow)
                 planning_step_id = self._make_auto_run_step_id(
                     job_id=job_id or "autorun-sync",
                     step_index=step_index,
-                    room_stage=workflow_room_stage(workflow),
+                    room_stage=autopilot_room_stage,
                     stage_before=stage_before,
                     instruction=f"planning::{stage_before}::{target_chapter_number_before}",
                 )
                 planning_step = {
                     "step_id": planning_step_id,
-                    "room_stage": workflow_room_stage(workflow),
+                    "room_stage": autopilot_room_stage,
                     "acceptance_item_id": None,
-                    "owner_agent": self._owner_for_stage(project_id, workflow_room_stage(workflow)),
+                    "owner_agent": self._owner_for_stage(project_id, autopilot_room_stage),
                     "instruction": "[auto-run] planning",
                     "reply": "Preparing next instruction.",
                     "workflow_stage": stage_before,
@@ -2203,7 +2225,7 @@ class AgentWorldStudio:
                 }
                 steps, _ = self._merge_auto_run_steps(steps, [planning_step])
                 if progress_callback is not None:
-                    progress_callback(planning_step, self.get_snapshot(project_id), self._resolve_chain(project_id, workflow_room_stage(workflow)), dict(metrics))
+                    progress_callback(planning_step, self.get_snapshot(project_id), self._resolve_chain(project_id, autopilot_room_stage), dict(metrics))
 
                 room_stage, acceptance_item_id, instruction, instruction_source, proxy_ms = self._build_autopilot_instruction_with_proxy(
                     project_id=project_id,
@@ -2304,18 +2326,19 @@ class AgentWorldStudio:
         except Exception as exc:
             if last_step_id is None:
                 workflow = self._workflow(project_id)
+                autopilot_room_stage = self._autopilot_room_stage(project_id, workflow)
                 failure_step_id = self._make_auto_run_step_id(
                     job_id=job_id or "autorun-sync",
                     step_index=len(steps),
-                    room_stage=workflow_room_stage(workflow),
+                    room_stage=autopilot_room_stage,
                     stage_before=workflow.stage,
                     instruction=f"failure::{workflow.stage}",
                 )
                 steps, _ = self._merge_auto_run_steps(steps, [{
                     "step_id": failure_step_id,
-                    "room_stage": workflow_room_stage(workflow),
+                    "room_stage": autopilot_room_stage,
                     "acceptance_item_id": None,
-                    "owner_agent": self._owner_for_stage(project_id, workflow_room_stage(workflow)),
+                    "owner_agent": self._owner_for_stage(project_id, autopilot_room_stage),
                     "instruction": "[auto-run] failure",
                     "reply": str(exc),
                     "workflow_stage": workflow.stage,

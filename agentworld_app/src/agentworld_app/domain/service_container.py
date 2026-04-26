@@ -271,6 +271,9 @@ class ServiceContainer:
                 ready_room_stages_for_target_chapter.append(room.stage)
             else:
                 pending_room_stages_for_target_chapter.append(room.stage)
+                if current_room_stage is None:
+                    current_room_stage = room.stage
+                    current_item_id = current_item.item_id if current_item is not None else None
 
             payloads: list[dict[str, Any]] = []
             for item in room_items:
