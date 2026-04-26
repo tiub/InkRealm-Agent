@@ -57,6 +57,8 @@ export interface StageGate {
   missing_items: string[];
   quality_score?: number;
   quality_reason?: string;
+  blocking_reason?: string | null;
+  blocking_message?: string | null;
 }
 
 export interface ChapterGate {
@@ -65,6 +67,8 @@ export interface ChapterGate {
   missing: string[];
   target_chapter_number: number;
   fallback_used: boolean;
+  blocking_reason?: string | null;
+  blocking_message?: string | null;
 }
 
 export interface NovelProject {
@@ -88,11 +92,16 @@ export interface WorkflowState {
   chapter_gate: ChapterGate;
   room_gate_summary?: RoomGateSummary;
   blocking_room_stages?: string[];
+  blocking_room_stage?: string | null;
+  blocking_item_id?: string | null;
+  current_lead_stage?: string | null;
+  current_lead_agent?: string | null;
   rollback_summary?: RollbackSummary;
   rollback_blocking_room_stages?: string[];
   acceptance_summary?: ProjectAcceptanceSummary;
   review_policy?: ReviewPolicy;
   room_stage_reviews?: Record<string, RoomStageReviewRecord>;
+  chapter_execution_allowed?: boolean;
   can_confirm: boolean;
   can_generate_outline: boolean;
   can_generate_chapter: boolean;
@@ -506,6 +515,7 @@ export interface AcceptanceItem {
   can_archive?: boolean;
   can_delete?: boolean;
   is_current?: boolean;
+  review_passed?: boolean | null;
   created_at: string;
   updated_at: string;
 }
@@ -529,10 +539,15 @@ export interface ProjectAcceptanceSummary {
   total_rooms: number;
   completed_rooms: number;
   all_rooms_completed: boolean;
+  all_rooms_lifecycle_completed?: boolean;
+  all_rooms_ready_for_target_chapter?: boolean;
   pending_room_stages: string[];
+  pending_room_stages_for_target_chapter?: string[];
+  ready_room_stages_for_target_chapter?: string[];
   current_room_stage?: string | null;
   current_item_id?: string | null;
   room_order: string[];
+  target_chapter_number?: number;
 }
 
 export interface RollbackRequest {
@@ -860,7 +875,13 @@ export interface AutoRunMetrics {
   steps_deduped: number;
   proxy_ms_total: number;
   send_ms_total: number;
+  snapshot_ms_total?: number;
+  last_snapshot_ms?: number;
   error_step_id: string | null;
+  error_category?: string | null;
+  last_blocking_reason?: string | null;
+  last_blocking_message?: string | null;
+  last_snapshot_diagnostics?: Record<string, number>;
 }
 
 export interface AutoRunJobResponse {

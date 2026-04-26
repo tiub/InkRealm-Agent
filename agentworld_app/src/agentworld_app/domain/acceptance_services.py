@@ -181,6 +181,17 @@ class AcceptanceChecklistService:
             return "补齐关键结构块，确保该阶段的核心信息都被覆盖。"
         return "围绕该验收物缺口继续讨论，直到能写出满足要求的结果。"
 
+    def _desired_system_status(self, check: dict[str, Any], existing: Optional[AcceptanceItem]) -> str:
+        if bool(check.get("passed")):
+            return "completed"
+        if existing is not None and existing.status in {"discussing", "review_pending"}:
+            return existing.status
+        return "pending"
+
+    def _item_is_default_visible(self, item: AcceptanceItem) -> bool:
+        _ = item
+        return True
+
     def sync_system_items(
         self,
         project_id: str,
@@ -214,13 +225,7 @@ class AcceptanceChecklistService:
                 desired_key = (room.stage, source_key)
                 desired_keys.add(desired_key)
                 existing = existing_by_key.get(desired_key)
-                passed = bool(check.get("passed"))
-                if passed:
-                    status = "completed"
-                elif existing is not None and existing.status in {"discussing", "review_pending"}:
-                    status = existing.status
-                else:
-                    status = "pending"
+                status = self._desired_system_status(check, existing)
 
                 payload = {
                     "title": str(check.get("label") or source_key),
@@ -493,7 +498,7 @@ class AcceptanceChecklistService:
         self.items.update(
             item_id,
             has_history=True,
-            status="review_pending" if review_passed else "discussing",
+        status="completed" if review_passed else "discussing",
         )
         return result
 

@@ -19,6 +19,7 @@ WORKFLOW_STAGE_ORDER = {
 
 GATE_THRESHOLD = 70
 CHAPTER_GATE_REQUIRED = ["outline", "chapter_plan", "director_notes"]
+CHAPTER_GATE_ADVISORY: list[str] = []
 
 ARTIFACT_RULES: dict[str, dict[str, Any]] = {
     "outline": {
@@ -145,19 +146,17 @@ def workflow_room_stage(workflow: WorkflowState) -> str:
         return "stage1_world"
     if workflow.stage == "ready_for_detail_outline":
         return "stage2_outline"
-    if workflow.stage in {"ready_for_director_review", "ready_for_chapter"}:
+    if workflow.stage in {"ready_for_director_review", "ready_for_chapter", "draft_available"}:
         return "stage3_director"
 
     chapter_missing = set(workflow.chapter_gate.get("missing", []))
     if "outline" in chapter_missing:
         return "stage1_world"
-    if "chapter_plan" in chapter_missing:
-        return "stage2_outline"
     return "stage3_director"
 
 
 def legacy_can_generate_chapter(approved_canon: int, artifacts: list[str]) -> bool:
-    required = {"outline", "chapter_plan", "director_notes"}
+    required = {"outline"}
     return approved_canon > 0 and required.issubset(set(artifacts))
 
 
@@ -178,6 +177,54 @@ def _find_matching_artifact(
             return exact[-1]
         return None
     return candidates[-1] if candidates else None
+
+
+def _extract_embedded_quality_review(content: str) -> tuple[Optional[int], str]:
+    normalized = str(content or "").strip()
+    if not normalized:
+        return None, ""
+
+    quality_line = next(
+        (
+            line.strip("# -*：: ")
+            for line in normalized.splitlines()
+            if "质量结论" in line or "评分" in line or "/100" in line
+        ),
+        "",
+    )
+    score = None
+    search_targets = [quality_line] if quality_line else []
+    if quality_line and "质量结论" in quality_line:
+        tail = re.split(r"质量结论\s*[:：]?", quality_line, maxsplit=1)[-1].strip()
+        if tail and tail != quality_line:
+            search_targets.insert(0, tail)
+    if quality_line and any(token in quality_line for token in ["评分", "得分", "质量评分"]):
+        tail = re.split(r"(?:评分|得分|质量评分)\s*[:：]?", quality_line, maxsplit=1)[-1].strip()
+        if tail and tail not in search_targets:
+            search_targets.insert(0, tail)
+
+    if normalized not in search_targets:
+        search_targets.append(normalized)
+
+    for target in search_targets:
+        explicit_match = re.search(r"(?:评分|得分|质量评分)?\s*[:：]?\s*(\d{2,3})\s*分", target)
+        if explicit_match:
+            score = int(explicit_match.group(1))
+            break
+        hundred_scale_match = re.search(r"(?<!\d)(\d{2,3})\s*/\s*100(?!\d)", target)
+        if hundred_scale_match:
+            score = int(hundred_scale_match.group(1))
+            break
+        standalone_match = re.search(r"(?<!\d)(\d{2,3})(?!\d)", target)
+        if standalone_match:
+            candidate = int(standalone_match.group(1))
+            if candidate >= GATE_THRESHOLD:
+                score = candidate
+                break
+
+    if score is None and quality_line and any(token in quality_line for token in ["满足", "通过", "可交接", "前置要求"]):
+        score = GATE_THRESHOLD
+    return score, quality_line
 
 
 def _normalize_custom_required_items(raw: Any) -> dict[str, list[str]]:
@@ -231,6 +278,8 @@ def _base_stage_gate() -> dict[str, Any]:
         "threshold": GATE_THRESHOLD,
         "checks": [],
         "missing_items": [],
+        "blocking_reason": None,
+        "blocking_message": None,
     }
 
 
@@ -240,22 +289,10 @@ def _chapter_gate(
     chapters: list[ChapterRecord],
 ) -> dict[str, Any]:
     next_chapter_number = max((chapter.chapter_number for chapter in chapters), default=0) + 1
-    drafted_exists = any(chapter.status == "drafted" for chapter in chapters)
-    allow_fallback = not drafted_exists
 
     outline = _find_matching_artifact(artifacts, kind="outline")
     chapter_plan = _find_matching_artifact(artifacts, kind="chapter_plan", chapter_number=next_chapter_number)
     director_notes = _find_matching_artifact(artifacts, kind="director_notes", chapter_number=next_chapter_number)
-
-    fallback_used = False
-    if chapter_plan is None and allow_fallback:
-        chapter_plan = _find_matching_artifact(artifacts, kind="chapter_plan")
-        fallback_used = chapter_plan is not None and chapter_plan.chapter_number is None
-    if director_notes is None and allow_fallback:
-        fallback = _find_matching_artifact(artifacts, kind="director_notes")
-        if fallback is not None and fallback.chapter_number is None:
-            director_notes = fallback
-            fallback_used = True
 
     missing: list[str] = []
     if outline is None:
@@ -265,21 +302,45 @@ def _chapter_gate(
     if director_notes is None:
         missing.append("director_notes")
 
+    blocking_reason, blocking_message = _chapter_gate_blocking_reason({
+        "missing": missing,
+        "advisory_missing": [],
+        "target_chapter_number": next_chapter_number,
+    })
     return {
         "allowed": len(missing) == 0,
         "required": list(CHAPTER_GATE_REQUIRED),
         "missing": missing,
+        "advisory_required": list(CHAPTER_GATE_ADVISORY),
+        "advisory_missing": [],
         "target_chapter_number": next_chapter_number,
-        "fallback_used": fallback_used,
+        "fallback_used": False,
+        "advisory_fallback_used": False,
+        "blocking_reason": blocking_reason,
+        "blocking_message": blocking_message,
     }
 
 
+def _chapter_gate_blocking_reason(chapter_gate: dict[str, Any]) -> tuple[str | None, str | None]:
+    missing = list(chapter_gate.get("missing", []))
+    target = chapter_gate.get("target_chapter_number")
+    if missing:
+        if "outline" in missing:
+            return "missing_outline", "缺少正式大纲，当前还不能进入章节生成。"
+        if "chapter_plan" in missing and "director_notes" in missing:
+            return "chapter_preparation_incomplete", f"缺少第 {target} 章的章节计划与导演笔记，当前还不能进入正文生成。"
+        if "chapter_plan" in missing:
+            return "missing_chapter_plan", f"缺少第 {target} 章的章节计划，当前还不能进入正文生成。"
+        if "director_notes" in missing:
+            return "missing_director_notes", f"缺少第 {target} 章的导演笔记，当前还不能进入正文生成。"
+        return "chapter_gate_blocked", "章节硬前置条件尚未满足。"
+    return None, None
+
+
 def _artifact_stage_checks(
-    *,
     artifact_kind: str,
     artifact: Optional[Artifact],
     target_chapter_number: Optional[int],
-    fallback_used: bool,
     custom_required_items: list[str],
 ) -> tuple[list[dict[str, Any]], list[str], bool]:
     rule = ARTIFACT_RULES[artifact_kind]
@@ -295,9 +356,7 @@ def _artifact_stage_checks(
                 "category": "target",
                 "reason": (
                     f"已匹配第 {target_chapter_number} 章的 {rule['label']}"
-                    if artifact is not None and not fallback_used
-                    else f"首章兼容回退，使用无章号 {rule['label']}"
-                    if artifact is not None and fallback_used
+                    if artifact is not None
                     else f"未找到第 {target_chapter_number} 章可用的 {rule['label']}"
                 ),
                 "expected": target_chapter_number,
@@ -427,7 +486,7 @@ def evaluate_stage_gate(
 ) -> dict[str, Any]:
     payload = _base_stage_gate()
     artifact_kind = STAGE_REQUIREMENTS.get(current_stage)
-    if approved_canon <= 0 or artifact_kind is None:
+    if artifact_kind is None:
         return payload
 
     chapter_gate = _chapter_gate(artifacts=artifacts, chapters=chapters)
@@ -437,22 +496,18 @@ def evaluate_stage_gate(
         if artifact_kind == "outline"
         else _find_matching_artifact(artifacts, kind=artifact_kind, chapter_number=target_chapter_number)
     )
-    fallback_used = False
-    if selected is None and artifact_kind in {"chapter_plan", "director_notes"} and chapter_gate["fallback_used"]:
-        fallback = _find_matching_artifact(artifacts, kind=artifact_kind)
-        if fallback is not None and fallback.chapter_number is None:
-            selected = fallback
-            fallback_used = True
 
     checks, missing_items, rules_passed = _artifact_stage_checks(
         artifact_kind=artifact_kind,
         artifact=selected,
         target_chapter_number=target_chapter_number,
-        fallback_used=fallback_used,
         custom_required_items=(custom_required_items or {}).get(artifact_kind, []),
     )
 
-    quality_passed = quality_score is not None and bool(str(quality_reason or "").strip()) and int(quality_score) >= GATE_THRESHOLD
+    embedded_quality_score, embedded_quality_reason = _extract_embedded_quality_review(str(selected.content or "")) if selected is not None else (None, "")
+    quality_value = int(quality_score) if quality_score is not None else embedded_quality_score
+    quality_reason_text = str(quality_reason or "").strip() or embedded_quality_reason
+    quality_passed = quality_value is not None and bool(quality_reason_text) and quality_value >= GATE_THRESHOLD
     checks.append(
         {
             "key": f"{artifact_kind}.quality",
@@ -460,12 +515,12 @@ def evaluate_stage_gate(
             "passed": quality_passed,
             "category": "quality",
             "reason": (
-                f"质量评分通过（{int(quality_score)}/{GATE_THRESHOLD}）"
-                if quality_passed
+                f"质量评分通过（{quality_value}/{GATE_THRESHOLD}）"
+                if quality_passed and quality_value is not None
                 else f"缺少质量结论或评分不足（阈值 {GATE_THRESHOLD}）"
             ),
             "expected": GATE_THRESHOLD,
-            "actual": int(quality_score) if quality_score is not None else None,
+            "actual": quality_value,
             "action": artifact_kind,
         }
     )
@@ -477,12 +532,22 @@ def evaluate_stage_gate(
             "quality_passed": quality_passed,
             "checks": checks,
             "missing_items": list(dict.fromkeys(missing_items)),
+            "blocking_reason": None,
+            "blocking_message": None,
         }
     )
+    if not rules_passed:
+        payload["blocking_reason"] = "stage_rules_incomplete"
+        payload["blocking_message"] = "当前阶段产出还未满足规则检查，请先补齐缺失项。"
+    elif not quality_passed:
+        payload["blocking_reason"] = "stage_quality_blocked"
+        payload["blocking_message"] = f"当前阶段缺少质量结论，或评分未达到阈值 {GATE_THRESHOLD}。"
     if quality_score is not None:
         payload["quality_score"] = int(quality_score)
-    if quality_reason:
-        payload["quality_reason"] = str(quality_reason).strip()
+    elif embedded_quality_score is not None:
+        payload["quality_score"] = embedded_quality_score
+    if quality_reason_text:
+        payload["quality_reason"] = quality_reason_text
     return payload
 
 
@@ -492,18 +557,19 @@ def _recommended_action(
     chapter_gate: dict[str, Any],
 ) -> str:
     missing = set(chapter_gate.get("missing", []))
+    target_chapter_number = chapter_gate["target_chapter_number"]
     if stage == "empty":
         return "先生成一批世界设定候选，再逐步确认核心设定。"
     if stage == "awaiting_canon_confirmation":
         return "先确认当前设定，再推进到大纲阶段。"
     if "outline" in missing:
         return "当前最优先是补齐正式大纲。"
-    if "chapter_plan" in missing:
-        return f"当前最优先是为第 {chapter_gate['target_chapter_number']} 章生成 chapter plan。"
-    if "director_notes" in missing:
-        return f"当前最优先是为第 {chapter_gate['target_chapter_number']} 章生成 director notes。"
+    if stage == "ready_for_detail_outline":
+        return f"当前最优先是补齐第 {target_chapter_number} 章所需的细纲频道收口项。"
+    if stage == "ready_for_director_review":
+        return f"当前最优先是补齐第 {target_chapter_number} 章所需的导演频道收口项。"
     if chapter_gate.get("allowed"):
-        return f"前置已齐，可以继续生成第 {chapter_gate['target_chapter_number']} 章。"
+        return f"前置已齐，可以继续生成第 {target_chapter_number} 章。"
     return "当前已有章节草稿，可以继续推进下一章或安排修订。"
 
 
@@ -527,15 +593,15 @@ def build_workflow_state(
     chapter_gate = _chapter_gate(artifacts=artifacts, chapters=chapters)
     drafted_exists = any(chapter.status == "drafted" for chapter in chapters)
 
-    if approved_canon == 0 and proposed_canon == 0:
+    if approved_canon == 0 and proposed_canon == 0 and not artifact_set and not chapters:
         stage = "empty"
-    elif approved_canon == 0 and proposed_canon > 0:
+    elif approved_canon == 0 and proposed_canon > 0 and not artifact_set and not chapters:
         stage = "awaiting_canon_confirmation"
     elif "outline" not in artifact_set:
         stage = "ready_for_outline"
-    elif not drafted_exists and "chapter_plan" in chapter_gate["missing"]:
+    elif not drafted_exists and stage_for_gate == "stage2_outline":
         stage = "ready_for_detail_outline"
-    elif not drafted_exists and "director_notes" in chapter_gate["missing"]:
+    elif not drafted_exists and stage_for_gate == "stage3_director":
         stage = "ready_for_director_review"
     elif not drafted_exists and chapter_gate["allowed"]:
         stage = "ready_for_chapter"

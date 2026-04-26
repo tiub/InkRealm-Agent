@@ -154,13 +154,28 @@ class ServiceContainer:
         current_item = self.acceptance_checklist_service.current_item_for_room(project_id, room_stage)
         return current_item is not None and current_item.status in {"discussing", "review_pending"}
 
+    def _resolve_stage_owner_name(self, project_id: str, stage: str | None) -> str | None:
+        normalized_stage = str(stage or "").strip()
+        if not normalized_stage:
+            return None
+        room = self.room_service.get_room_by_stage(project_id, normalized_stage)
+        if room is None:
+            return None
+        owner = self.agent_registry_service.get_agent(room.owner_agent_id)
+        return owner.name if owner is not None else None
+
     def _select_active_room_stage(
         self,
         project_id: str,
         workflow: WorkflowState,
         persisted: Optional[WorkflowStateRecord],
+        acceptance_state: dict[str, Any] | None = None,
     ) -> str:
         target_stage = workflow_room_stage(workflow)
+        if acceptance_state is not None:
+            progression_target_stage = str(acceptance_state.get("project_summary", {}).get("current_room_stage") or "").strip()
+            if progression_target_stage:
+                target_stage = progression_target_stage
         if persisted is None:
             return target_stage
 
@@ -174,6 +189,200 @@ class ServiceContainer:
         if room_stage_rank(persisted_stage) >= room_stage_rank(target_stage):
             return persisted_stage
         return target_stage
+
+    def _build_acceptance_snapshot_from_room_workflows(
+        self,
+        project_id: str,
+        room_workflows: dict[str, WorkflowState],
+        *,
+        rooms: list | None = None,
+    ) -> dict[str, Any]:
+        rooms = list(rooms or self.room_service.list_rooms(project_id))
+        items = self.acceptance_checklist_service.list_items_by_project(project_id, include_archived=True)
+        default_visible_items = [
+            item for item in items if self.acceptance_checklist_service._item_is_default_visible(item)
+        ]
+
+        room_items_map: dict[str, list[AcceptanceItem]] = {room.stage: [] for room in rooms}
+        for item in default_visible_items:
+            room_items_map.setdefault(item.room_stage, []).append(item)
+
+        results_by_item: dict[str, list[AcceptanceItemResult]] = {
+            item.item_id: self.acceptance_checklist_service.list_results(item.item_id)
+            for item in default_visible_items
+        }
+        system_checks_by_stage = {
+            stage: {
+                str(check.get("key")): dict(check)
+                for check in workflow.stage_gate.get("checks", [])
+                if isinstance(check, dict) and check.get("key")
+            }
+            for stage, workflow in room_workflows.items()
+        }
+
+        acceptance_items_by_room: dict[str, list[dict[str, Any]]] = {}
+        acceptance_summary_by_room: dict[str, dict[str, Any]] = {}
+        pending_room_stages: list[str] = []
+        pending_room_stages_for_target_chapter: list[str] = []
+        ready_room_stages_for_target_chapter: list[str] = []
+        current_room_stage: Optional[str] = None
+        current_item_id: Optional[str] = None
+        target_chapter_number = max(
+            (
+                int(workflow.chapter_gate.get("target_chapter_number") or 0)
+                for workflow in room_workflows.values()
+                if isinstance(workflow.chapter_gate, dict)
+            ),
+            default=0,
+        )
+
+        for room in rooms:
+            room_items = sorted(
+                room_items_map.get(room.stage, []),
+                key=lambda item: (ACCEPTANCE_PRIORITY.get(item.status, 99), item.sort_order, item.created_at),
+            )
+            active_room_items = [item for item in room_items if item.status != "archived"]
+            open_items = [item for item in active_room_items if item.status in ACCEPTANCE_OPEN_STATUSES]
+            lifecycle_open_items = [
+                item
+                for item in open_items
+                if not (item.source_type == "system" and item.has_history and item.latest_result_id)
+            ]
+            current_item = lifecycle_open_items[0] if lifecycle_open_items else (open_items[0] if open_items else None)
+            room_workflow = room_workflows.get(room.stage)
+            stage_gate_allowed = bool(room_workflow.stage_gate.get("allowed")) if room_workflow is not None else True
+            stage_gate_allowed_for_target_chapter = stage_gate_allowed
+            blocking_open_items = list(open_items)
+            room_target_chapter_number = (
+                int(room_workflow.chapter_gate.get("target_chapter_number") or 0)
+                if room_workflow is not None and isinstance(room_workflow.chapter_gate, dict)
+                else target_chapter_number
+            )
+            lifecycle_completed = stage_gate_allowed and not open_items
+            ready_for_target_chapter = stage_gate_allowed_for_target_chapter and not blocking_open_items
+            is_completed = lifecycle_completed
+
+            if not lifecycle_completed:
+                pending_room_stages.append(room.stage)
+                if current_room_stage is None:
+                    current_room_stage = room.stage
+                    current_item_id = current_item.item_id if current_item is not None else None
+            if ready_for_target_chapter:
+                ready_room_stages_for_target_chapter.append(room.stage)
+            else:
+                pending_room_stages_for_target_chapter.append(room.stage)
+
+            payloads: list[dict[str, Any]] = []
+            for item in room_items:
+                item_results = results_by_item.get(item.item_id, [])
+                payload = item.to_dict()
+                payload["latest_result"] = item_results[0].to_dict() if item_results else None
+                payload["results"] = [result.to_dict() for result in item_results]
+                payload["system_check"] = system_checks_by_stage.get(room.stage, {}).get(item.source_key)
+                payload["can_edit"] = item.source_type == "custom"
+                payload["can_archive"] = item.source_type == "custom"
+                payload["can_delete"] = item.source_type == "custom" and not item.has_history and not item_results
+                payload["is_current"] = current_item is not None and current_item.item_id == item.item_id
+                payloads.append(payload)
+
+            acceptance_items_by_room[room.stage] = payloads
+            acceptance_summary_by_room[room.stage] = {
+                "room_stage": room.stage,
+                "room_title": room.title,
+                "total": len(active_room_items),
+                "pending": len([item for item in active_room_items if item.status == "pending"]),
+                "discussing": len([item for item in active_room_items if item.status == "discussing"]),
+                "review_pending": len([item for item in active_room_items if item.status == "review_pending"]),
+                "completed": len([item for item in active_room_items if item.status == "completed"]),
+                "archived": len([item for item in room_items if item.status == "archived"]),
+                "open_items": len(open_items),
+                "stage_gate_allowed": stage_gate_allowed,
+                "stage_gate_allowed_for_target_chapter": stage_gate_allowed_for_target_chapter,
+                "lifecycle_completed": lifecycle_completed,
+                "ready_for_target_chapter": ready_for_target_chapter,
+                "target_chapter_number": room_target_chapter_number,
+                "is_completed": is_completed,
+                "current_item_id": current_item.item_id if current_item is not None else None,
+            }
+
+        project_summary = {
+            "total_rooms": len(rooms),
+            "completed_rooms": len(
+                [room for room in rooms if acceptance_summary_by_room.get(room.stage, {}).get("is_completed")]
+            ),
+            "all_rooms_completed": len(rooms) > 0 and not pending_room_stages,
+            "all_rooms_lifecycle_completed": len(rooms) > 0 and not pending_room_stages,
+            "all_rooms_ready_for_target_chapter": len(rooms) > 0 and not pending_room_stages_for_target_chapter,
+            "pending_room_stages": pending_room_stages,
+            "pending_room_stages_for_target_chapter": pending_room_stages_for_target_chapter,
+            "ready_room_stages_for_target_chapter": ready_room_stages_for_target_chapter,
+            "current_room_stage": current_room_stage,
+            "current_item_id": current_item_id,
+            "room_order": [room.stage for room in rooms],
+            "target_chapter_number": target_chapter_number,
+        }
+
+        return {
+            "items_by_room": acceptance_items_by_room,
+            "summary_by_room": acceptance_summary_by_room,
+            "project_summary": project_summary,
+        }
+
+    def compute_progression_state(
+        self,
+        project_id: str,
+        *,
+        workflow: WorkflowState | None = None,
+        acceptance_state: dict[str, Any] | None = None,
+        rollback_summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        workflow = workflow or self.compute_workflow(project_id)
+        acceptance_state = acceptance_state or self.build_acceptance_snapshot(project_id)
+        rollback_summary = rollback_summary or self.rollback_request_service.summarize_project_requests(project_id)
+
+        project_summary = acceptance_state.get("project_summary", {})
+        pending_target = list(project_summary.get("pending_room_stages_for_target_chapter") or [])
+        pending_lifecycle = list(project_summary.get("pending_room_stages") or [])
+        rollback_blocking = list(rollback_summary.get("blocking_room_stages") or [])
+        blocking_stage = rollback_summary.get("blocking_target_room_stage") or None
+        if not blocking_stage:
+            blocking_stage = pending_target[0] if pending_target else (pending_lifecycle[0] if pending_lifecycle else None)
+        lead_stage = str(blocking_stage or project_summary.get("current_room_stage") or workflow_room_stage(workflow)).strip() or "stage1_world"
+
+        can_generate_chapter = (
+            bool(workflow.chapter_gate.get("allowed"))
+            and bool(project_summary.get("all_rooms_ready_for_target_chapter"))
+            and not rollback_blocking
+        )
+        chapter_execution_allowed = can_generate_chapter
+        blocking_item_id = None
+        if blocking_stage:
+            blocking_item_id = acceptance_state.get("summary_by_room", {}).get(blocking_stage, {}).get("current_item_id")
+        lead_agent = self._resolve_stage_owner_name(project_id, lead_stage)
+
+        if rollback_summary.get("blocking_target_room_stage"):
+            recommended_action = "当前存在回退阻塞，请先处理对应房间的回退请求。"
+        elif blocking_stage == "stage1_world":
+            recommended_action = "当前最优先是补齐大纲频道的当前验收项，让世界/大纲前置真正收口。"
+        elif blocking_stage == "stage2_outline":
+            recommended_action = "当前最优先是补齐细纲频道的当前验收项，先把这一章写什么彻底定稿。"
+        elif blocking_stage == "stage3_director":
+            recommended_action = "当前最优先是补齐导演频道的当前验收项，把执行约束和写作交接说明收口。"
+        elif can_generate_chapter:
+            recommended_action = f"前置阶段已收口，可以进入第 {project_summary.get('target_chapter_number') or workflow.next_chapter_number} 章执行。"
+        else:
+            recommended_action = workflow.recommended_action
+
+        return {
+            "current_lead_stage": lead_stage,
+            "current_lead_agent": lead_agent,
+            "blocking_room_stage": blocking_stage,
+            "blocking_item_id": blocking_item_id,
+            "target_chapter_number": project_summary.get("target_chapter_number") or workflow.next_chapter_number,
+            "can_generate_chapter": can_generate_chapter,
+            "chapter_execution_allowed": chapter_execution_allowed,
+            "recommended_action": recommended_action,
+        }
 
     def compute_workflow(self, project_id: str) -> WorkflowState:
         (
@@ -211,11 +420,19 @@ class ServiceContainer:
             custom_required_items=custom_required_items,
             review_policy=read_review_policy(persisted.metadata if persisted is not None else None),
         )
-        target_room_stage = workflow_room_stage(workflow)
+        rooms = self.room_service.list_rooms(project_id)
+        acceptance_state = self._build_acceptance_snapshot_from_room_workflows(project_id, room_workflows, rooms=rooms)
+        progression = self.compute_progression_state(
+            project_id,
+            workflow=workflow,
+            acceptance_state=acceptance_state,
+        )
+        target_room_stage = str(progression.get("current_lead_stage") or workflow_room_stage(workflow)).strip() or workflow_room_stage(workflow)
         if target_room_stage in room_workflows:
             workflow.stage_gate = dict(room_workflows[target_room_stage].stage_gate)
+        workflow.recommended_action = str(progression.get("recommended_action") or workflow.recommended_action)
 
-        active_room_stage = self._select_active_room_stage(project_id, workflow, persisted)
+        active_room_stage = self._select_active_room_stage(project_id, workflow, persisted, acceptance_state=acceptance_state)
         rollback_focus_stage = self.rollback_request_service.focus_room_stage(project_id)
         if rollback_focus_stage:
             active_room_stage = rollback_focus_stage
@@ -257,94 +474,7 @@ class ServiceContainer:
 
     def build_acceptance_snapshot(self, project_id: str) -> dict[str, Any]:
         room_workflows = self.compute_room_workflows(project_id)
-        rooms = self.room_service.list_rooms(project_id)
-        items = self.acceptance_checklist_service.list_items_by_project(project_id, include_archived=True)
-
-        room_items_map: dict[str, list[AcceptanceItem]] = {room.stage: [] for room in rooms}
-        for item in items:
-            room_items_map.setdefault(item.room_stage, []).append(item)
-
-        results_by_item: dict[str, list[AcceptanceItemResult]] = {
-            item.item_id: self.acceptance_checklist_service.list_results(item.item_id)
-            for item in items
-        }
-        system_checks_by_stage = {
-            stage: {
-                str(check.get("key")): dict(check)
-                for check in workflow.stage_gate.get("checks", [])
-                if isinstance(check, dict) and check.get("key")
-            }
-            for stage, workflow in room_workflows.items()
-        }
-
-        acceptance_items_by_room: dict[str, list[dict[str, Any]]] = {}
-        acceptance_summary_by_room: dict[str, dict[str, Any]] = {}
-        pending_room_stages: list[str] = []
-        current_room_stage: Optional[str] = None
-        current_item_id: Optional[str] = None
-
-        for room in rooms:
-            room_items = sorted(
-                room_items_map.get(room.stage, []),
-                key=lambda item: (ACCEPTANCE_PRIORITY.get(item.status, 99), item.sort_order, item.created_at),
-            )
-            open_items = [item for item in room_items if item.status in ACCEPTANCE_OPEN_STATUSES]
-            current_item = open_items[0] if open_items else None
-            stage_gate_allowed = bool(room_workflows.get(room.stage).stage_gate.get("allowed")) if room.stage in room_workflows else True
-            is_completed = not open_items and stage_gate_allowed
-
-            if not is_completed:
-                pending_room_stages.append(room.stage)
-                if current_room_stage is None:
-                    current_room_stage = room.stage
-                    current_item_id = current_item.item_id if current_item is not None else None
-
-            payloads: list[dict[str, Any]] = []
-            for item in room_items:
-                item_results = results_by_item.get(item.item_id, [])
-                payload = item.to_dict()
-                payload["latest_result"] = item_results[0].to_dict() if item_results else None
-                payload["results"] = [result.to_dict() for result in item_results]
-                payload["system_check"] = system_checks_by_stage.get(room.stage, {}).get(item.source_key)
-                payload["can_edit"] = item.source_type == "custom"
-                payload["can_archive"] = item.source_type == "custom"
-                payload["can_delete"] = item.source_type == "custom" and not item.has_history and not item_results
-                payload["is_current"] = current_item is not None and current_item.item_id == item.item_id
-                payloads.append(payload)
-
-            acceptance_items_by_room[room.stage] = payloads
-            acceptance_summary_by_room[room.stage] = {
-                "room_stage": room.stage,
-                "room_title": room.title,
-                "total": len(room_items),
-                "pending": len([item for item in room_items if item.status == "pending"]),
-                "discussing": len([item for item in room_items if item.status == "discussing"]),
-                "review_pending": len([item for item in room_items if item.status == "review_pending"]),
-                "completed": len([item for item in room_items if item.status == "completed"]),
-                "archived": len([item for item in room_items if item.status == "archived"]),
-                "open_items": len(open_items),
-                "stage_gate_allowed": stage_gate_allowed,
-                "is_completed": is_completed,
-                "current_item_id": current_item.item_id if current_item is not None else None,
-            }
-
-        project_summary = {
-            "total_rooms": len(rooms),
-            "completed_rooms": len(
-                [room for room in rooms if acceptance_summary_by_room.get(room.stage, {}).get("is_completed")]
-            ),
-            "all_rooms_completed": len(rooms) > 0 and not pending_room_stages,
-            "pending_room_stages": pending_room_stages,
-            "current_room_stage": current_room_stage,
-            "current_item_id": current_item_id,
-            "room_order": [room.stage for room in rooms],
-        }
-
-        return {
-            "items_by_room": acceptance_items_by_room,
-            "summary_by_room": acceptance_summary_by_room,
-            "project_summary": project_summary,
-        }
+        return self._build_acceptance_snapshot_from_room_workflows(project_id, room_workflows)
 
     def summarize_project_state(self, project_id: str) -> dict:
         project = self.project_service.get_project(project_id)

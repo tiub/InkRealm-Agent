@@ -45,10 +45,15 @@ interface WorkDetailProps {
   onBack: () => void;
 }
 
+const AUTO_RUN_POLL_FAST_MS = 1200;
+const AUTO_RUN_POLL_IDLE_MS = 4000;
+const AUTO_RUN_IDLE_THRESHOLD = 2;
+
 const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
   const queryClient = useQueryClient();
   const [autoRunJob, setAutoRunJob] = useState<AutoRunJobResponse | null>(null);
   const [completedAutoRunJobId, setCompletedAutoRunJobId] = useState<string | null>(null);
+  const [autoRunPollDelayMs, setAutoRunPollDelayMs] = useState(AUTO_RUN_POLL_FAST_MS);
   const baseSnapshotQueryKey = useMemo(() => buildBaseSnapshotQueryKey(projectId), [projectId]);
 
   const baseSnapshotQuery = useQuery({
@@ -128,6 +133,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     onSuccess: (job) => {
       setAutoRunJob(job);
       setCompletedAutoRunJobId(null);
+      setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
       if (job.snapshot) {
         applySnapshotToTarget(job.snapshot);
       }
@@ -135,10 +141,10 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
         if (job.steps.length > 0) {
           toast.success(`自动推进完成，已推进 ${job.steps.length} 步。`);
         } else {
-          toast.info("自动推进未产生新步骤。当前阶段可能已是目标阶段。");
+          toast.info("自动推进未产生新步骤，当前可能卡在某个必经阶段。");
         }
       } else {
-        toast.success("自动推进已开始，频道会持续显示讨论和动作。");
+        toast.success("自动推进已开始，将按当前阻塞阶段依次推进讨论和产物。");
       }
     },
     onError: (error: Error) => {
@@ -150,6 +156,7 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     mutationFn: (jobId: string) => pauseAutoRunJob(jobId),
     onSuccess: (job) => {
       setAutoRunJob(job);
+      setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
       toast.success("已请求暂停自动推进，当前步骤完成后会停止。");
     },
     onError: (error: Error) => {
@@ -163,47 +170,62 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
     }
 
     let cancelled = false;
+    let unchangedPolls = 0;
     const timer = window.setInterval(async () => {
       try {
         const nextJob = await getAutoRunJob(autoRunJob.job_id);
         if (cancelled) {
           return;
         }
-        setAutoRunJob(nextJob);
+        setAutoRunJob((current) => {
+          const sameStatus = current?.status === nextJob.status;
+          const sameStepCount = current?.steps.length === nextJob.steps.length;
+          const sameUpdatedAt = current?.updated_at === nextJob.updated_at;
+          const unchanged = sameStatus && sameStepCount && sameUpdatedAt;
+          unchangedPolls = unchanged ? unchangedPolls + 1 : 0;
+          const nextDelay = unchangedPolls >= AUTO_RUN_IDLE_THRESHOLD ? AUTO_RUN_POLL_IDLE_MS : AUTO_RUN_POLL_FAST_MS;
+          setAutoRunPollDelayMs((currentDelay) => (currentDelay === nextDelay ? currentDelay : nextDelay));
+          return nextJob;
+        });
         if (nextJob.snapshot) {
           applySnapshotToTarget(nextJob.snapshot);
         }
       } catch (error) {
         if (!cancelled) {
-          toast.error(error instanceof Error ? error.message : "自动推进轮询失败。");
+          const message = error instanceof Error ? error.message : "自动推进轮询失败。";
+          toast.error(message);
+          setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
           setAutoRunJob((current) =>
-            current?.job_id === autoRunJob.job_id ? { ...current, status: "failed", error: "轮询失败" } : current
+            current?.job_id === autoRunJob.job_id ? { ...current, status: "failed", error: message } : current
           );
         }
       }
-    }, 1200);
+    }, autoRunPollDelayMs);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [applySnapshotToTarget, autoRunJob]);
+  }, [applySnapshotToTarget, autoRunJob, autoRunPollDelayMs]);
 
   useEffect(() => {
     if (!autoRunJob || autoRunJob.job_id === completedAutoRunJobId) {
       return;
     }
     if (autoRunJob.status === "completed") {
+      setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
       window.setTimeout(() => setCompletedAutoRunJobId(autoRunJob.job_id), 0);
       if (autoRunJob.steps.length > 0) {
         toast.success(`自动推进完成，已推进 ${autoRunJob.steps.length} 步。`);
       } else {
-        toast.info("自动推进未产生新步骤。当前阶段可能已是目标阶段。");
+        toast.info("自动推进未产生新步骤，当前可能卡在某个必经阶段。");
       }
     } else if (autoRunJob.status === "paused") {
+      setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
       window.setTimeout(() => setCompletedAutoRunJobId(autoRunJob.job_id), 0);
       toast.info("自动推进已暂停。");
     } else if (autoRunJob.status === "failed") {
+      setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
       window.setTimeout(() => setCompletedAutoRunJobId(autoRunJob.job_id), 0);
       toast.error(autoRunJob.error || "自动推进失败。");
     }
@@ -256,6 +278,14 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
 
   const autoRunBusy = autoRunMutation.isPending || autoRunJob?.status === "running";
   const autoRunPauseRequested = Boolean(autoRunJob?.payload?.pause_requested);
+  const autoRunMetrics = autoRunJob?.payload?.metrics;
+  const autoRunBlockingReason = autoRunMetrics?.last_blocking_message ?? autoRunMetrics?.last_blocking_reason;
+  const autoRunPollLabel =
+    autoRunJob?.status === "running"
+      ? autoRunPollDelayMs > AUTO_RUN_POLL_FAST_MS
+        ? "慢轮询"
+        : "快轮询"
+      : null;
   const autoRunButtonLabel = "自动推进";
   const autoRunStatusLabel =
     autoRunJob?.status === "running"
@@ -269,6 +299,10 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
           : autoRunJob?.status === "failed"
             ? "自动推进失败"
             : null;
+  const autoRunFailureDetail =
+    autoRunJob?.status === "failed"
+      ? autoRunJob.error ?? autoRunMetrics?.error_category ?? "自动推进失败，请检查日志。"
+      : null;
 
   return (
     <div className="h-[100dvh] overflow-hidden px-2 py-2 lg:px-3">
@@ -323,6 +357,21 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
                     }`}
                   >
                     {autoRunStatusLabel}
+                    {autoRunPollLabel ? ` · ${autoRunPollLabel}` : ""}
+                  </div>
+                ) : null}
+                {autoRunFailureDetail ? (
+                  <div
+                    aria-live="polite"
+                    className="max-w-[28rem] truncate rounded-full border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] text-red-700"
+                    title={autoRunFailureDetail}
+                  >
+                    失败详情 {autoRunFailureDetail}
+                  </div>
+                ) : null}
+                {autoRunBlockingReason ? (
+                  <div className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-700">
+                    阻塞原因 {autoRunBlockingReason}
                   </div>
                 ) : null}
                 <span className="h-4 w-px bg-border" />

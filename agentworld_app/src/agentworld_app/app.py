@@ -260,11 +260,20 @@ def _is_terminal_response_candidate(packet: InfoPacket) -> bool:
         "save_acceptance_result",
         "review_acceptance_result",
         "complete_acceptance_item",
+        "advance_story_stage",
         "save_entity_doc",
         "save_state_sheet",
         "save_production_doc",
         "publish_consensus_doc",
     }
+
+
+def _is_empty_normal_reply_candidate(packet: InfoPacket) -> bool:
+    if packet.type != PacketType.NORMAL:
+        return False
+    if isinstance(packet.content, bytes):
+        return not packet.content.decode("utf-8", errors="replace").strip()
+    return not str(packet.content).strip()
 
 
 def count_normal_packets(
@@ -303,6 +312,7 @@ def wait_for_next_normal_packet(
     seen_packet_ids = set(existing_packet_ids or [])
     detect_empty_replies = existing_packet_ids is not None
     latest_response_candidate: Optional[InfoPacket] = None
+    latest_error_candidate: Optional[InfoPacket] = None
 
     while True:
         chain_packets = get_chain_packets(runtime.workspace, chain_id)
@@ -313,7 +323,9 @@ def wait_for_next_normal_packet(
             if packet.type == PacketType.ERROR and packet.id not in ignored_error_ids
         ]
         if errors:
-            raise RuntimeError(errors[-1].content)
+            latest_error_candidate = errors[-1]
+            if not allow_terminal_response:
+                raise RuntimeError(latest_error_candidate.content)
 
         normals = [
             packet
@@ -343,7 +355,14 @@ def wait_for_next_normal_packet(
                 and _matches_sender(packet, sender_prefixes)
                 and packet.id not in seen_packet_ids
             ]
-            if matching_normals and not _is_visible_normal(matching_normals[-1]):
+            if matching_normals and _is_empty_normal_reply_candidate(matching_normals[-1]):
+                if not allow_terminal_response:
+                    raise RuntimeError("智能体返回了空回复。")
+                if latest_response_candidate is None and latest_error_candidate is None and now < absolute_deadline:
+                    next_deadline = absolute_deadline
+                    next_poll_in = min(0.1, max(0.01, next_deadline - now))
+                    time.sleep(next_poll_in)
+                    continue
                 raise RuntimeError("智能体返回了空回复。")
 
         current_last_id = chain_packets[-1].id if chain_packets else None
@@ -368,6 +387,8 @@ def wait_for_next_normal_packet(
 
     if allow_terminal_response and latest_response_candidate is not None:
         return latest_response_candidate
+    if allow_terminal_response and latest_error_candidate is not None:
+        raise RuntimeError(latest_error_candidate.content)
 
     raise TimeoutError("Timed out waiting for a normal reply.")
 

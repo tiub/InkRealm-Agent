@@ -270,27 +270,30 @@ def test_snapshot_includes_content_network_payload(tmp_path: Path) -> None:
         backend.close()
 
 
-def test_content_network_detects_direct_legacy_updates_after_initial_sync(tmp_path: Path) -> None:
+def test_content_network_reuses_existing_revision_when_legacy_backfill_repeats(tmp_path: Path) -> None:
     backend = _build_backend(tmp_path)
     try:
         project = backend.create_project(
-            title="同步签名",
-            genre="都市",
-            premise="验证初次同步后，后续旧模型直写仍会被发现。",
+            title="重复回填",
+            genre="奇幻",
+            premise="验证 legacy 回填重复执行时不会重复写入相同 document/version。",
         )
-        initial = backend.services.content_network_service.snapshot_payload(project.project_id)
-        assert initial["content_documents"] == []
-
-        backend.services.artifact_service.save_artifact(
+        backend.services.character_registry_service.upsert_character(
             project.project_id,
-            kind="outline",
-            title="后写入总纲",
-            content="初次同步后新增的大纲内容。",
-            source_chain_id=None,
-            created_by="outline_agent",
+            name="沈砚",
+            role="主角",
+            summary="擅长推演局势的年轻书生。",
         )
 
-        refreshed = backend.services.content_network_service.snapshot_payload(project.project_id)
-        assert any(item["doc_type"] == "outline" for item in refreshed["content_documents"])
+        first = backend.services.content_network_service.snapshot_payload(project.project_id)
+        second = backend.services.content_network_service.snapshot_payload(project.project_id)
+        documents = [item for item in second["content_documents"] if item["doc_type"] == "character_profile"]
+
+        assert len(documents) == 1
+        revisions = list(documents[0].get("revisions") or [])
+        assert len(revisions) == 1
+        assert first["content_documents"][0]["current_revision"]["revision_id"] == revisions[0]["revision_id"]
     finally:
         backend.close()
+
+

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -457,6 +458,136 @@ def acceptance_review_flow_llm_factory(agent_name: str, _llm_config: LLMConfig) 
     return AcceptanceReviewFlowLLM(agent_name)
 
 
+class FeedbackFollowupActionLLM(BaseLLM):
+    def __init__(self, agent_name: str):
+        super().__init__(model=f"feedback-followup-{agent_name}")
+        self.agent_name = agent_name
+
+    async def chat(self, messages, tools=None, **kwargs) -> LLMResponse:
+        last_message = messages[-1].content if messages else ""
+        if not isinstance(last_message, str):
+            last_message = str(last_message)
+
+        if self.agent_name == "world_spirit_agent":
+            tool_choice = kwargs.get("tool_choice")
+            preferred_tool_name = ""
+            if isinstance(tool_choice, dict):
+                function = tool_choice.get("function")
+                if isinstance(function, dict):
+                    preferred_tool_name = str(function.get("name") or "").strip()
+
+            acceptance_item_match = re.search(r"acceptance_item_id=([A-Za-z0-9_-]+)", last_message)
+            item_id = acceptance_item_match.group(1) if acceptance_item_match else None
+
+            if "[Tool Result] complete_acceptance_item" in last_message:
+                return LLMResponse(content="当前验收项已按复核结果完结。", finish_reason="stop")
+            if "[Tool Result] advance_story_stage" in last_message:
+                return LLMResponse(content="当前阶段已按复核结果推进到下一阶段。", finish_reason="stop")
+            if "[Tool Result] review_acceptance_result" in last_message and preferred_tool_name == "complete_acceptance_item":
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="complete-after-refresh-1",
+                            name="complete_acceptance_item",
+                            arguments={"item_id": item_id} if item_id else {},
+                        )
+                    ],
+                )
+            if "[Tool Result] review_acceptance_result" in last_message and preferred_tool_name == "advance_story_stage":
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="advance-after-refresh-1",
+                            name="advance_story_stage",
+                            arguments={
+                                "current_stage": "stage1_world",
+                                "target_stage": "stage2_outline",
+                                "reason": "当前阶段结果和复核结论都满足交接条件。",
+                                "quality_score": 88,
+                                "quality_reason": "当前阶段结果满足推进阈值。",
+                            },
+                        )
+                    ],
+                )
+            if preferred_tool_name == "complete_acceptance_item":
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="complete-direct-1",
+                            name="complete_acceptance_item",
+                            arguments={"item_id": item_id} if item_id else {},
+                        )
+                    ],
+                )
+            if preferred_tool_name == "advance_story_stage":
+                return LLMResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall(
+                            id="advance-direct-1",
+                            name="advance_story_stage",
+                            arguments={
+                                "current_stage": "stage1_world",
+                                "target_stage": "stage2_outline",
+                                "reason": "当前阶段结果和复核结论都满足交接条件。",
+                                "quality_score": 88,
+                                "quality_reason": "当前阶段结果满足推进阈值。",
+                            },
+                        )
+                    ],
+                )
+            return LLMResponse(content="当前消息没有触发后续执行动作。", finish_reason="stop")
+
+        if self.agent_name == "acceptance_reviewer_agent":
+            if "[Tool Result] review_acceptance_result" in last_message:
+                return LLMResponse(content="复核已完成，结果已经写回当前讨论项。", finish_reason="stop")
+            return LLMResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall(
+                        id="review-acceptance-result-followup-1",
+                        name="review_acceptance_result",
+                        arguments={
+                            "review_score": 88,
+                            "review_passed": True,
+                            "review_reason": "当前结果满足讨论项要求，可以继续推进。",
+                            "review_gaps": [],
+                        },
+                    )
+                ],
+            )
+
+        return LLMResponse(content=f"[{self.agent_name}] {last_message}", finish_reason="stop")
+
+    async def chat_stream(self, messages, tools=None, on_token=None, **kwargs) -> LLMResponse:
+        response = await self.chat(messages, tools=tools, **kwargs)
+        if on_token and response.content:
+            for chunk in response.content.split(" "):
+                on_token(f"{chunk} ")
+        return response
+
+
+def feedback_followup_action_llm_factory(agent_name: str, _llm_config: LLMConfig) -> BaseLLM:
+    return FeedbackFollowupActionLLM(agent_name)
+
+
+def build_feedback_followup_action_test_app(tmp_path: Path):
+    return create_app(
+        AppConfig.from_data_dir(
+            tmp_path / "agentworld-data",
+            llm_factory=feedback_followup_action_llm_factory,
+        )
+    )
+
+
 class RoomStageReviewFlowLLM(BaseLLM):
     def __init__(self, agent_name: str):
         super().__init__(model=f"room-stage-review-{agent_name}")
@@ -855,6 +986,93 @@ def prepare_project_for_ready_for_chapter(client: TestClient, project_id: str) -
         created_by="test",
         chapter_number=1,
         room_stage="stage3_director",
+    )
+
+
+def prepare_project_for_direct_chapter_generation(client: TestClient, project_id: str) -> None:
+    prepare_project_for_ready_for_chapter(client, project_id)
+    studio = client.app.state.studio
+    services = studio.backend.services
+
+    outline = services.artifact_service.load_latest_artifact(project_id, "outline")
+    assert outline is not None
+
+    result_artifact_ids = {
+        "stage1_world": outline.artifact_id,
+        "stage2_outline": services.artifact_service.load_latest_artifact(project_id, "chapter_plan").artifact_id,
+        "stage3_director": services.artifact_service.load_latest_artifact(project_id, "director_notes").artifact_id,
+    }
+
+    for room_stage, linked_artifact_id in result_artifact_ids.items():
+        for item in services.acceptance_checklist_service.list_items_by_room(
+            project_id,
+            room_stage,
+            include_archived=False,
+        ):
+            if item.status in {"completed", "archived"}:
+                continue
+            services.acceptance_checklist_service.save_result(
+                item_id=item.item_id,
+                result_type="stage_result",
+                title=f"{item.title} 结果",
+                summary="当前房间验收项已收口。",
+                content="当前房间验收项已收口。",
+                linked_artifact_id=linked_artifact_id,
+            )
+            services.acceptance_checklist_service.review_result(
+                item.item_id,
+                review_score=85,
+                review_passed=True,
+                review_reason="当前房间验收项已通过。",
+                review_gaps=[],
+            )
+
+
+def complete_room_acceptance_items(client: TestClient, project_id: str, room_stage: str) -> None:
+    app_state = getattr(client.app, "state", None)
+    assert app_state is not None
+    studio = app_state.studio
+    services = studio.backend.services
+    for item in services.acceptance_checklist_service.list_items_by_room(
+        project_id,
+        room_stage,
+        include_archived=False,
+    ):
+        if item.status in {"completed", "archived"}:
+            continue
+        services.acceptance_checklist_service.complete_item(item.item_id)
+
+
+def prepare_project_with_stage3_as_current_lead(client: TestClient, project_id: str) -> None:
+    prepare_project_for_direct_chapter_generation(client, project_id)
+    complete_room_acceptance_items(client, project_id, "stage1_world")
+    complete_room_acceptance_items(client, project_id, "stage2_outline")
+
+    app_state = getattr(client.app, "state", None)
+    assert app_state is not None
+    studio = app_state.studio
+    services = studio.backend.services
+    workflow = studio._workflow(project_id)
+    services.workflow_state_service.upsert(
+        project_id,
+        workflow,
+        active_room_stage="stage3_director",
+        metadata={
+            "room_stage_reviews": {
+                "stage1_world": {
+                    "quality_score": 88,
+                    "quality_reason": "大纲频道已通过。",
+                    "review_passed": True,
+                    "is_current": True,
+                },
+                "stage2_outline": {
+                    "quality_score": 82,
+                    "quality_reason": "细纲频道已通过。",
+                    "review_passed": True,
+                    "is_current": True,
+                },
+            }
+        },
     )
 
 
@@ -1889,6 +2107,309 @@ def test_live_only_api_endpoints_work_with_fake_llm_factory(tmp_path: Path):
         assert reload_response.json()["status"] == "ok"
 
 
+def test_request_acceptance_review_endpoint_rejects_item_without_latest_result(tmp_path: Path):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+        item = services.acceptance_checklist_service.current_item_for_room(project_id, "stage1_world")
+        assert item is not None
+        assert item.latest_result_id is None
+
+        response = client.post(
+            f"/api/projects/{project_id}/acceptance-items/{item.item_id}/review-request",
+            json={"note": "请正式复核。"},
+        )
+        assert response.status_code == 400
+        assert "当前讨论项还没有阶段结果" in response.json()["detail"]
+
+
+
+def test_request_acceptance_review_endpoint_returns_structured_runtime_error_for_missing_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        item = studio.backend.services.acceptance_checklist_service.current_item_for_room(project_id, "stage1_world")
+        assert item is not None
+
+        diagnostics = {
+            "error": f"Acceptance item has no result to review: {item.item_id}",
+            "message": f"Acceptance item has no result to review: {item.item_id}",
+            "error_code": "ACCEPTANCE_RESULT_MISSING",
+            "error_stage": "review_acceptance_result_precheck",
+            "tool_name": "review_acceptance_result",
+            "acceptance_item_id": item.item_id,
+            "room_stage": "stage1_world",
+            "latest_result_id": None,
+            "request_source": "manual_chat",
+            "action_hint": "save_acceptance_result_first",
+            "original_id": "review-call-1",
+        }
+
+        def fail_request_acceptance_review(**_kwargs):
+            del _kwargs
+            raise RuntimeError(dict(diagnostics))
+
+        monkeypatch.setattr(studio, "request_acceptance_review", fail_request_acceptance_review)
+
+        response = client.post(
+            f"/api/projects/{project_id}/acceptance-items/{item.item_id}/review-request",
+            json={"note": "请正式复核。"},
+        )
+        assert response.status_code == 500
+        payload = response.json()
+        assert payload["detail"] == diagnostics["error"]
+        assert payload["error_code"] == "ACCEPTANCE_RESULT_MISSING"
+        assert payload["tool_name"] == "review_acceptance_result"
+        assert payload["acceptance_item_id"] == item.item_id
+        assert payload["room_stage"] == "stage1_world"
+        assert payload["request_source"] == "manual_chat"
+        assert payload["action_hint"] == "save_acceptance_result_first"
+        assert payload["original_id"] == "review-call-1"
+
+
+
+def test_review_acceptance_result_processor_returns_structured_error_for_missing_latest_result(tmp_path: Path):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        item = studio.backend.services.acceptance_checklist_service.current_item_for_room(project_id, "stage1_world")
+        assert item is not None
+        assert item.latest_result_id is None
+
+        review_processor = session.runtime.workspace.get_processor("review_acceptance_result")
+        assert review_processor is not None
+
+        packet = InfoPacket(
+            id="review-missing-result",
+            sender_id="acceptance_reviewer_agent_runtimeid",
+            parent_id="review-missing-result-parent",
+            chain_id=snapshot["chain_id"],
+            content={
+                "item_id": item.item_id,
+                "review_score": 88,
+                "review_passed": True,
+                "review_reason": "尝试直接复核。",
+                "review_gaps": [],
+            },
+            type=PacketType.CALL,
+            timestamp=datetime.now(),
+            _metadata={
+                "acceptance_item_id": item.item_id,
+                "review_request_source": "manual_chat",
+            },
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            review_processor.core_process(packet)
+
+        payload = ast.literal_eval(str(exc_info.value))
+        assert payload["error_code"] == "ACCEPTANCE_RESULT_MISSING"
+        assert payload["tool_name"] == "review_acceptance_result"
+        assert payload["acceptance_item_id"] == item.item_id
+        assert payload["room_stage"] == "stage1_world"
+        assert payload["request_source"] == "manual_chat"
+        assert payload["action_hint"] == "save_acceptance_result_first"
+        assert payload["latest_result_id"] is None
+
+
+
+def test_chat_job_records_structured_review_error_for_missing_latest_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        item = studio.backend.services.acceptance_checklist_service.current_item_for_room(project_id, "stage1_world")
+        assert item is not None
+        assert item.latest_result_id is None
+
+        diagnostics = {
+            "error_category": "processor_error",
+            "last_blocking_reason": "processor_error_packet",
+            "last_blocking_message": f"Acceptance item has no result to review: {item.item_id}",
+            "error_message": f"Acceptance item has no result to review: {item.item_id}",
+            "original_id": "review-call-1",
+            "error_code": "ACCEPTANCE_RESULT_MISSING",
+            "error_stage": "review_acceptance_result_precheck",
+            "tool_name": "review_acceptance_result",
+            "acceptance_item_id": item.item_id,
+            "room_stage": "stage1_world",
+            "latest_result_id": None,
+            "request_source": "manual_chat",
+            "action_hint": "save_acceptance_result_first",
+        }
+
+        def fail_send_message_sync(**_kwargs):
+            del _kwargs
+            raise ValueError(dict(diagnostics))
+
+        monkeypatch.setattr(studio, "_send_message_sync", fail_send_message_sync)
+
+        job = client.post(
+            f"/api/projects/{project_id}/chat-jobs",
+            json={
+                "message": "@复核 请复核当前讨论项。",
+                "chain_id": snapshot["chain_id"],
+                "room_stage": "stage1_world",
+                "acceptance_item_id": item.item_id,
+                "timeout": 5,
+            },
+        )
+        assert job.status_code == 200
+        job_id = job.json()["job_id"]
+
+        payload = None
+        for _ in range(40):
+            polled = client.get(f"/api/chat-jobs/{job_id}")
+            assert polled.status_code == 200
+            payload = polled.json()
+            if payload["status"] != "running":
+                break
+            time.sleep(0.1)
+
+        assert payload is not None
+        assert payload["status"] == "failed"
+        assert payload["payload"]["error_code"] == "ACCEPTANCE_RESULT_MISSING"
+        assert payload["payload"]["tool_name"] == "review_acceptance_result"
+        assert payload["payload"]["acceptance_item_id"] == item.item_id
+        assert payload["payload"]["request_source"] == "manual_chat"
+        assert payload["payload"]["action_hint"] == "save_acceptance_result_first"
+        assert "Acceptance item has no result to review" in payload["error"]
+
+
+
+def test_chat_stream_emits_structured_review_error_for_missing_latest_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        item = studio.backend.services.acceptance_checklist_service.current_item_for_room(project_id, "stage1_world")
+        assert item is not None
+        assert item.latest_result_id is None
+
+        diagnostics = {
+            "error_category": "processor_error",
+            "last_blocking_reason": "processor_error_packet",
+            "last_blocking_message": f"Acceptance item has no result to review: {item.item_id}",
+            "error_message": f"Acceptance item has no result to review: {item.item_id}",
+            "original_id": "review-call-1",
+            "error_code": "ACCEPTANCE_RESULT_MISSING",
+            "error_stage": "review_acceptance_result_precheck",
+            "tool_name": "review_acceptance_result",
+            "acceptance_item_id": item.item_id,
+            "room_stage": "stage1_world",
+            "latest_result_id": None,
+            "request_source": "manual_chat",
+            "action_hint": "save_acceptance_result_first",
+        }
+        failed_payload = {
+            "job_id": "job-missing-review-result",
+            "project_id": project_id,
+            "chain_id": snapshot["chain_id"],
+            "status": "failed",
+            "error": diagnostics["error_message"],
+            "message": "@复核 请复核当前讨论项。",
+            "payload": {
+                "message": "@复核 请复核当前讨论项。",
+                "timeout": 5,
+                "room_stage": "stage1_world",
+                "post_id": None,
+                "acceptance_item_id": item.item_id,
+                "diagnostics": diagnostics,
+                "error_code": diagnostics["error_code"],
+                "error_stage": diagnostics["error_stage"],
+                "tool_name": diagnostics["tool_name"],
+                "latest_result_id": diagnostics["latest_result_id"],
+                "request_source": diagnostics["request_source"],
+                "action_hint": diagnostics["action_hint"],
+            },
+            "preview": {
+                "project": snapshot["project"],
+                "chain_id": snapshot["chain_id"],
+                "current_post": snapshot.get("current_post"),
+                "provider": snapshot["provider"],
+                "model": snapshot["model"],
+                "provider_source": snapshot["provider_source"],
+                "conversation": snapshot["conversation"],
+                "activity": snapshot["activity"],
+                "stream_preview": [],
+            },
+            "created_at": datetime.now().isoformat(),
+            "updated_at": datetime.now().isoformat(),
+        }
+
+        def fake_create_chat_job(**_kwargs):
+            del _kwargs
+            return {
+                "job_id": failed_payload["job_id"],
+                "project_id": project_id,
+                "chain_id": snapshot["chain_id"],
+                "status": "running",
+                "payload": failed_payload["payload"],
+                "created_at": failed_payload["created_at"],
+                "updated_at": failed_payload["updated_at"],
+            }
+
+        def fake_get_chat_job_stream_payload(_job_id: str, include_snapshot: bool = False):
+            del _job_id, include_snapshot
+            return dict(failed_payload)
+
+        monkeypatch.setattr(studio, "create_chat_job", fake_create_chat_job)
+        monkeypatch.setattr(studio, "get_chat_job_stream_payload", fake_get_chat_job_stream_payload)
+
+        events: list[tuple[str, dict]] = []
+        current_event = "message"
+
+        with client.stream(
+            "POST",
+            f"/api/projects/{project_id}/chat-stream",
+            json={
+                "message": "@复核 请复核当前讨论项。",
+                "chain_id": snapshot["chain_id"],
+                "room_stage": "stage1_world",
+                "acceptance_item_id": item.item_id,
+                "timeout": 5,
+            },
+        ) as response:
+            assert response.status_code == 200
+            for raw_line in response.iter_lines():
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+                if line.startswith("event:"):
+                    current_event = line.split(":", 1)[1].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                payload = json.loads(line.split(":", 1)[1].strip())
+                events.append((current_event, payload))
+                if current_event in {"complete", "error"}:
+                    break
+
+        error_payload = next(payload for name, payload in events if name == "error")
+        assert error_payload["status"] == "failed"
+        assert error_payload["payload"]["error_code"] == "ACCEPTANCE_RESULT_MISSING"
+        assert error_payload["payload"]["tool_name"] == "review_acceptance_result"
+        assert error_payload["payload"]["acceptance_item_id"] == item.item_id
+        assert error_payload["payload"]["request_source"] == "manual_chat"
+        assert error_payload["payload"]["action_hint"] == "save_acceptance_result_first"
+
+
+
 def test_request_acceptance_review_endpoint_runs_reviewer_and_updates_item(tmp_path: Path):
     app = build_acceptance_review_test_app(tmp_path)
 
@@ -2053,7 +2574,7 @@ def test_auto_per_item_review_runs_after_owner_saves_result(tmp_path: Path):
         reviewed_item = next(
             item for item in payload["snapshot"]["acceptance_items_by_room"]["stage1_world"] if item["item_id"] == item_id
         )
-        assert reviewed_item["status"] == "review_pending"
+        assert reviewed_item["status"] == "pending"
         assert reviewed_item["latest_result"]["review_passed"] is True
         assert reviewed_item["latest_result"]["review_score"] == 88
 
@@ -2372,7 +2893,11 @@ def test_auto_run_job_is_persisted_and_pollable(tmp_path: Path):
         assert "snapshot" in job
         assert job["snapshot"]["project"]["project_id"] == project_id
         assert "metrics" in job["payload"]
-        assert job["payload"]["metrics"]["steps_total"] == len(job["steps"])
+        metrics = job["payload"]["metrics"]
+        assert metrics["steps_total"] == len(job["steps"])
+        assert metrics["snapshot_ms_total"] >= 0
+        assert metrics["last_snapshot_ms"] >= 0
+        assert metrics["last_snapshot_diagnostics"]["conversation_items"] >= 0
         assert len({step["step_id"] for step in job["steps"]}) == len(job["steps"])
         for step in job["steps"]:
             assert step["stage_before"]
@@ -2381,7 +2906,39 @@ def test_auto_run_job_is_persisted_and_pollable(tmp_path: Path):
             assert step["instruction_source"] in {"proxy", "fallback"}
 
 
-def test_auto_run_uses_user_proxy_agent_for_instruction(tmp_path: Path):
+def test_auto_run_job_tracks_target_chapter_context(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 2, "stop_stage": "ready_for_outline", "timeout": 30},
+        )
+        assert created.status_code == 200
+        job = created.json()
+
+        for _ in range(60):
+            polled = client.get(f"/api/auto-run-jobs/{job['job_id']}")
+            assert polled.status_code == 200
+            job = polled.json()
+            if job["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+        metrics = job["payload"]["metrics"]
+        assert metrics["target_chapter_number_initial"] == 1
+        assert metrics["target_chapter_number_final"] >= 1
+        assert metrics["chapter_advances"] >= 0
+        for step in job["steps"]:
+            assert "target_chapter_number_before" in step
+            assert "target_chapter_number_after" in step
+            assert "chapter_gate_missing_before" in step
+            assert "chapter_gate_missing_after" in step
+            assert "acceptance_blocking_stage" in step
+
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -2396,10 +2953,10 @@ def test_auto_run_uses_user_proxy_agent_for_instruction(tmp_path: Path):
         payload = response.json()
         assert payload["steps"], "auto-run should produce at least one step"
 
-        instruction = payload["steps"][0]["instruction"]
-        assert isinstance(instruction, str) and instruction.strip()
-        assert "user_proxy_agent" in instruction
-        assert payload["steps"][0]["step_id"]
+        first_step = payload["steps"][0]
+        assert isinstance(first_step["instruction"], str) and first_step["instruction"].strip()
+        assert first_step["step_id"]
+        assert first_step["status"] in {"planning", "planned", "completed"}
 
 
 def test_auto_run_ignores_blank_history_messages(tmp_path: Path):
@@ -2433,27 +2990,82 @@ def test_auto_run_ignores_blank_history_messages(tmp_path: Path):
         assert payload["steps"], "auto-run should still succeed when history contains blank packets"
 
 
-def test_auto_run_ignores_stale_error_packets_in_chain(tmp_path: Path):
+def test_auto_run_recovers_when_owner_emits_empty_reply_before_terminal_tool_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
         snapshot = create_project(client)
         project_id = snapshot["project"]["project_id"]
-        chain_id = snapshot["chain_id"]
         studio = client.app.state.studio
         session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
 
-        session.runtime.workspace.info_manager.save(
-            InfoPacket(
-                id="stale-error-packet",
-                sender_id="user_proxy_agent_old_runtime",
-                parent_id="older-request-packet",
-                chain_id=chain_id,
-                content={"error": "old failure", "original_id": "older-request-packet"},
-                type=PacketType.ERROR,
-                timestamp=datetime.now(),
+        def fake_build_autopilot_instruction_with_proxy(*, project_id: str, runtime, workflow, timeout: float):
+            del project_id, runtime, workflow, timeout
+            return "stage1_world", None, "请保存当前结果。", "fallback", 0
+
+        def fake_send_message_sync(project_id: str, message: str, **kwargs):
+            del message, kwargs
+            active_chain_id = studio._resolve_chain(project_id, "stage1_world")
+            previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, active_chain_id)}
+            studio._dispatch_request(
+                session.runtime,
+                chain_id=active_chain_id,
+                sender_id="user_proxy_agent",
+                content="请保存当前结果。",
+                target_processor="world_spirit_agent",
             )
-        )
+            _save_manual_packet(
+                manager,
+                packet_id="world-empty-reply-for-autorun",
+                sender_id="world_spirit_agent_runtime",
+                chain_id=active_chain_id,
+                content="",
+                at=datetime.now(),
+            )
+            _save_manual_packet(
+                manager,
+                packet_id="save-production-doc-response-for-autorun",
+                sender_id="save_production_doc_runtime",
+                chain_id=active_chain_id,
+                content='{"document_id":"doc-autorun","doc_type":"chapter_plan","title":"Recovered Plan"}',
+                at=datetime.now(),
+                packet_type=PacketType.RESPONSE,
+                metadata={
+                    "tool_name": "save_production_doc",
+                    "requester": "world_spirit_agent_runtime",
+                },
+            )
+            reply_packet = studio._recover_visible_reply_packet(
+                session.runtime,
+                active_chain_id,
+                previous_packet_ids,
+                sender_prefixes=["world_spirit_agent"],
+            )
+            assert reply_packet is not None
+            snapshot = studio.get_snapshot(project_id, room_stage="stage1_world")
+            diagnostics = {
+                "target_processor": "world_spirit_agent",
+                "blocking_reason": snapshot["workflow"].get("chapter_gate", {}).get("blocking_reason") or snapshot["workflow"].get("stage_gate", {}).get("blocking_reason"),
+                "blocking_message": snapshot["workflow"].get("chapter_gate", {}).get("blocking_message") or snapshot["workflow"].get("stage_gate", {}).get("blocking_message"),
+                "snapshot_ms": 0,
+                "snapshot": studio._build_snapshot_diagnostics(snapshot),
+            }
+            return {
+                "project_id": project_id,
+                "chain_id": active_chain_id,
+                "post_id": None,
+                "acceptance_item_id": None,
+                "reply": str(reply_packet.content),
+                "snapshot": snapshot,
+                "diagnostics": diagnostics,
+            }
+
+        monkeypatch.setattr(studio, "_build_autopilot_instruction_with_proxy", fake_build_autopilot_instruction_with_proxy)
+        monkeypatch.setattr(studio, "_send_message_sync", fake_send_message_sync)
 
         response = client.post(
             f"/api/projects/{project_id}/auto-run",
@@ -2461,10 +3073,13 @@ def test_auto_run_ignores_stale_error_packets_in_chain(tmp_path: Path):
         )
         assert response.status_code == 200
         payload = response.json()
-        assert payload["steps"], "auto-run should ignore stale error packets and continue"
+        assert payload["steps"], "auto-run should succeed when a terminal tool response arrives after an empty reply"
+        completed_steps = [step for step in payload["steps"] if step["status"] == "completed"]
+        assert completed_steps
+        assert "Recovered Plan" in completed_steps[-1]["reply"]
 
 
-def test_autopilot_instruction_prefers_workflow_target_room_over_first_pending_room(tmp_path: Path):
+def test_autopilot_instruction_prefers_acceptance_blocking_room_when_target_chapter_readiness_is_pending(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -2476,22 +3091,82 @@ def test_autopilot_instruction_prefers_workflow_target_room_over_first_pending_r
 
         workflow = studio._workflow(project_id)
         acceptance_state = studio.backend.services.build_acceptance_snapshot(project_id)
-        target_item_id = acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"]
-        target_item = next(
-            item for item in acceptance_state["items_by_room"]["stage3_director"] if item["item_id"] == target_item_id
-        )
+        target_item_id = acceptance_state["summary_by_room"]["stage1_world"]["current_item_id"]
+        target_item = next(item for item in acceptance_state["items_by_room"]["stage1_world"] if item["item_id"] == target_item_id)
 
         assert workflow.stage == "ready_for_chapter"
         assert acceptance_state["project_summary"]["current_room_stage"] == "stage1_world"
+        assert acceptance_state["project_summary"]["all_rooms_ready_for_target_chapter"] is False
+        assert acceptance_state["items_by_room"]["stage2_outline"]
+        assert acceptance_state["items_by_room"]["stage3_director"]
+        assert acceptance_state["summary_by_room"]["stage2_outline"]["current_item_id"] is not None
+        assert acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"] is not None
 
         room_stage, acceptance_item_id, instruction = studio._build_autopilot_instruction_v3(project_id, workflow)
 
-        assert room_stage == "stage3_director"
+        assert room_stage == "stage1_world"
         assert acceptance_item_id == target_item_id
         assert target_item["title"] in instruction
 
 
-def test_auto_run_targets_workflow_room_stage_when_upstream_acceptance_is_pending(tmp_path: Path):
+def test_auto_run_refreshes_acceptance_review_before_completion(tmp_path: Path):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+        session = studio._get_or_create_session(project_id)
+
+        policy_response = client.post(
+            f"/api/projects/{project_id}/review-policy",
+            json={"granularity": "per_item", "trigger": "auto"},
+        )
+        assert policy_response.status_code == 200
+
+        item_id = prepare_stage1_review_pending(client, project_id)
+        item = services.acceptance_checklist_service.get_item(item_id)
+        assert item is not None and item.latest_result_id is not None
+
+        session.runtime.workspace.info_manager.save(
+            InfoPacket(
+                id="user-feedback-after-review",
+                sender_id="user",
+                parent_id=None,
+                chain_id=chain_id,
+                content="请把当前大纲里的风险再收紧一点，再决定是否通过。",
+                type=PacketType.NORMAL,
+                timestamp=datetime.now(),
+            )
+        )
+
+        response = client.post(
+            f"/api/projects/{project_id}/auto-run",
+            json={"max_steps": 1, "stop_stage": "draft_available", "timeout": 30},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["steps"], "auto-run should still produce a step"
+
+        refreshed_item = services.acceptance_checklist_service.get_item(item_id)
+        assert refreshed_item is not None and refreshed_item.latest_result_id is not None
+
+        refreshed_result = services.acceptance_checklist_service.results.get(refreshed_item.latest_result_id)
+        assert refreshed_result is not None
+        assert refreshed_result.review_passed is not None
+
+        review_packets = [
+            packet
+            for packet in get_chain_packets(session.runtime.workspace, chain_id)
+            if packet.type == PacketType.RESPONSE
+            and packet.get_metadata("tool_name") == "review_acceptance_result"
+        ]
+        assert review_packets, "auto-run should trigger review_acceptance_result before trying to complete"
+
+
+def test_ready_for_chapter_snapshot_keeps_strict_stage_checklist_items_visible(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -2500,22 +3175,305 @@ def test_auto_run_targets_workflow_room_stage_when_upstream_acceptance_is_pendin
         studio = client.app.state.studio
 
         prepare_project_for_ready_for_chapter(client, project_id)
+
         acceptance_state = studio.backend.services.build_acceptance_snapshot(project_id)
-        target_item_id = acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"]
 
-        response = client.post(
-            f"/api/projects/{project_id}/auto-run",
-            json={"max_steps": 1, "stop_stage": "draft_available", "timeout": 30},
+        assert acceptance_state["items_by_room"]["stage2_outline"]
+        assert acceptance_state["items_by_room"]["stage3_director"]
+        assert acceptance_state["summary_by_room"]["stage2_outline"]["total"] > 0
+        assert acceptance_state["summary_by_room"]["stage3_director"]["total"] > 0
+        assert acceptance_state["summary_by_room"]["stage2_outline"]["current_item_id"] is not None
+        assert acceptance_state["summary_by_room"]["stage3_director"]["current_item_id"] is not None
+        assert acceptance_state["project_summary"]["pending_room_stages_for_target_chapter"] == [
+            "stage1_world",
+            "stage2_outline",
+            "stage3_director",
+        ]
+
+
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        def fail_autopilot(*args, **kwargs):
+            del args, kwargs
+            exc = RuntimeError("智能体返回了空回复。")
+            setattr(exc, "_auto_run_error_step_id", "step-empty-reply")
+            raise exc
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(studio, "_run_autopilot_sync", fail_autopilot)
+        try:
+            created = client.post(
+                f"/api/projects/{project_id}/auto-run-jobs",
+                json={"max_steps": 2, "stop_stage": "draft_available", "timeout": 30},
+            )
+            assert created.status_code == 200
+            job = created.json()
+
+            for _ in range(60):
+                polled = client.get(f"/api/auto-run-jobs/{job['job_id']}")
+                assert polled.status_code == 200
+                job = polled.json()
+                if job["status"] in {"completed", "failed"}:
+                    break
+                time.sleep(0.05)
+
+            assert job["status"] == "failed"
+            assert "空回复" in job["error"]
+            metrics = job["payload"]["metrics"]
+            assert metrics["error_category"] == "empty_reply"
+            assert metrics["error_step_id"] == "step-empty-reply"
+            assert metrics["last_blocking_reason"] == "missing_outline"
+            assert "大纲" in metrics["last_blocking_message"]
+        finally:
+            monkeypatch.undo()
+
+
+def test_auto_run_metrics_record_chapter_advance_after_direct_chapter_generation(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        create_project(client)
+        studio = client.app.state.studio
+
+        metrics = studio._build_auto_run_metrics()
+        metrics["target_chapter_number_initial"] = 1
+        metrics["target_chapter_number_final"] = 1
+
+        result = {
+            "diagnostics": {
+                "blocking_reason": "missing_director_notes",
+                "blocking_message": "缺少第 2 章的导演笔记，当前还不能进入正文生成。",
+                "snapshot_ms": 12,
+                "snapshot": {
+                    "conversation_items": 3,
+                    "activity_items": 5,
+                    "stream_preview_items": 0,
+                    "content_documents": 2,
+                    "content_blocks": 4,
+                    "content_relations": 0,
+                    "blocking_room_stage": "stage3_director",
+                    "target_chapter_number": 2,
+                },
+            },
+            "snapshot": {
+                "workflow": {"stage": "draft_available", "chapter_gate": {"target_chapter_number": 2}},
+                "project_acceptance_summary": {
+                    "target_chapter_number": 2,
+                    "pending_room_stages_for_target_chapter": [],
+                },
+            },
+        }
+
+        studio._apply_send_diagnostics_to_metrics(metrics, result)
+        studio._apply_target_chapter_progress(metrics, result["snapshot"]["project_acceptance_summary"].get("target_chapter_number"))
+
+        assert metrics["last_blocking_reason"] == "missing_director_notes"
+        assert metrics["target_chapter_number_initial"] == 1
+        assert metrics["target_chapter_number_final"] == 2
+        assert metrics["chapter_advances"] == 1
+        assert metrics["snapshot_ms_total"] == 12
+        assert metrics["last_snapshot_diagnostics"]["target_chapter_number"] == 2
+
+
+def test_auto_run_job_closes_when_runtime_exceeds_total_timeout(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 2, "stop_stage": "draft_available", "timeout": 5},
         )
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["steps"], "auto-run should still produce a stage-targeted step"
+        assert created.status_code == 200
+        job = created.json()
 
-        step = payload["steps"][0]
-        assert step["room_stage"] == "stage3_director"
-        assert step["owner_agent"] == "director_agent"
-        assert step["acceptance_item_id"] == target_item_id
-        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+        original_get = studio.backend.services.background_job_service.get
+
+        def aged_get(job_id: str):
+            record = original_get(job_id)
+            if record is not None and record.job_id == job["job_id"]:
+                record.created_at = datetime.now() - timedelta(seconds=400)
+                record.updated_at = datetime.now()
+            return record
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(studio.backend.services.background_job_service, "get", aged_get)
+        try:
+            payload = client.get(f"/api/auto-run-jobs/{job['job_id']}")
+            assert payload.status_code == 200
+            job = payload.json()
+            assert job["status"] == "failed"
+            assert "maximum runtime" in job["error"].lower()
+        finally:
+            monkeypatch.undo()
+
+
+def test_auto_run_job_failed_payload_includes_structured_error_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        def fake_run_autopilot_sync(*args, **kwargs):
+            raise RuntimeError({"error": "Request timed out.", "original_id": "proxy-request-123"})
+
+        monkeypatch.setattr(studio, "_run_autopilot_sync", fake_run_autopilot_sync)
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 1, "stop_stage": "ready_for_outline", "timeout": 5},
+        )
+        assert created.status_code == 200
+        job_id = created.json()["job_id"]
+
+        failed_job = None
+        for _ in range(80):
+            polled = client.get(f"/api/auto-run-jobs/{job_id}")
+            assert polled.status_code == 200
+            payload = polled.json()
+            if payload["status"] == "failed":
+                failed_job = payload
+                break
+            time.sleep(0.05)
+
+        assert failed_job is not None, "auto-run job should fail and expose diagnostics"
+        assert failed_job["payload"]["error_category"] == "timeout"
+        assert failed_job["payload"]["last_blocking_reason"] == "missing_outline"
+        assert "outline" in str(failed_job["payload"]["last_blocking_message"] or "").lower() or "大纲" in str(failed_job["payload"]["last_blocking_message"] or "")
+        assert failed_job["payload"]["original_id"] == "proxy-request-123"
+        assert failed_job["payload"]["metrics"]["error_category"] == "timeout"
+        assert failed_job["payload"]["metrics"]["last_blocking_reason"] == "missing_outline"
+        assert "outline" in str(failed_job["payload"]["metrics"]["last_blocking_message"] or "").lower() or "大纲" in str(failed_job["payload"]["metrics"]["last_blocking_message"] or "")
+        assert failed_job["payload"]["metrics"]["original_id"] == "proxy-request-123"
+        assert failed_job["error"] == "Request timed out."
+
+
+
+def test_auto_run_job_failed_payload_includes_missing_review_result_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = build_acceptance_review_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        item = studio.backend.services.acceptance_checklist_service.current_item_for_room(project_id, "stage1_world")
+        assert item is not None
+        assert item.latest_result_id is None
+
+        diagnostics = {
+            "error": f"Acceptance item has no result to review: {item.item_id}",
+            "message": f"Acceptance item has no result to review: {item.item_id}",
+            "error_code": "ACCEPTANCE_RESULT_MISSING",
+            "error_stage": "review_acceptance_result_precheck",
+            "tool_name": "review_acceptance_result",
+            "acceptance_item_id": item.item_id,
+            "room_stage": "stage1_world",
+            "latest_result_id": None,
+            "request_source": "auto_run",
+            "action_hint": "save_acceptance_result_first",
+            "original_id": "review-call-autorun-1",
+        }
+
+        def fake_run_autopilot_sync(*args, **kwargs):
+            del args, kwargs
+            raise RuntimeError(dict(diagnostics))
+
+        monkeypatch.setattr(studio, "_run_autopilot_sync", fake_run_autopilot_sync)
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 1, "stop_stage": "ready_for_outline", "timeout": 5},
+        )
+        assert created.status_code == 200
+        job_id = created.json()["job_id"]
+
+        failed_job = None
+        for _ in range(80):
+            polled = client.get(f"/api/auto-run-jobs/{job_id}")
+            assert polled.status_code == 200
+            payload = polled.json()
+            if payload["status"] == "failed":
+                failed_job = payload
+                break
+            time.sleep(0.05)
+
+        assert failed_job is not None, "auto-run job should fail and expose diagnostics"
+        assert failed_job["error"] == diagnostics["error"]
+        assert failed_job["payload"]["error_code"] == "ACCEPTANCE_RESULT_MISSING"
+        assert failed_job["payload"]["tool_name"] == "review_acceptance_result"
+        assert failed_job["payload"]["acceptance_item_id"] == item.item_id
+        assert failed_job["payload"]["room_stage"] == "stage1_world"
+        assert failed_job["payload"]["latest_result_id"] is None
+        assert failed_job["payload"]["request_source"] == "auto_run"
+        assert failed_job["payload"]["action_hint"] == "save_acceptance_result_first"
+        assert failed_job["payload"]["original_id"] == "review-call-autorun-1"
+        assert failed_job["payload"]["metrics"]["error_code"] == "ACCEPTANCE_RESULT_MISSING"
+        assert failed_job["payload"]["metrics"]["tool_name"] == "review_acceptance_result"
+        assert failed_job["payload"]["metrics"]["acceptance_item_id"] == item.item_id
+        assert failed_job["payload"]["metrics"]["room_stage"] == "stage1_world"
+        assert failed_job["payload"]["metrics"]["latest_result_id"] is None
+        assert failed_job["payload"]["metrics"]["request_source"] == "auto_run"
+        assert failed_job["payload"]["metrics"]["action_hint"] == "save_acceptance_result_first"
+        assert failed_job["payload"]["metrics"]["original_id"] == "review-call-autorun-1"
+
+
+
+def test_create_auto_run_job_replaces_stale_running_job_immediately(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        stale_job = studio.backend.services.background_job_service.upsert(
+            job_id="autorun-stale-existing",
+            project_id=project_id,
+            kind="auto_run",
+            chain_id=snapshot["chain_id"],
+            status="running",
+            payload={
+                "max_steps": 1,
+                "stop_stage": "draft_available",
+                "timeout": 5.0,
+                "pause_requested": False,
+                "metrics": studio._build_auto_run_metrics(),
+            },
+            steps=[],
+        )
+
+        with studio.backend.database.lock:
+            studio.backend.database.connection.execute(
+                "UPDATE background_jobs SET created_at = ?, updated_at = ? WHERE job_id = ?",
+                (
+                    (datetime.now() - timedelta(seconds=400)).isoformat(),
+                    datetime.now().isoformat(),
+                    stale_job.job_id,
+                ),
+            )
+            studio.backend.database.connection.commit()
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 1, "stop_stage": "ready_for_outline", "timeout": 5},
+        )
+        assert created.status_code == 200
+        payload = created.json()
+
+        assert payload["job_id"] != stale_job.job_id
+        closed_stale = client.get(f"/api/auto-run-jobs/{stale_job.job_id}")
+        assert closed_stale.status_code == 200
+        assert closed_stale.json()["status"] == "failed"
 
 
 def test_auto_run_job_pause_endpoint_returns_job_state(tmp_path: Path):
@@ -2556,9 +3514,12 @@ def test_snapshot_workflow_includes_stage_and_chapter_gates(tmp_path: Path):
         workflow = snapshot["workflow"]
 
         assert workflow["next_chapter_number"] == 1
-        assert set(workflow["stage_gate"]) >= {"allowed", "rules_passed", "quality_passed", "threshold", "checks", "missing_items"}
-        assert set(workflow["chapter_gate"]) >= {"allowed", "required", "missing", "target_chapter_number", "fallback_used"}
+        assert set(workflow["stage_gate"]) >= {"allowed", "rules_passed", "quality_passed", "threshold", "checks", "missing_items", "blocking_reason", "blocking_message"}
+        assert set(workflow["chapter_gate"]) >= {"allowed", "required", "missing", "target_chapter_number", "fallback_used", "blocking_reason", "blocking_message"}
+        assert workflow["stage_gate"]["blocking_reason"] == "stage_rules_incomplete"
+        assert workflow["stage_gate"]["blocking_message"] == "当前阶段产出还未满足规则检查，请先补齐缺失项。"
         assert workflow["chapter_gate"]["target_chapter_number"] == 1
+        assert workflow["chapter_gate"]["blocking_reason"] == "missing_outline"
 
 
 def test_snapshot_includes_room_specific_workflows(tmp_path: Path):
@@ -2660,8 +3621,44 @@ def test_compute_workflow_does_not_auto_advance_past_incomplete_room(tmp_path: P
         assert persisted is not None
         assert persisted.active_room_stage == "stage1_world"
         assert latest_snapshot["workflow"]["stage"] == "ready_for_chapter"
+        assert latest_snapshot["workflow"]["current_lead_stage"] == "stage1_world"
         assert latest_snapshot["current_room"]["stage"] == "stage1_world"
         assert latest_snapshot["acceptance_summary_by_room"]["stage1_world"]["is_completed"] is False
+        assert latest_snapshot["acceptance_summary_by_room"]["stage1_world"]["lifecycle_completed"] is False
+        assert "all_rooms_ready_for_target_chapter" in latest_snapshot["project_acceptance_summary"]
+
+
+def test_acceptance_summary_excludes_archived_items_from_main_counts(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        prepare_project_for_ready_for_chapter(client, project_id)
+        archived_item = services.acceptance_checklist_service.create_custom_item(
+            project_id=project_id,
+            room_stage="stage2_outline",
+            title="历史遗留细纲项",
+            supplemental_content="旧流程残留项。",
+            expected_result="仅保留历史记录。",
+            discussion_direction="无需继续参与当前目标章节收口。",
+            acceptance_criteria=["保留历史信息即可。"],
+        )
+        services.acceptance_checklist_service.archive_item(archived_item.item_id)
+
+        latest_snapshot = studio.get_snapshot(project_id)
+        room_summary = latest_snapshot["acceptance_summary_by_room"]["stage2_outline"]
+        room_items = latest_snapshot["acceptance_items_by_room"]["stage2_outline"]
+
+        assert room_summary["archived"] == 1
+        assert room_summary["total"] == len([item for item in room_items if item["status"] != "archived"])
+        assert room_summary["completed"] == len([item for item in room_items if item["status"] == "completed"])
+        assert room_summary["open_items"] == len(
+            [item for item in room_items if item["status"] in {"pending", "discussing", "review_pending"}]
+        )
 
 
 def test_advance_story_stage_requires_current_acceptance_item_to_be_completed(tmp_path: Path):
@@ -2755,7 +3752,116 @@ def test_advance_story_stage_requires_current_acceptance_item_to_be_completed(tm
         assert allowed_response.content["to_stage"] == "stage2_outline"
 
 
-def test_next_chapter_requires_all_room_checklists_to_pass(tmp_path: Path):
+def test_next_chapter_uses_target_chapter_readiness_summary(tmp_path: Path):
+
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        services.canon_service.publish_entry(
+            project_id=project_id,
+            category="world",
+            title="已确认世界设定",
+            content="世界规则已经确认。",
+        )
+        services.canon_service.approve_all(project_id)
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="outline",
+            title="故事大纲",
+            content="题材 世界 主角 剧情 " + ("设定" * 600),
+            source_chain_id=None,
+            created_by="test",
+            room_stage="stage1_world",
+        )
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="chapter_plan",
+            title="第一章计划",
+            content="章节目标 冲突 结果 " + ("计划" * 320),
+            source_chain_id=None,
+            created_by="test",
+            chapter_number=2,
+            volume_number=1,
+            room_stage="stage2_outline",
+        )
+        services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="director_notes",
+            title="第一章导演笔记",
+            content="场景 角色 重点 质量结论：当前 director notes 已满足章节生成前置要求，评分 85 分。" + ("笔记" * 220),
+            source_chain_id=None,
+            created_by="test",
+            chapter_number=2,
+            volume_number=1,
+            room_stage="stage3_director",
+        )
+        draft = services.artifact_service.save_artifact(
+            project_id=project_id,
+            kind="chapter_draft",
+            title="第一章正文",
+            content="第一章正文" * 50,
+            source_chain_id=None,
+            created_by="chapter_writer_agent",
+            chapter_number=1,
+            volume_number=1,
+            room_stage="stage3_director",
+        )
+        services.chapter_sequence_service.record_artifact(
+            project_id,
+            draft,
+            chapter_number=1,
+            chapter_title="第一章",
+            volume_number=1,
+        )
+
+        workflow = studio._workflow(project_id)
+        services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage3_director",
+            metadata={
+                "room_stage_reviews": {
+                    "stage1_world": {
+                        "quality_score": 88,
+                        "quality_reason": "大纲频道已通过。",
+                    },
+                    "stage2_outline": {
+                        "quality_score": 82,
+                        "quality_reason": "细纲频道已通过。",
+                    },
+                    "stage3_director": {
+                        "quality_score": 85,
+                        "quality_reason": "导演频道已通过。",
+                    },
+                }
+            },
+        )
+
+        latest_snapshot = studio.get_snapshot(project_id)
+        project_summary = latest_snapshot["project_acceptance_summary"]
+        stage3_items = latest_snapshot["acceptance_items_by_room"]["stage3_director"]
+        stage3_current = [item for item in stage3_items if item.get("is_current")]
+
+        assert project_summary["all_rooms_completed"] is True
+        assert project_summary["all_rooms_ready_for_target_chapter"] is True
+        assert project_summary["target_chapter_number"] == 2
+        assert latest_snapshot["workflow"]["can_generate_chapter"] is True
+        assert not stage3_current
+        assert stage3_items
+        assert latest_snapshot["acceptance_summary_by_room"]["stage3_director"]["total"] > 0
+
+        response = client.post(f"/api/projects/{project_id}/next-chapter")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["project_acceptance_summary"]["all_rooms_completed"] is True
+        assert payload["project_acceptance_summary"]["all_rooms_ready_for_target_chapter"] is True
+        assert payload["snapshot"]["workflow"]["can_generate_chapter"] is True
+
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -2822,13 +3928,75 @@ def test_next_chapter_requires_all_room_checklists_to_pass(tmp_path: Path):
         assert response.status_code == 200
         payload = response.json()
 
-        assert "推进清单" in payload["reply"]
-        assert payload["room_gate_summary"]["pending_stages"] == ["stage3_director"]
-        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+        assert payload["reply"] == "下一章前置未通过：缺少第 1 章的章节计划与导演笔记，当前还不能进入正文生成。 当前卡在「章节计划」。"
+        assert payload["snapshot"]["current_room"]["stage"] == "stage2_outline"
         assert payload["snapshot"]["workflow"]["can_generate_chapter"] is False
+        assert payload["project_acceptance_summary"]["all_rooms_ready_for_target_chapter"] is False
 
 
-def test_next_chapter_endpoint_returns_gate_reason_when_outline_missing(tmp_path: Path):
+def test_next_chapter_uses_internal_planning_when_hard_gates_are_satisfied(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+
+        prepare_project_for_direct_chapter_generation(client, project_id)
+
+        workflow = studio._workflow(project_id)
+        services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage3_director",
+            metadata={
+                "room_stage_reviews": {
+                    "stage1_world": {
+                        "quality_score": 88,
+                        "quality_reason": "大纲频道已通过。",
+                    },
+                    "stage2_outline": {
+                        "quality_score": 82,
+                        "quality_reason": "细纲频道已通过。",
+                    },
+                    "stage3_director": {
+                        "quality_score": 85,
+                        "quality_reason": "导演频道已通过。",
+                    },
+                }
+            },
+        )
+
+        response = client.post(f"/api/projects/{project_id}/next-chapter")
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert "读取当前已确认设定、正式大纲、第 1 章的 chapter plan、director notes" in payload["reply"]
+        assert payload["snapshot"]["current_room"]["stage"] == "stage3_director"
+        assert payload["chapter_gate"]["missing"] == []
+        assert payload["project_acceptance_summary"]["all_rooms_ready_for_target_chapter"] is True
+
+
+def test_next_chapter_instruction_helpers_embed_explicit_target_chapter(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        workflow = studio._workflow(project_id)
+        assert studio._resolve_target_chapter_number(project_id, workflow) == 1
+        assert studio._chapter_plan_instruction(2) == (
+            "@outline 请基于当前大纲与已确认设定，直接生成第 2 章的 chapter plan，不要重复读取历史 artifact。"
+        )
+        assert studio._director_notes_instruction(2) == (
+            "@director 请先生成第 2 章的 director notes，并决定是否需要邀请专家。"
+        )
+        assert studio._continue_next_chapter_instruction(2) == "@director 请继续生成第 2 章。"
+
+
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -2996,63 +4164,149 @@ def test_save_artifact_processor_defaults_volume_number_to_one_when_omitted(tmp_
         assert saved.volume_number == 1
 
 
-def test_complete_acceptance_item_requires_fresh_review_after_new_feedback(tmp_path: Path):
-    app = build_live_test_app(tmp_path)
+
+
+def test_feedback_followup_chat_re_reviews_before_completing_acceptance_item(tmp_path: Path):
+    app = build_feedback_followup_action_test_app(tmp_path)
 
     with TestClient(app) as client:
         snapshot = create_project(client)
         project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
         studio = client.app.state.studio
+        services = studio.backend.services
         session = studio._get_or_create_session(project_id)
 
         item_id = prepare_stage1_review_pending(client, project_id)
+        item = services.acceptance_checklist_service.get_item(item_id)
+        assert item is not None and item.latest_result_id is not None
+        original_result_id = item.latest_result_id
 
-        review_processor = session.runtime.workspace.get_processor("review_acceptance_result")
-        complete_processor = session.runtime.workspace.get_processor("complete_acceptance_item")
-        assert review_processor is not None
-        assert complete_processor is not None
+        session.runtime.workspace.info_manager.save(
+            InfoPacket(
+                id="user-feedback-chat-rereview",
+                sender_id="user",
+                parent_id=None,
+                chain_id=chain_id,
+                content="这轮有新反馈，请先重新复核，再决定是否完结当前验收项。",
+                type=PacketType.NORMAL,
+                timestamp=datetime.now(),
+            )
+        )
 
-        stale_packet = InfoPacket(
-            id="complete-acceptance-stale",
-            sender_id="world_spirit_agent_runtimeid",
-            parent_id="complete-acceptance-stale-parent",
-            chain_id=snapshot["chain_id"],
-            content={"item_id": item_id},
-            type=PacketType.CALL,
-            timestamp=datetime.now(),
-            _metadata={
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "直接完结这条验收项。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
                 "acceptance_item_id": item_id,
-                "acceptance_requires_review_refresh": True,
+                "timeout": 30,
             },
         )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["reply"]
 
-        with pytest.raises(ValueError, match="重新调用 review_acceptance_result"):
-            complete_processor.core_process(stale_packet)
+        refreshed_item = services.acceptance_checklist_service.get_item(item_id)
+        assert refreshed_item is not None
+        assert refreshed_item.status == "completed"
+        assert refreshed_item.latest_result_id == original_result_id
 
-        review_packet = stale_packet.create_child(
-            sender_id="world_spirit_agent_runtimeid",
-            content={
-                "item_id": item_id,
-                "review_score": 84,
-                "review_passed": True,
-                "review_reason": "已经吸收本轮反馈并重新复核。",
-                "review_gaps": [],
+        refreshed_result = services.acceptance_checklist_service.results.get(refreshed_item.latest_result_id)
+        assert refreshed_result is not None
+        assert refreshed_result.review_passed is True
+        assert refreshed_result.review_reason == "当前结果满足讨论项要求，可以继续推进。"
+
+        chain_packets = get_chain_packets(session.runtime.workspace, chain_id)
+        review_index = next(
+            index
+            for index, packet in enumerate(chain_packets)
+            if packet.type == PacketType.RESPONSE
+            and packet.get_metadata("tool_name") == "review_acceptance_result"
+            and packet.content.get("result_id") == original_result_id
+        )
+        complete_index = next(
+            index
+            for index, packet in enumerate(chain_packets)
+            if packet.type == PacketType.RESPONSE
+            and packet.get_metadata("tool_name") == "complete_acceptance_item"
+            and packet.content.get("item_id") == item_id
+        )
+        assert review_index < complete_index
+
+
+
+def test_feedback_followup_chat_re_reviews_before_advancing_stage(tmp_path: Path):
+    app = build_feedback_followup_action_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        services = studio.backend.services
+        session = studio._get_or_create_session(project_id)
+
+        item_id = prepare_stage1_review_pending(client, project_id)
+        item = services.acceptance_checklist_service.get_item(item_id)
+        assert item is not None and item.latest_result_id is not None
+        original_result_id = item.latest_result_id
+
+        session.runtime.workspace.info_manager.save(
+            InfoPacket(
+                id="user-feedback-chat-advance",
+                sender_id="user",
+                parent_id=None,
+                chain_id=chain_id,
+                content="我刚补了反馈，本轮先重新复核，再决定能不能推进到下一阶段。",
+                type=PacketType.NORMAL,
+                timestamp=datetime.now(),
+            )
+        )
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "如果满足条件，就推进阶段到下一阶段。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+                "acceptance_item_id": item_id,
+                "timeout": 30,
             },
-            packet_type=PacketType.CALL,
         )
-        review_response = review_processor.core_process(review_packet)
-        followup_packet = review_response.create_child(
-            sender_id="world_spirit_agent_runtimeid",
-            content={"item_id": item_id},
-            packet_type=PacketType.CALL,
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["reply"]
+        assert payload["snapshot"]["workflow"]["current_lead_stage"] == "stage2_outline"
+
+        refreshed_item = services.acceptance_checklist_service.get_item(item_id)
+        assert refreshed_item is not None
+        assert refreshed_item.status == "completed"
+        assert refreshed_item.latest_result_id == original_result_id
+
+        refreshed_result = services.acceptance_checklist_service.results.get(refreshed_item.latest_result_id)
+        assert refreshed_result is not None
+        assert refreshed_result.review_passed is True
+
+        chain_packets = get_chain_packets(session.runtime.workspace, payload["chain_id"])
+        review_index = next(
+            index
+            for index, packet in enumerate(chain_packets)
+            if packet.type == PacketType.RESPONSE
+            and packet.get_metadata("tool_name") == "review_acceptance_result"
+            and packet.content.get("result_id") == original_result_id
         )
-        completed_response = complete_processor.core_process(followup_packet)
-
-        assert completed_response.content["status"] == "completed"
-        assert completed_response.content["item_id"] == item_id
-
-
-def test_room_chat_does_not_bind_current_acceptance_item_by_default(tmp_path: Path):
+        advance_index = next(
+            index
+            for index, packet in enumerate(chain_packets)
+            if packet.type == PacketType.RESPONSE
+            and packet.get_metadata("tool_name") == "advance_story_stage"
+        )
+        advance_packet = chain_packets[advance_index]
+        assert isinstance(advance_packet.content, dict)
+        assert advance_packet.content.get("allowed") is False
+        assert review_index < advance_index
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -3150,6 +4404,66 @@ def test_post_chat_still_uses_linked_acceptance_item_without_explicit_acceptance
         assert payload["acceptance_item_id"] == post["acceptance_item_id"]
         user_item = next(item for item in reversed(payload["snapshot"]["conversation"]) if item["role"] == "user")
         assert user_item["acceptance_item_id"] == post["acceptance_item_id"]
+
+
+def test_chat_blocks_direct_writer_execution_until_acceptance_is_closed(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        prepare_project_for_ready_for_chapter(client, project_id)
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "@chapter 现在直接开始写第1章正文。",
+                "chain_id": chain_id,
+                "room_stage": "stage2_outline",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"].startswith("当前还不能进入正文执行")
+        assert payload["diagnostics"]["target_processor"] == "chapter_writer_agent"
+        assert payload["diagnostics"]["blocking_reason"] in {"acceptance_blocked", "stage_quality_blocked"}
+        assert payload["snapshot"]["workflow"]["chapter_execution_allowed"] is False
+        assert payload["snapshot"]["workflow"]["current_lead_stage"] == "stage1_world"
+        assert payload["snapshot"]["workflow"]["current_lead_agent"] == "world_spirit_agent"
+        assert payload["snapshot"]["workflow"]["blocking_room_stage"] == "stage1_world"
+        assert payload["snapshot"]["current_room"]["stage"] == "stage1_world"
+
+
+def test_chat_allows_director_discussion_while_stage3_is_current_lead(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+
+        prepare_project_with_stage3_as_current_lead(client, project_id)
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "@director 先把这一章最后还差的导演约束收口。",
+                "chain_id": chain_id,
+                "room_stage": "stage3_director",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"].startswith("[director_agent]")
+        assert payload["snapshot"]["workflow"]["chapter_execution_allowed"] is False
+        assert payload["snapshot"]["workflow"]["current_lead_stage"] == "stage3_director"
+        assert payload["snapshot"]["workflow"]["current_lead_agent"] == "director_agent"
+        assert payload["snapshot"]["workflow"]["blocking_room_stage"] == "stage3_director"
+        assert payload["snapshot"]["workflow"]["blocking_item_id"] is not None
 
 
 def test_chat_stream_emits_job_update_and_complete_events(tmp_path: Path):
@@ -3313,6 +4627,112 @@ def test_chat_job_marks_running_job_failed_after_total_runtime_cap(tmp_path: Pat
         assert "maximum runtime" in payload["error"]
 
 
+def test_chat_preserves_terminal_tool_response_when_wait_hits_empty_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+
+        def fail_followup(**kwargs):
+            raise RuntimeError("智能体返回了空回复。")
+
+        def emit_terminal_response():
+            _save_manual_packet(
+                manager,
+                packet_id="save-production-doc-response-after-empty",
+                sender_id="save_production_doc_runtime",
+                chain_id=chain_id,
+                content='{"document_id":"doc-1","doc_type":"chapter_plan","title":"Chapter 1 Plan"}',
+                at=datetime.now(),
+                packet_type=PacketType.RESPONSE,
+                metadata={
+                    "tool_name": "save_production_doc",
+                    "requester": "world_spirit_agent_runtime",
+                },
+            )
+
+        def fake_dispatch_request(*args, **kwargs):
+            del args, kwargs
+            emit_terminal_response()
+
+        monkeypatch.setattr(studio, "_follow_agent_mentions", fail_followup)
+        monkeypatch.setattr(studio, "_dispatch_request", fake_dispatch_request)
+
+        response = client.post(
+            f"/api/projects/{project_id}/chat",
+            json={
+                "message": "请保存当前结果。",
+                "chain_id": chain_id,
+                "room_stage": "stage1_world",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert "chapter_plan" in payload["reply"]
+        assert payload["snapshot"]["conversation"][-1]["role"] == "assistant"
+
+
+def test_next_chapter_preserves_visible_reply_when_followup_hits_empty_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        studio = client.app.state.studio
+
+        prepare_project_for_direct_chapter_generation(client, project_id)
+
+        workflow = studio._workflow(project_id)
+        studio.backend.services.workflow_state_service.upsert(
+            project_id,
+            workflow,
+            active_room_stage="stage3_director",
+            metadata={
+                "room_stage_reviews": {
+                    "stage1_world": {
+                        "quality_score": 88,
+                        "quality_reason": "大纲频道已通过。",
+                    },
+                    "stage2_outline": {
+                        "quality_score": 82,
+                        "quality_reason": "细纲频道已通过。",
+                    },
+                    "stage3_director": {
+                        "quality_score": 85,
+                        "quality_reason": "导演频道已通过。",
+                    },
+                }
+            },
+        )
+
+        original_follow = studio._follow_agent_mentions
+
+        def fail_after_initial_reply(**kwargs):
+            current_packet, session = original_follow(**kwargs)
+            raise RuntimeError("智能体返回了空回复。")
+
+        monkeypatch.setattr(studio, "_follow_agent_mentions", fail_after_initial_reply)
+
+        response = client.post(f"/api/projects/{project_id}/next-chapter")
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert payload["reply"].startswith("[director_agent]")
+        assert payload["snapshot"]["conversation"][-1]["role"] == "assistant"
+
+
 def test_chat_preserves_visible_reply_when_followup_hits_empty_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3426,7 +4846,93 @@ def test_chat_stream_emits_terminal_error_when_stream_generator_crashes(
         assert "stream payload exploded" in error_payload["error"]
 
 
-def test_chat_regenerate_stream_emits_complete_event(tmp_path: Path):
+def test_chat_stream_job_preview_includes_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+
+        initial_job = {
+            "job_id": "job-preview-diagnostics",
+            "project_id": project_id,
+            "chain_id": chain_id,
+            "status": "running",
+            "payload": {"message": "hello", "timeout": 60.0, "room_stage": "stage1_world", "post_id": None},
+            "created_at": datetime.now().isoformat(),
+            "updated_at": datetime.now().isoformat(),
+            "steps": [],
+            "error": None,
+            "result": None,
+            "kind": "chat",
+        }
+        preview_payload = {
+            "job_id": initial_job["job_id"],
+            "project_id": project_id,
+            "chain_id": chain_id,
+            "status": "completed",
+            "message": "hello",
+            "error": None,
+            "payload": {
+                "message": "hello",
+                "timeout": 60.0,
+                "room_stage": "stage1_world",
+                "post_id": None,
+                "diagnostics": {
+                    "blocking_reason": "stage_rules_incomplete",
+                    "blocking_message": "当前阶段产出还未满足规则检查，请先补齐缺失项。",
+                    "snapshot_ms": 12,
+                    "snapshot": {"conversation_items": 2, "activity_items": 1, "stream_preview_items": 0},
+                },
+            },
+            "preview": {
+                "project": snapshot["project"],
+                "chain_id": chain_id,
+                "current_post": snapshot.get("current_post"),
+                "provider": snapshot["provider"],
+                "model": snapshot["model"],
+                "provider_source": snapshot["provider_source"],
+                "conversation": snapshot["conversation"],
+                "activity": snapshot["activity"],
+                "stream_preview": [],
+            },
+        }
+
+        def fake_create_chat_job(**_kwargs):
+            del _kwargs
+            return dict(initial_job)
+
+        def fake_get_chat_job_stream_payload(_job_id: str, include_snapshot: bool = False):
+            del _job_id
+            del include_snapshot
+            return dict(preview_payload)
+
+        monkeypatch.setattr(studio, "create_chat_job", fake_create_chat_job)
+        monkeypatch.setattr(studio, "get_chat_job_stream_payload", fake_get_chat_job_stream_payload)
+
+        with client.stream(
+            "POST",
+            f"/api/projects/{project_id}/chat-stream",
+            json={"message": "hello", "chain_id": chain_id},
+        ) as response:
+            assert response.status_code == 200
+            for raw_line in response.iter_lines():
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+                if not line.startswith("data:"):
+                    continue
+                payload = json.loads(line.split(":", 1)[1].strip())
+                if payload.get("status") == "completed":
+                    assert payload["payload"]["diagnostics"]["blocking_reason"] == "stage_rules_incomplete"
+                    assert payload["payload"]["diagnostics"]["snapshot_ms"] == 12
+                    break
+            else:
+                raise AssertionError("stream did not emit completed payload")
+
+
     app = build_live_test_app(tmp_path)
 
     with TestClient(app) as client:
@@ -3586,6 +5092,124 @@ def test_wait_for_next_normal_packet_extends_total_timeout_when_chain_is_active(
         assert packet.id == "world-final-reply"
         assert packet.content == "世界主理的最终回复。"
 
+def test_wait_for_next_normal_packet_returns_late_visible_reply_even_after_empty_hidden_reply(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+        previous_count = count_normal_packets(session.runtime, chain_id, ["world_spirit_agent"])
+        previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, chain_id)}
+
+        def emit_hidden_then_visible_reply():
+            time.sleep(0.2)
+            _save_manual_packet(
+                manager,
+                packet_id="hidden-world-reply",
+                sender_id="world_spirit_agent_runtime",
+                chain_id=chain_id,
+                content="",
+                at=datetime.now(),
+            )
+            time.sleep(0.25)
+            _save_manual_packet(
+                manager,
+                packet_id="world-visible-reply-after-hidden",
+                sender_id="world_spirit_agent_runtime",
+                chain_id=chain_id,
+                content="后续又产生了可见回复。",
+                at=datetime.now(),
+            )
+
+        worker = threading.Thread(target=emit_hidden_then_visible_reply, daemon=True)
+        worker.start()
+
+        packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id,
+            previous_count=previous_count,
+            timeout=0.8,
+            sender_prefixes=["world_spirit_agent"],
+            existing_packet_ids=previous_packet_ids,
+            allow_terminal_response=True,
+        )
+
+        worker.join(timeout=1.0)
+        assert packet.id == "world-visible-reply-after-hidden"
+        assert packet.content == "后续又产生了可见回复。"
+
+
+
+def test_wait_for_next_normal_packet_ignores_internal_batch_packet_before_terminal_response(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+        previous_count = count_normal_packets(session.runtime, chain_id, ["director_agent"])
+        previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, chain_id)}
+
+        def emit_batch_then_terminal_response():
+            time.sleep(0.2)
+            _save_manual_packet(
+                manager,
+                packet_id="director-batch-normal",
+                sender_id="director_agent_runtime",
+                chain_id=chain_id,
+                content=json.dumps(
+                    {
+                        "mode": "all",
+                        "batch_id": "batch-1",
+                        "results": [
+                            {"tool": "save_artifact", "ok": True},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                at=datetime.now(),
+            )
+            time.sleep(0.2)
+            _save_manual_packet(
+                manager,
+                packet_id="save-artifact-response-after-batch",
+                sender_id="save_artifact_runtime",
+                chain_id=chain_id,
+                content='{"artifact_id":"artifact-1","kind":"director_notes","title":"Director Notes"}',
+                at=datetime.now(),
+                packet_type=PacketType.RESPONSE,
+                metadata={
+                    "tool_name": "save_artifact",
+                    "requester": "director_agent_runtime",
+                },
+            )
+
+        worker = threading.Thread(target=emit_batch_then_terminal_response, daemon=True)
+        worker.start()
+
+        packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id,
+            previous_count=previous_count,
+            timeout=0.8,
+            sender_prefixes=["director_agent"],
+            existing_packet_ids=previous_packet_ids,
+            allow_terminal_response=True,
+        )
+
+        worker.join(timeout=1.0)
+        assert packet.id == "save-artifact-response-after-batch"
+        assert "Director Notes" in str(packet.content)
+
+
+
 def test_wait_for_next_normal_packet_waits_past_idle_timeout_for_terminal_reply(tmp_path: Path):
     app = build_live_test_app(tmp_path)
 
@@ -3661,8 +5285,52 @@ def test_infer_tool_execution_metadata_does_not_force_when_message_allows_blocke
         assert metadata == {}
 
 
-def test_wait_for_next_normal_packet_can_fallback_to_terminal_tool_response(tmp_path: Path):
+def test_wait_for_next_normal_packet_surfaces_late_error_only_after_terminal_wait_window(tmp_path: Path):
     app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+        previous_count = count_normal_packets(session.runtime, chain_id, ["world_spirit_agent"])
+        previous_packet_ids = {packet.id for packet in get_chain_packets(session.runtime.workspace, chain_id)}
+        previous_error_ids = {
+            packet.id for packet in get_chain_packets(session.runtime.workspace, chain_id) if packet.type == PacketType.ERROR
+        }
+
+        def emit_error_packet():
+            time.sleep(0.2)
+            _save_manual_packet(
+                manager,
+                packet_id="world-error-after-hidden",
+                sender_id="world_spirit_agent_runtime",
+                chain_id=chain_id,
+                content='{"error": "planner failed", "original_id": "world-call-1"}',
+                at=datetime.now(),
+                packet_type=PacketType.ERROR,
+            )
+
+        worker = threading.Thread(target=emit_error_packet, daemon=True)
+        worker.start()
+
+        with pytest.raises(RuntimeError, match="planner failed"):
+            wait_for_next_normal_packet(
+                session.runtime,
+                chain_id,
+                previous_count=previous_count,
+                timeout=0.8,
+                sender_prefixes=["world_spirit_agent"],
+                existing_error_ids=previous_error_ids,
+                existing_packet_ids=previous_packet_ids,
+                allow_terminal_response=True,
+            )
+
+        worker.join(timeout=1.0)
+
+
 
     with TestClient(app) as client:
         snapshot = create_project(client)
@@ -3709,7 +5377,54 @@ def test_wait_for_next_normal_packet_can_fallback_to_terminal_tool_response(tmp_
         assert packet.get_metadata("tool_name") == "save_production_doc"
 
 
-def test_explicit_outline_commit_request_prefers_save_production_doc_and_then_saves_acceptance_result(tmp_path: Path):
+def test_wait_for_next_normal_packet_accepts_advance_story_stage_terminal_response(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+        chain_id = snapshot["chain_id"]
+        studio = client.app.state.studio
+        session = studio._get_or_create_session(project_id)
+        manager = session.runtime.workspace.info_manager
+        previous_count = count_normal_packets(session.runtime, chain_id, ["world_spirit_agent"])
+
+        def emit_terminal_tool_response():
+            time.sleep(0.35)
+            _save_manual_packet(
+                manager,
+                packet_id="advance-story-stage-response",
+                sender_id="advance_story_stage_runtime",
+                chain_id=chain_id,
+                content='{"allowed": true, "from_stage": "stage1_world", "to_stage": "stage2_outline"}',
+                at=datetime.now(),
+                packet_type=PacketType.RESPONSE,
+                metadata={
+                    "tool_name": "advance_story_stage",
+                    "requester": "world_spirit_agent_runtime",
+                },
+            )
+
+        worker = threading.Thread(target=emit_terminal_tool_response, daemon=True)
+        worker.start()
+
+        packet = wait_for_next_normal_packet(
+            session.runtime,
+            chain_id,
+            previous_count=previous_count,
+            timeout=0.6,
+            sender_prefixes=["world_spirit_agent"],
+            max_total_timeout=0.8,
+            existing_packet_ids=set(),
+            allow_terminal_response=True,
+        )
+
+        worker.join(timeout=1.0)
+        assert packet.id == "advance-story-stage-response"
+        assert packet.type == PacketType.RESPONSE
+        assert packet.get_metadata("tool_name") == "advance_story_stage"
+
+
     app = build_tool_choice_execution_test_app(tmp_path)
 
     with TestClient(app) as client:

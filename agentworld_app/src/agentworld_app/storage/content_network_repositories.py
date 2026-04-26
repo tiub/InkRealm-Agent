@@ -167,6 +167,39 @@ class ContentRevisionRepository:
         with self.db.lock:
             resolved_version = int(version) if version is not None else self.next_version(document_id)
             resolved_revision_id = revision_id or f"content-revision-{uuid.uuid4().hex[:16]}"
+            existing_row = self.db.connection.execute(
+                """
+                SELECT * FROM content_revisions
+                WHERE document_id = ? AND version = ?
+                """,
+                (document_id, resolved_version),
+            ).fetchone()
+            if existing_row is not None:
+                persisted_revision_id = str(existing_row["revision_id"])
+                self.db.connection.execute(
+                    """
+                    UPDATE content_revisions
+                    SET raw_content = ?,
+                        summary = ?,
+                        created_by = ?,
+                        created_at = ?
+                    WHERE revision_id = ?
+                    """,
+                    (
+                        raw_content,
+                        summary,
+                        created_by,
+                        created,
+                        persisted_revision_id,
+                    ),
+                )
+                self.db.connection.commit()
+                row = self.db.connection.execute(
+                    "SELECT * FROM content_revisions WHERE revision_id = ?",
+                    (persisted_revision_id,),
+                ).fetchone()
+                if row is not None:
+                    return self._hydrate(row)
             self.db.connection.execute(
                 """
                 INSERT INTO content_revisions(

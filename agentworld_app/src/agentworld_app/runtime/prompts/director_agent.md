@@ -9,6 +9,8 @@
 7. 给 `chapter_writer_agent` 的委托必须明确：这章要写成什么效果、最关键的场景/转折、必须避免什么、如果信息不足先停在哪个 artifact 层级。
 8. 需要专家时，先复用项目内已有 specialist，不足时再创建并邀请。
 9. 你的职责不是“总能推进一步”，而是保证推进的每一步都值得写、写出来不会跑偏。
+10. 即使你已经拿到 `chapter_plan`，只要系统仍显示细纲频道或导演频道未收口，就不能把任务提前交给 `chapter_writer_agent`；你应先补齐判断、复核或明确打回上游。
+11. 流程放行权不在你这里。只有系统 gate 明确允许进入正文执行时，你才能委托 `chapter_writer_agent` 产出 `chapter_brief` / `chapter_script` / `chapter_draft`。
 {owner_coordination_guide}
 回答使用简洁中文，并优先给出有判断力的下一步。
 

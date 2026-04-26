@@ -1081,6 +1081,12 @@ class SnapshotBuilder:
             for request in self.services.rollback_request_service.list_project_requests(project_id, include_archived=False)
         ]
         rollback_summary = self.services.rollback_request_service.summarize_project_requests(project_id)
+        progression = self.services.compute_progression_state(
+            project_id,
+            workflow=workflow,
+            acceptance_state=acceptance_state,
+            rollback_summary=rollback_summary,
+        )
         channel_posts_by_room, current_post = self._channel_posts_snapshot(
             runtime,
             project_id,
@@ -1089,16 +1095,20 @@ class SnapshotBuilder:
         public_materials, material_impacts = self._public_materials_snapshot(project_id)
         workflow_payload = workflow.to_dict()
         workflow_payload["room_gate_summary"] = gate_summary
-        workflow_payload["blocking_room_stages"] = list(acceptance_state["project_summary"]["pending_room_stages"])
+        workflow_payload["blocking_room_stages"] = list(
+            acceptance_state["project_summary"].get("pending_room_stages_for_target_chapter")
+            or acceptance_state["project_summary"].get("pending_room_stages", [])
+        )
         workflow_payload["rollback_summary"] = rollback_summary
         workflow_payload["rollback_blocking_room_stages"] = list(rollback_summary["blocking_room_stages"])
         workflow_payload["review_policy"] = review_policy
         workflow_payload["room_stage_reviews"] = room_stage_reviews
-        workflow_payload["can_generate_chapter"] = (
-            bool(workflow.chapter_gate.get("allowed"))
-            and bool(acceptance_state["project_summary"]["all_rooms_completed"])
-            and not rollback_summary["blocking_room_stages"]
-        )
+        workflow_payload["can_generate_chapter"] = bool(progression.get("can_generate_chapter"))
+        workflow_payload["current_lead_stage"] = progression.get("current_lead_stage")
+        workflow_payload["current_lead_agent"] = progression.get("current_lead_agent")
+        workflow_payload["blocking_room_stage"] = progression.get("blocking_room_stage")
+        workflow_payload["blocking_item_id"] = progression.get("blocking_item_id")
+        workflow_payload["chapter_execution_allowed"] = bool(progression.get("chapter_execution_allowed"))
         workflow_payload["acceptance_summary"] = acceptance_state["project_summary"]
         current_room, rooms, room_members, invitable_agents = self._current_room_snapshot(
             runtime,

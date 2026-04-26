@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+
 from typing import Any, Dict, Optional
 
 from agentflow import InfoPacket, PacketType, Processor
@@ -108,6 +109,43 @@ def _resolve_acceptance_item_id(packet: InfoPacket, args: Dict[str, Any]) -> str
     if not item_id:
         raise ValueError("No acceptance_item_id provided or attached to the current discussion.")
     return str(item_id)
+
+
+def _request_source(packet: InfoPacket) -> str:
+    source = packet.get_metadata("review_request_source") or packet.get_metadata("request_source")
+    if isinstance(source, str) and source.strip():
+        return source.strip()
+    sender_id = str(packet.sender_id)
+    if sender_id.startswith("acceptance_reviewer_agent"):
+        return "acceptance_reviewer_agent"
+    return sender_id or "unknown"
+
+
+def _acceptance_review_error_payload(
+    *,
+    packet: InfoPacket,
+    item_id: str,
+    error: str,
+    error_code: str,
+    error_stage: str = "review_acceptance_result_precheck",
+    room_stage: str | None = None,
+    latest_result_id: str | None = None,
+    action_hint: str = "save_acceptance_result_first",
+) -> dict[str, Any]:
+    return {
+        "error": error,
+        "message": error,
+        "error_code": error_code,
+        "error_stage": error_stage,
+        "tool_name": "review_acceptance_result",
+        "acceptance_item_id": item_id,
+        "room_stage": room_stage,
+        "latest_result_id": latest_result_id,
+        "chain_id": packet.chain_id,
+        "request_source": _request_source(packet),
+        "action_hint": action_hint,
+        "original_id": packet.id,
+    }
 
 
 def _require_fresh_acceptance_review(packet: InfoPacket) -> None:
@@ -748,6 +786,33 @@ class ReviewAcceptanceResultProcessor(Processor):
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
         item_id = _resolve_acceptance_item_id(packet, args)
+        item = self.services.acceptance_checklist_service.get_item(item_id)
+        if item is None:
+            raise ValueError(
+                _acceptance_review_error_payload(
+                    packet=packet,
+                    item_id=item_id,
+                    error=f"Unknown acceptance item: {item_id}",
+                    error_code="ACCEPTANCE_ITEM_NOT_FOUND",
+                    room_stage=None,
+                    latest_result_id=None,
+                    action_hint="check_acceptance_item_id",
+                )
+            )
+        latest_result_id = item.latest_result_id
+        latest_result = self.services.acceptance_checklist_service.results.get(latest_result_id) if latest_result_id else None
+        if not latest_result_id or latest_result is None:
+            raise ValueError(
+                _acceptance_review_error_payload(
+                    packet=packet,
+                    item_id=item_id,
+                    error=f"Acceptance item has no result to review: {item_id}",
+                    error_code="ACCEPTANCE_RESULT_MISSING",
+                    room_stage=item.room_stage,
+                    latest_result_id=latest_result_id,
+                    action_hint="save_acceptance_result_first",
+                )
+            )
         result = self.services.acceptance_checklist_service.review_result(
             item_id,
             review_score=int(args["review_score"]),

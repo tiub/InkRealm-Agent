@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+import ast
 import hashlib
 from datetime import datetime
 from pathlib import Path
@@ -8,13 +9,15 @@ import re
 import threading
 import time
 import uuid
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from agentflow import PacketType, get_chain_packets
 
 from ..app import (
     AgentWorldBackend,
+    _is_terminal_response_candidate,
     _is_visible_normal,
+    _is_visible_response,
     count_normal_packets,
     wait_for_next_normal_packet,
     wait_for_next_normal_reply,
@@ -22,7 +25,7 @@ from ..app import (
 from ..config import AppConfig
 from ..domain.review_policy import REVIEW_POLICY_METADATA_KEY, merge_review_policy, read_review_policy
 from ..domain.room_services import room_stage_rank
-from ..domain.workflow import WorkflowState, room_gate_summary, workflow_room_stage, workflow_stage_rank
+from ..domain.workflow import WorkflowState, workflow_room_stage, workflow_stage_rank
 from ..runtime.experience_packs import list_available_experience_packs
 from ..runtime.agents import resolve_agent_runtime_config
 from ..runtime.workspace_factory import NovelRuntime, build_runtime
@@ -768,13 +771,30 @@ class AgentWorldStudio:
         runtime: NovelRuntime,
         chain_id: str,
         previous_packet_ids: set[str],
+        sender_prefixes: list[str] | None = None,
     ):
         candidates = [
             packet
             for packet in get_chain_packets(runtime.workspace, chain_id)
             if packet.id not in previous_packet_ids
-            and _is_visible_normal(packet)
-            and str(packet.sender_id) not in {"user", "user_proxy_agent", "user_proxy"}
+            and (
+                (
+                    _is_visible_normal(packet)
+                    and str(packet.sender_id) not in {"user", "user_proxy_agent", "user_proxy"}
+                    and (
+                        sender_prefixes is None
+                        or any(str(packet.sender_id).startswith(prefix) for prefix in sender_prefixes)
+                    )
+                )
+                or (
+                    _is_visible_response(packet)
+                    and _is_terminal_response_candidate(packet)
+                    and (
+                        sender_prefixes is None
+                        or any(str(packet.get_metadata("requester") or "").startswith(prefix) for prefix in sender_prefixes)
+                    )
+                )
+            )
         ]
         if not candidates:
             return None
@@ -970,7 +990,26 @@ class AgentWorldStudio:
         latest_result = self.backend.services.acceptance_checklist_service.results.get(item.latest_result_id)
         if latest_result is None:
             return False
-        return latest_result.review_passed is None
+        return True
+
+    def _should_preflight_acceptance_review_refresh(
+        self,
+        *,
+        item_id: str | None,
+        room_stage: str,
+        target_processor: str,
+    ) -> bool:
+        if not item_id or target_processor == ACCEPTANCE_REVIEWER_AGENT_NAME:
+            return False
+        item = self.backend.services.acceptance_checklist_service.get_item(item_id)
+        if item is None or item.room_stage != room_stage or not item.latest_result_id:
+            return False
+        if item.status not in {"review_pending", "completed"}:
+            return False
+        latest_result = self.backend.services.acceptance_checklist_service.results.get(item.latest_result_id)
+        if latest_result is None:
+            return False
+        return latest_result.review_passed is not None
 
     def _should_auto_request_room_stage_review(
         self,
@@ -1137,6 +1176,84 @@ class AgentWorldStudio:
         )
         return str(review_packet.content), self._get_or_create_session(project_id)
 
+    def _should_preflight_action_review_refresh(
+        self,
+        *,
+        item_id: str | None,
+        room_stage: str,
+        target_processor: str,
+        preferred_tool_name: str,
+    ) -> bool:
+        if preferred_tool_name not in {"complete_acceptance_item", "advance_story_stage"}:
+            return False
+        return self._should_preflight_acceptance_review_refresh(
+            item_id=item_id,
+            room_stage=room_stage,
+            target_processor=target_processor,
+        )
+
+    def _preflight_action_review_refresh(
+        self,
+        *,
+        project_id: str,
+        chain_id: str,
+        room_stage: str,
+        target_processor: str,
+        acceptance_item_id: str | None,
+        post_id: str | None,
+        preferred_tool_name: str,
+        note: str,
+    ) -> tuple[ProjectSession, str, dict | None, str | None, dict[str, object]]:
+        session = self._get_or_create_session(project_id)
+        resolved_acceptance_item = self._resolve_acceptance_item(
+            project_id,
+            room_stage,
+            acceptance_item_id=acceptance_item_id,
+            post_id=post_id,
+            allow_room_default=acceptance_item_id is not None or post_id is not None,
+        )
+        resolved_acceptance_item_id = resolved_acceptance_item["item_id"] if resolved_acceptance_item is not None else None
+        if not self._should_preflight_action_review_refresh(
+            item_id=resolved_acceptance_item_id,
+            room_stage=room_stage,
+            target_processor=target_processor,
+            preferred_tool_name=preferred_tool_name,
+        ):
+            return session, chain_id, resolved_acceptance_item, resolved_acceptance_item_id, {}
+        assert resolved_acceptance_item_id is not None
+        self._request_acceptance_review_sync(
+            project_id=project_id,
+            item_id=resolved_acceptance_item_id,
+            room_stage=room_stage,
+            chain_id=chain_id,
+            post_id=post_id,
+            note=note,
+        )
+        session = self._get_or_create_session(project_id)
+        refreshed_chain_id = self._sync_rollover(project_id, room_stage, session.runtime, chain_id, post_id=post_id)
+        refreshed_acceptance_item = self._resolve_acceptance_item(
+            project_id,
+            room_stage,
+            acceptance_item_id=acceptance_item_id,
+            post_id=post_id,
+            allow_room_default=acceptance_item_id is not None or post_id is not None,
+        )
+        refreshed_acceptance_item_id = (
+            refreshed_acceptance_item["item_id"] if refreshed_acceptance_item is not None else None
+        )
+        refreshed_acceptance_request_metadata = {
+            **self._acceptance_request_metadata(refreshed_acceptance_item),
+            "acceptance_review_refreshed_for_request": True,
+            "acceptance_review_refreshed_item_id": refreshed_acceptance_item_id,
+        }
+        return (
+            session,
+            refreshed_chain_id,
+            refreshed_acceptance_item,
+            refreshed_acceptance_item_id,
+            refreshed_acceptance_request_metadata,
+        )
+
     def _send_message_sync(
         self,
         project_id: str,
@@ -1148,11 +1265,22 @@ class AgentWorldStudio:
         post_id: str | None = None,
         sender_id: str = "user",
         acceptance_item_id: str | None = None,
+        bypass_chapter_execution_gate: bool = False,
+        acceptance_request_metadata_override: dict[str, object] | None = None,
     ) -> dict:
         session = self._get_or_create_session(project_id)
         post = self._get_post(project_id, post_id)
         stage = self._resolve_room_stage(project_id, room_stage, post_id=post_id)
         active_chain_id = self._resolve_chain(project_id, stage, chain_id, post_id=post_id)
+        workflow = self._workflow(project_id)
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        rollback_summary = self.backend.services.rollback_request_service.summarize_project_requests(project_id)
+        progression = self.backend.services.compute_progression_state(
+            project_id,
+            workflow=workflow,
+            acceptance_state=acceptance_state,
+            rollback_summary=rollback_summary,
+        )
         explicit_target, cleaned_message, display_message = self._resolve_target_mention(
             project_id,
             stage,
@@ -1160,6 +1288,57 @@ class AgentWorldStudio:
             allow_project_agents=True,
         )
         target_processor = explicit_target or self._owner_for_stage(project_id, stage)
+        chapter_execution_targets = {"chapter_writer_agent"}
+        blocked_execution_target = (
+            not bypass_chapter_execution_gate
+            and target_processor in chapter_execution_targets
+            and not bool(progression.get("chapter_execution_allowed"))
+        )
+        if blocked_execution_target:
+            blocking_stage = str(progression.get("blocking_room_stage") or stage).strip() or stage
+            blocking_item_id = progression.get("blocking_item_id")
+            room = self.backend.services.room_service.get_room_by_stage(project_id, blocking_stage)
+            room_label = room.title if room is not None else blocking_stage
+            blocking_message = workflow.chapter_gate.get("blocking_message") or workflow.stage_gate.get("blocking_message")
+            current_item = None
+            if blocking_item_id:
+                current_item = next(
+                    (
+                        item
+                        for item in acceptance_state["items_by_room"].get(blocking_stage, [])
+                        if item.get("item_id") == blocking_item_id
+                    ),
+                    None,
+                )
+            item_title = str((current_item or {}).get("title") or "").strip()
+            reply = f"当前还不能进入正文执行，需先完成 {room_label} 的阶段收口。"
+            if blocking_message:
+                reply = f"当前还不能进入正文执行：{blocking_message}"
+            if item_title:
+                reply += f" 当前卡在「{item_title}」。"
+            snapshot = self._snapshot_builder.build_snapshot(
+                runtime=session.runtime,
+                project_id=project_id,
+                chain_id=active_chain_id,
+                current_room_stage=blocking_stage,
+                current_post_id=post_id,
+            )
+            diagnostics = {
+                "target_processor": target_processor,
+                "blocking_reason": workflow.chapter_gate.get("blocking_reason") or workflow.stage_gate.get("blocking_reason") or "acceptance_blocked",
+                "blocking_message": reply,
+                "snapshot_ms": 0,
+                "snapshot": self._build_snapshot_diagnostics(snapshot),
+            }
+            return {
+                "project_id": project_id,
+                "chain_id": active_chain_id,
+                "post_id": post_id,
+                "acceptance_item_id": acceptance_item_id,
+                "reply": reply,
+                "snapshot": snapshot,
+                "diagnostics": diagnostics,
+            }
         allow_room_default_acceptance = acceptance_item_id is not None or post_id is not None
         resolved_acceptance_item = self._resolve_acceptance_item(
             project_id,
@@ -1198,8 +1377,21 @@ class AgentWorldStudio:
             }
         acceptance_request_metadata = self._acceptance_request_metadata(resolved_acceptance_item)
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
+            assert resolved_acceptance_item_id is not None
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
         tool_execution_metadata = self._infer_tool_execution_metadata(display_message or message)
+        preferred_tool_name = str(tool_execution_metadata.get("preferred_tool_name") or "").strip()
+        session, active_chain_id, resolved_acceptance_item, resolved_acceptance_item_id, refreshed_acceptance_request_metadata = self._preflight_action_review_refresh(
+            project_id=project_id,
+            chain_id=active_chain_id,
+            room_stage=stage,
+            target_processor=target_processor,
+            acceptance_item_id=acceptance_item_id,
+            post_id=post_id,
+            preferred_tool_name=preferred_tool_name,
+            note="用户已给出新反馈，执行前先刷新当前验收复核",
+        )
+        acceptance_request_metadata = acceptance_request_metadata_override or refreshed_acceptance_request_metadata or self._acceptance_request_metadata(resolved_acceptance_item)
         request_message = self._build_internal_message(
             project_id,
             stage,
@@ -1252,7 +1444,11 @@ class AgentWorldStudio:
             if not self._is_empty_reply_error(exc):
                 raise
             session = self._get_or_create_session(project_id)
-            reply_packet = self._recover_visible_reply_packet(session.runtime, active_chain_id, previous_packet_ids)
+            reply_packet = self._recover_visible_reply_packet(
+                session.runtime,
+                active_chain_id,
+                previous_packet_ids,
+            )
             if reply_packet is None:
                 raise
         reply = str(reply_packet.content)
@@ -1269,6 +1465,7 @@ class AgentWorldStudio:
             item_id=resolved_acceptance_item_id,
             target_processor=target_processor,
         ):
+            assert resolved_acceptance_item_id is not None
             try:
                 _, session = self._request_acceptance_review_sync(
                     project_id=project_id,
@@ -1308,6 +1505,7 @@ class AgentWorldStudio:
             snapshot_stage,
             post_id=post_id,
         )
+        snapshot_started = time.perf_counter()
         snapshot = self._snapshot_builder.build_snapshot(
             runtime=session.runtime,
             project_id=project_id,
@@ -1315,6 +1513,14 @@ class AgentWorldStudio:
             current_room_stage=snapshot_stage,
             current_post_id=post_id,
         )
+        snapshot_ms = int((time.perf_counter() - snapshot_started) * 1000)
+        diagnostics = {
+            "target_processor": target_processor,
+            "blocking_reason": workflow.chapter_gate.get("blocking_reason") or workflow.stage_gate.get("blocking_reason"),
+            "blocking_message": workflow.chapter_gate.get("blocking_message") or workflow.stage_gate.get("blocking_message"),
+            "snapshot_ms": snapshot_ms,
+            "snapshot": self._build_snapshot_diagnostics(snapshot),
+        }
         return {
             "project_id": project_id,
             "chain_id": final_chain_id,
@@ -1322,10 +1528,112 @@ class AgentWorldStudio:
             "acceptance_item_id": resolved_acceptance_item_id,
             "reply": reply,
             "snapshot": snapshot,
+            "diagnostics": diagnostics,
         }
 
     def _normalize_instruction(self, instruction: str) -> str:
         return re.sub(r"\s+", " ", str(instruction or "").strip())
+
+    def _parse_error_payload(self, value: object) -> dict | None:
+        if isinstance(value, dict):
+            return value
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text or not (text.startswith("{") and text.endswith("}")):
+            return None
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        return None
+
+    def _extract_auto_run_error_diagnostics(self, exc: Exception) -> dict:
+        raw_message = str(exc)
+        payload = None
+        if getattr(exc, "args", None):
+            payload = self._parse_error_payload(exc.args[0])
+        if payload is None:
+            payload = self._parse_error_payload(raw_message)
+
+        parsed_error_message = ""
+        original_id = None
+        error_code = None
+        error_stage = None
+        tool_name = None
+        acceptance_item_id = None
+        room_stage = None
+        latest_result_id = None
+        request_source = None
+        action_hint = None
+        if payload is not None:
+            parsed_error_message = str(payload.get("error") or payload.get("message") or "").strip()
+            raw_original_id = payload.get("original_id")
+            if isinstance(raw_original_id, str) and raw_original_id.strip():
+                original_id = raw_original_id.strip()
+            for key in (
+                "error_code",
+                "error_stage",
+                "tool_name",
+                "acceptance_item_id",
+                "room_stage",
+                "latest_result_id",
+                "request_source",
+                "action_hint",
+            ):
+                value = payload.get(key)
+                if value is None:
+                    continue
+                if key == "error_code":
+                    error_code = str(value)
+                elif key == "error_stage":
+                    error_stage = str(value)
+                elif key == "tool_name":
+                    tool_name = str(value)
+                elif key == "acceptance_item_id":
+                    acceptance_item_id = str(value)
+                elif key == "room_stage":
+                    room_stage = str(value)
+                elif key == "latest_result_id":
+                    latest_result_id = str(value) if value else None
+                elif key == "request_source":
+                    request_source = str(value)
+                elif key == "action_hint":
+                    action_hint = str(value)
+
+        readable_error_message = parsed_error_message or raw_message
+        lowered_message = readable_error_message.lower()
+
+        if self._is_empty_reply_error(exc):
+            error_category = "empty_reply"
+            last_blocking_reason = "empty_reply"
+        elif isinstance(exc, TimeoutError) or "timed out" in lowered_message or "timeout" in lowered_message:
+            error_category = "timeout"
+            last_blocking_reason = "request_timed_out"
+        elif payload is not None:
+            error_category = "processor_error"
+            last_blocking_reason = "processor_error_packet"
+        else:
+            error_category = "runtime_error"
+            last_blocking_reason = "unhandled_exception"
+
+        return {
+            "error_category": error_category,
+            "last_blocking_reason": last_blocking_reason,
+            "last_blocking_message": readable_error_message,
+            "original_id": original_id,
+            "error_message": readable_error_message,
+            "error_code": error_code,
+            "error_stage": error_stage,
+            "tool_name": tool_name,
+            "acceptance_item_id": acceptance_item_id,
+            "room_stage": room_stage,
+            "latest_result_id": latest_result_id,
+            "request_source": request_source,
+            "action_hint": action_hint,
+        }
 
     def _build_auto_run_metrics(self, *, started_at: Optional[str] = None) -> dict:
         return {
@@ -1336,8 +1644,74 @@ class AgentWorldStudio:
             "steps_deduped": 0,
             "proxy_ms_total": 0,
             "send_ms_total": 0,
+            "snapshot_ms_total": 0,
+            "last_snapshot_ms": 0,
             "error_step_id": None,
+            "error_category": None,
+            "last_blocking_reason": None,
+            "last_blocking_message": None,
+            "last_blocking_room_stage": None,
+            "original_id": None,
+            "error_code": None,
+            "error_stage": None,
+            "tool_name": None,
+            "acceptance_item_id": None,
+            "room_stage": None,
+            "latest_result_id": None,
+            "request_source": None,
+            "action_hint": None,
+            "last_snapshot_diagnostics": {},
+            "target_chapter_number_initial": None,
+            "target_chapter_number_final": None,
+            "chapter_advances": 0,
         }
+
+    def _copy_auto_run_metrics(self, metrics: Any = None) -> dict:
+        baseline = self._build_auto_run_metrics(
+            started_at=metrics.get("started_at") if isinstance(metrics, dict) else None,
+        )
+        if isinstance(metrics, dict):
+            baseline.update(metrics)
+        return baseline
+
+    def _apply_target_chapter_progress(self, metrics: dict, target_chapter_number: object) -> None:
+        if target_chapter_number is None:
+            return
+        try:
+            target_value = int(str(target_chapter_number))
+        except (TypeError, ValueError):
+            return
+        if metrics.get("target_chapter_number_initial") is None:
+            metrics["target_chapter_number_initial"] = target_value
+        previous_final = metrics.get("target_chapter_number_final")
+        if previous_final is not None:
+            try:
+                previous_final_value = int(previous_final)
+            except (TypeError, ValueError):
+                previous_final_value = target_value
+        else:
+            previous_final_value = target_value
+        if previous_final_value is not None and target_value > previous_final_value:
+            metrics["chapter_advances"] = int(metrics.get("chapter_advances") or 0) + (target_value - previous_final_value)
+        metrics["target_chapter_number_final"] = target_value
+
+    def _apply_send_diagnostics_to_metrics(self, metrics: dict, result: dict) -> None:
+        raw_diagnostics = result.get("diagnostics")
+        diagnostics = raw_diagnostics if isinstance(raw_diagnostics, dict) else {}
+        snapshot_ms = diagnostics.get("snapshot_ms", 0)
+        try:
+            snapshot_ms_value = int(snapshot_ms)
+        except (TypeError, ValueError):
+            snapshot_ms_value = 0
+        metrics["snapshot_ms_total"] += snapshot_ms_value
+        metrics["last_snapshot_ms"] = snapshot_ms_value
+        metrics["last_blocking_reason"] = diagnostics.get("blocking_reason")
+        metrics["last_blocking_message"] = diagnostics.get("blocking_message")
+        snapshot_details = diagnostics.get("snapshot")
+        metrics["last_snapshot_diagnostics"] = dict(snapshot_details) if isinstance(snapshot_details, dict) else {}
+        if isinstance(snapshot_details, dict):
+            metrics["last_blocking_room_stage"] = snapshot_details.get("blocking_room_stage")
+            self._apply_target_chapter_progress(metrics, snapshot_details.get("target_chapter_number"))
 
     def _auto_run_payload(
         self,
@@ -1347,13 +1721,28 @@ class AgentWorldStudio:
         timeout: float,
         pause_requested: bool,
         metrics: Optional[dict] = None,
+        diagnostics: Optional[dict] = None,
     ) -> dict:
+        merged_metrics = dict(metrics or self._build_auto_run_metrics())
+        merged_diagnostics = dict(diagnostics or {})
         return {
             "max_steps": max_steps,
             "stop_stage": stop_stage,
             "timeout": timeout,
             "pause_requested": pause_requested,
-            "metrics": dict(metrics or self._build_auto_run_metrics()),
+            "metrics": merged_metrics,
+            "error_category": merged_diagnostics.get("error_category") or merged_metrics.get("error_category"),
+            "last_blocking_reason": merged_diagnostics.get("last_blocking_reason") or merged_metrics.get("last_blocking_reason"),
+            "last_blocking_message": merged_diagnostics.get("last_blocking_message") or merged_metrics.get("last_blocking_message"),
+            "original_id": merged_diagnostics.get("original_id") or merged_metrics.get("original_id"),
+            "error_code": merged_diagnostics.get("error_code") or merged_metrics.get("error_code"),
+            "error_stage": merged_diagnostics.get("error_stage") or merged_metrics.get("error_stage"),
+            "tool_name": merged_diagnostics.get("tool_name") or merged_metrics.get("tool_name"),
+            "acceptance_item_id": merged_diagnostics.get("acceptance_item_id") or merged_metrics.get("acceptance_item_id"),
+            "room_stage": merged_diagnostics.get("room_stage") or merged_metrics.get("room_stage"),
+            "latest_result_id": merged_diagnostics.get("latest_result_id") or merged_metrics.get("latest_result_id"),
+            "request_source": merged_diagnostics.get("request_source") or merged_metrics.get("request_source"),
+            "action_hint": merged_diagnostics.get("action_hint") or merged_metrics.get("action_hint"),
         }
 
     def _make_auto_run_step_id(
@@ -1405,6 +1794,7 @@ class AgentWorldStudio:
         pause_requested: bool,
         steps: Optional[list[dict]] = None,
         metrics: Optional[dict] = None,
+        diagnostics: Optional[dict] = None,
         result: Optional[dict] = None,
         error: Optional[str] = None,
     ) -> dict:
@@ -1412,19 +1802,55 @@ class AgentWorldStudio:
         existing_steps = current.steps if current is not None else []
         merged_steps, deduped = self._merge_auto_run_steps(existing_steps, steps or [])
         current_payload = current.payload if current is not None else {}
-        existing_metrics = current_payload.get("metrics") if isinstance(current_payload.get("metrics"), dict) else {}
-        merged_metrics = self._build_auto_run_metrics(started_at=existing_metrics.get("started_at"))
-        merged_metrics.update(existing_metrics)
+        existing_metrics = self._copy_auto_run_metrics(current_payload.get("metrics"))
+        merged_metrics = self._copy_auto_run_metrics(existing_metrics)
         if metrics:
             merged_metrics.update(metrics)
         merged_metrics["steps_total"] = len(merged_steps)
         merged_metrics["steps_deduped"] = int(existing_metrics.get("steps_deduped", 0)) + deduped
+
+        merged_diagnostics = {
+            "error_category": current_payload.get("error_category"),
+            "last_blocking_reason": current_payload.get("last_blocking_reason"),
+            "last_blocking_message": current_payload.get("last_blocking_message"),
+            "original_id": current_payload.get("original_id"),
+            "error_code": current_payload.get("error_code"),
+            "error_stage": current_payload.get("error_stage"),
+            "tool_name": current_payload.get("tool_name"),
+            "acceptance_item_id": current_payload.get("acceptance_item_id"),
+            "room_stage": current_payload.get("room_stage"),
+            "latest_result_id": current_payload.get("latest_result_id"),
+            "request_source": current_payload.get("request_source"),
+            "action_hint": current_payload.get("action_hint"),
+        }
+        if diagnostics:
+            for key in (
+                "error_category",
+                "last_blocking_reason",
+                "last_blocking_message",
+                "original_id",
+                "error_code",
+                "error_stage",
+                "tool_name",
+                "acceptance_item_id",
+                "room_stage",
+                "latest_result_id",
+                "request_source",
+                "action_hint",
+            ):
+                value = diagnostics.get(key)
+                if value is not None:
+                    merged_diagnostics[key] = value
+                    if key in merged_metrics:
+                        merged_metrics[key] = value
+
         payload = self._auto_run_payload(
             max_steps=max_steps,
             stop_stage=stop_stage,
             timeout=timeout,
             pause_requested=pause_requested,
             metrics=merged_metrics,
+            diagnostics=merged_diagnostics,
         )
         persisted = self.backend.services.background_job_service.upsert(
             job_id=job_id,
@@ -1439,48 +1865,26 @@ class AgentWorldStudio:
         )
         return persisted.to_dict()
 
-    def _build_autopilot_instruction(self, workflow: WorkflowState) -> tuple[str, str]:
-        if workflow.stage == "empty":
-            return "stage1_world", "请先建立世界设定，并给我几个核心设定提案。"
-        if workflow.stage == "awaiting_canon_confirmation":
-            return "stage1_world", "我确认这些设定，并继续生成故事大纲。"
-        if workflow.stage == "ready_for_outline":
-            return "stage1_world", "请基于已确认设定继续生成故事大纲。"
-        if workflow.stage == "ready_for_detail_outline":
-            return "stage2_outline", "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
-        if workflow.stage == "ready_for_director_review":
-            return "stage3_director", "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
-        return "stage3_director", "@director 继续生成下一章。"
+    def _safe_background_job_get(self, job_id: str):
+        try:
+            return self.backend.services.background_job_service.get(job_id)
+        except Exception:
+            return None
 
-    def _extract_user_proxy_request(self, reply: str, fallback_instruction: str) -> str:
-        cleaned = str(reply or "").strip()
-        if not cleaned:
-            return fallback_instruction
+    def _safe_upsert_auto_run_job(self, **kwargs) -> dict | None:
+        try:
+            return self._upsert_auto_run_job(**kwargs)
+        except Exception:
+            return None
 
-        lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
-        if not lines:
-            return fallback_instruction
-
-        prefixes = [
-            "[User Request]",
-            "User Request:",
-            "用户请求：",
-            "用户请求:",
-            "请求：",
-            "请求:",
-        ]
-        for line in lines:
-            for prefix in prefixes:
-                if line.startswith(prefix):
-                    request = line[len(prefix) :].strip()
-                    if request:
-                        return request
-
-        for line in lines:
-            if line.startswith("[User Intent]") or line.startswith("用户意图"):
-                continue
-            return line[:240]
-        return fallback_instruction
+    def _safe_current_workflow_diagnostics(self, project_id: str) -> dict:
+        try:
+            return self._current_workflow_diagnostics(project_id)
+        except Exception:
+            return {
+                "blocking_reason": None,
+                "blocking_message": None,
+            }
 
     def _build_user_proxy_prompt(
         self,
@@ -1495,6 +1899,7 @@ class AgentWorldStudio:
         consistency = summary.get("consistency", {})
         project = self.backend.get_project(project_id)
         acceptance_item = self._resolve_acceptance_item(project_id, room_stage)
+        target_chapter_number = self._resolve_target_chapter_number(project_id, workflow)
         acceptance_block = ""
         if acceptance_item is not None:
             acceptance_block = (
@@ -1511,6 +1916,7 @@ class AgentWorldStudio:
             f"workflow_stage={workflow.stage}\n"
             f"workflow_recommended_action={workflow.recommended_action}\n"
             f"room_stage={room_stage}\n"
+            f"target_chapter_number={target_chapter_number}\n"
             f"canon_approved={canon.get('approved', 0)}\n"
             f"canon_proposed={canon.get('proposed', 0)}\n"
             f"open_foreshadows={consistency.get('open_foreshadows', 0)}\n"
@@ -1520,7 +1926,45 @@ class AgentWorldStudio:
             "输出规则：仅输出最终请求，1-2句，包含至少一个明确约束。"
         )
 
-    def _build_autopilot_instruction(self, workflow: WorkflowState) -> tuple[str, str]:
+    def _resolve_target_chapter_number(self, project_id: str, workflow: WorkflowState) -> int:
+        acceptance_summary = self.backend.services.build_acceptance_snapshot(project_id)["project_summary"]
+        candidates = [
+            acceptance_summary.get("target_chapter_number"),
+            workflow.chapter_gate.get("target_chapter_number"),
+            workflow.next_chapter_number,
+        ]
+        for candidate in candidates:
+            try:
+                value = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return 1
+
+    def _chapter_planning_instruction(self, target_chapter_number: int) -> str:
+        return (
+            f"@director 请读取当前已确认设定、正式大纲、第 {target_chapter_number} 章的 chapter plan、director notes 与既有章节进展，"
+            f"在严格遵守这些前置阶段结果的基础上继续生成第 {target_chapter_number} 章。"
+        )
+
+    def _chapter_plan_instruction(self, target_chapter_number: int) -> str:
+        return (
+            f"@outline 请基于当前大纲与已确认设定，直接生成第 {target_chapter_number} 章的 chapter plan，"
+            "不要重复读取历史 artifact。"
+        )
+
+    def _director_notes_instruction(self, target_chapter_number: int) -> str:
+        return (
+            f"@director 请先生成第 {target_chapter_number} 章的 director notes，"
+            "并决定是否需要邀请专家。"
+        )
+
+    def _continue_next_chapter_instruction(self, target_chapter_number: int) -> str:
+        return f"@director 请继续生成第 {target_chapter_number} 章。"
+
+    def _build_autopilot_instruction(self, project_id: str, workflow: WorkflowState) -> tuple[str, str]:
+        target_chapter_number = self._resolve_target_chapter_number(project_id, workflow)
         if workflow.stage == "empty":
             return "stage1_world", "请先建立世界设定，并给我几个核心设定提案。"
         if workflow.stage == "awaiting_canon_confirmation":
@@ -1529,38 +1973,50 @@ class AgentWorldStudio:
         missing = set(workflow.chapter_gate.get("missing", []))
         if workflow.stage == "ready_for_outline" or "outline" in missing:
             return "stage1_world", "请基于当前已确认设定生成故事大纲。"
-        if workflow.stage == "ready_for_detail_outline" or "chapter_plan" in missing:
-            return "stage2_outline", "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
-        if workflow.stage == "ready_for_director_review" or "director_notes" in missing:
-            return "stage3_director", "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
-        return "stage3_director", "@director 请继续生成下一章。"
+        if workflow.stage == "ready_for_detail_outline":
+            return "stage2_outline", (
+                f"@outline 请基于当前正式大纲与既有章节进展，补齐第 {target_chapter_number} 章继续创作所需的信息，"
+                "并让细纲频道当前清单收口。"
+            )
+        if workflow.stage == "ready_for_director_review":
+            return "stage3_director", (
+                f"@director 请基于当前剧情进展补齐第 {target_chapter_number} 章继续创作所需的导演 guidance，"
+                "并让当前频道清单收口。"
+            )
+        return "stage3_director", self._chapter_planning_instruction(target_chapter_number)
 
     def _build_autopilot_instruction_v2(self, project_id: str, workflow: WorkflowState) -> tuple[str, str]:
+        target_chapter_number = self._resolve_target_chapter_number(project_id, workflow)
         if workflow.stage == "empty":
             return "stage1_world", "请先建立世界设定，并给我几个核心设定提案。"
         if workflow.stage == "awaiting_canon_confirmation":
             return "stage1_world", "我确认这些设定，并继续生成故事大纲。"
 
-        summary = room_gate_summary(self._room_workflows(project_id))
-        if workflow.chapter_gate.get("allowed") and not summary["all_passed"]:
-            blocking_stage = summary["pending_stages"][0] if summary["pending_stages"] else "stage3_director"
-            if blocking_stage == "stage1_world":
-                return "stage1_world", "请先补齐并打磨当前大纲，让大纲频道的推进清单通过。"
-            if blocking_stage == "stage2_outline":
-                return "stage2_outline", "@outline 请先补齐并打磨下一章的 chapter plan，让细纲频道的推进清单通过。"
-            return "stage3_director", "@director 请先补齐并打磨下一章的 director notes，让章节频道的推进清单通过。"
+        acceptance_summary = self.backend.services.build_acceptance_snapshot(project_id)["project_summary"]
+        pending_target_stages = list(acceptance_summary.get("pending_room_stages_for_target_chapter") or [])
+        blocking_stage = pending_target_stages[0] if pending_target_stages else None
+        if blocking_stage == "stage1_world":
+            return "stage1_world", "请先补齐并打磨当前大纲，让大纲频道的推进清单通过。"
+        if blocking_stage == "stage2_outline":
+            return "stage2_outline", (
+                f"@outline 请先补齐第 {target_chapter_number} 章的章节计划，让细纲频道的推进清单通过。"
+            )
+        if blocking_stage == "stage3_director":
+            return "stage3_director", (
+                f"@director 请先补齐第 {target_chapter_number} 章的导演笔记与写作约束，让导演频道的推进清单通过。"
+            )
 
         missing = set(workflow.chapter_gate.get("missing", []))
         if workflow.stage == "ready_for_outline" or "outline" in missing:
             return "stage1_world", "请基于当前已确认设定生成故事大纲。"
         if workflow.stage == "ready_for_detail_outline" or "chapter_plan" in missing:
-            return "stage2_outline", "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
+            return "stage2_outline", self._chapter_plan_instruction(target_chapter_number)
         if workflow.stage == "ready_for_director_review" or "director_notes" in missing:
-            return "stage3_director", "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
-        return "stage3_director", "@director 请继续生成下一章。"
+            return "stage3_director", self._director_notes_instruction(target_chapter_number)
+        return "stage3_director", self._chapter_planning_instruction(target_chapter_number)
 
     def _build_autopilot_instruction_v3(self, project_id: str, workflow: WorkflowState) -> tuple[str, str | None, str]:
-        target_room_stage, fallback_instruction = self._build_autopilot_instruction(workflow)
+        target_room_stage, fallback_instruction = self._build_autopilot_instruction_v2(project_id, workflow)
         acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
         target_item_id = acceptance_state["summary_by_room"].get(target_room_stage, {}).get("current_item_id")
         if target_item_id:
@@ -1648,7 +2104,7 @@ class AgentWorldStudio:
             runtime,
             chain_id=active_chain_id,
             sender_id="autopilot_orchestrator",
-            content={"mode": "all", "request": planning_prompt},
+            content=planning_prompt,
             target_processor="user_proxy_agent",
             acceptance_item_id=acceptance_item_id,
         )
@@ -1689,6 +2145,16 @@ class AgentWorldStudio:
         session = self._get_or_create_session(project_id)
         target_rank = workflow_stage_rank(stop_stage)
         initial_workflow = self._workflow(project_id)
+        initial_acceptance_summary = self.backend.services.build_acceptance_snapshot(project_id)["project_summary"]
+        initial_target_chapter_number = initial_acceptance_summary.get("target_chapter_number") or initial_workflow.chapter_gate.get("target_chapter_number")
+        if initial_target_chapter_number is not None:
+            try:
+                normalized_initial_target = int(initial_target_chapter_number)
+            except (TypeError, ValueError):
+                normalized_initial_target = None
+            if normalized_initial_target is not None:
+                metrics["target_chapter_number_initial"] = normalized_initial_target
+                metrics["target_chapter_number_final"] = normalized_initial_target
         continue_from_existing_draft = (
             stop_stage == "draft_available"
             and initial_workflow.stage == "draft_available"
@@ -1706,13 +2172,65 @@ class AgentWorldStudio:
                     break
 
                 stage_before = workflow.stage
+                target_chapter_number_before = metrics.get("target_chapter_number_final")
+                planning_step_id = self._make_auto_run_step_id(
+                    job_id=job_id or "autorun-sync",
+                    step_index=step_index,
+                    room_stage=workflow_room_stage(workflow),
+                    stage_before=stage_before,
+                    instruction=f"planning::{stage_before}::{target_chapter_number_before}",
+                )
+                planning_step = {
+                    "step_id": planning_step_id,
+                    "room_stage": workflow_room_stage(workflow),
+                    "acceptance_item_id": None,
+                    "owner_agent": self._owner_for_stage(project_id, workflow_room_stage(workflow)),
+                    "instruction": "[auto-run] planning",
+                    "reply": "Preparing next instruction.",
+                    "workflow_stage": stage_before,
+                    "stage_before": stage_before,
+                    "stage_after": stage_before,
+                    "duration_ms": 0,
+                    "instruction_source": "planning",
+                    "target_chapter_number_before": target_chapter_number_before,
+                    "target_chapter_number_after": target_chapter_number_before,
+                    "chapter_gate_missing_before": list(workflow.chapter_gate.get("missing", [])),
+                    "chapter_gate_missing_after": list(workflow.chapter_gate.get("missing", [])),
+                    "chapter_gate_advisory_missing_before": list(workflow.chapter_gate.get("advisory_missing", [])),
+                    "chapter_gate_advisory_missing_after": list(workflow.chapter_gate.get("advisory_missing", [])),
+                    "acceptance_blocking_stage": None,
+                    "status": "planning",
+                }
+                steps, _ = self._merge_auto_run_steps(steps, [planning_step])
+                if progress_callback is not None:
+                    progress_callback(planning_step, self.get_snapshot(project_id), self._resolve_chain(project_id, workflow_room_stage(workflow)), dict(metrics))
+
                 room_stage, acceptance_item_id, instruction, instruction_source, proxy_ms = self._build_autopilot_instruction_with_proxy(
                     project_id=project_id,
                     runtime=session.runtime,
                     workflow=workflow,
                     timeout=timeout,
                 )
-                send_started = time.perf_counter()
+                active_chain_id = self._resolve_chain(project_id, room_stage)
+                acceptance_request_metadata_override: dict[str, object] | None = None
+                if self._should_preflight_acceptance_review_refresh(
+                    item_id=acceptance_item_id,
+                    room_stage=room_stage,
+                    target_processor=self._owner_for_stage(project_id, room_stage),
+                ):
+                    assert acceptance_item_id is not None
+                    self._request_acceptance_review_sync(
+                        project_id=project_id,
+                        item_id=acceptance_item_id,
+                        room_stage=room_stage,
+                        chain_id=active_chain_id,
+                        note="自动推进在继续前先刷新当前验收复核",
+                    )
+                    workflow = self._workflow(project_id)
+                    acceptance_request_metadata_override = {
+                        "acceptance_review_refreshed_for_request": True,
+                        "acceptance_review_refreshed_item_id": acceptance_item_id,
+                    }
                 step_id = self._make_auto_run_step_id(
                     job_id=job_id or "autorun-sync",
                     step_index=step_index,
@@ -1721,6 +2239,7 @@ class AgentWorldStudio:
                     instruction=instruction,
                 )
                 last_step_id = step_id
+                send_started = time.perf_counter()
                 result = self._send_message_sync(
                     project_id,
                     instruction,
@@ -1728,9 +2247,14 @@ class AgentWorldStudio:
                     timeout=timeout,
                     sender_id="user_proxy_agent",
                     acceptance_item_id=acceptance_item_id,
+                    acceptance_request_metadata_override=acceptance_request_metadata_override,
                 )
+                self._apply_send_diagnostics_to_metrics(metrics, result)
+                project_acceptance_summary = result["snapshot"].get("project_acceptance_summary") or {}
+                self._apply_target_chapter_progress(metrics, project_acceptance_summary.get("target_chapter_number"))
                 send_ms = int((time.perf_counter() - send_started) * 1000)
                 stage_after = result["snapshot"]["workflow"]["stage"]
+                target_chapter_number_after = project_acceptance_summary.get("target_chapter_number")
                 step = {
                     "step_id": step_id,
                     "room_stage": room_stage,
@@ -1743,8 +2267,24 @@ class AgentWorldStudio:
                     "stage_after": stage_after,
                     "duration_ms": proxy_ms + send_ms,
                     "instruction_source": instruction_source,
+                    "target_chapter_number_before": target_chapter_number_before,
+                    "target_chapter_number_after": target_chapter_number_after,
+                    "chapter_gate_missing_before": list(workflow.chapter_gate.get("missing", [])),
+                    "chapter_gate_missing_after": list(result["snapshot"]["workflow"].get("chapter_gate", {}).get("missing", [])),
+                    "chapter_gate_advisory_missing_before": list(workflow.chapter_gate.get("advisory_missing", [])),
+                    "chapter_gate_advisory_missing_after": list(result["snapshot"]["workflow"].get("chapter_gate", {}).get("advisory_missing", [])),
+                    "acceptance_blocking_stage": (project_acceptance_summary.get("pending_room_stages_for_target_chapter") or [None])[0],
+                    "status": "completed",
                 }
-                steps, _ = self._merge_auto_run_steps(steps, [step])
+                steps, _ = self._merge_auto_run_steps(steps, [planning_step | {
+                    "reply": instruction,
+                    "room_stage": room_stage,
+                    "acceptance_item_id": acceptance_item_id,
+                    "owner_agent": self._owner_for_stage(project_id, room_stage),
+                    "instruction_source": instruction_source,
+                    "duration_ms": proxy_ms,
+                    "status": "planned",
+                }, step])
                 metrics["proxy_ms_total"] += proxy_ms
                 metrics["send_ms_total"] += send_ms
                 metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
@@ -1762,15 +2302,139 @@ class AgentWorldStudio:
                     metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
                     return {"steps": steps, "snapshot": result["snapshot"], "metrics": metrics}
         except Exception as exc:
+            if last_step_id is None:
+                workflow = self._workflow(project_id)
+                failure_step_id = self._make_auto_run_step_id(
+                    job_id=job_id or "autorun-sync",
+                    step_index=len(steps),
+                    room_stage=workflow_room_stage(workflow),
+                    stage_before=workflow.stage,
+                    instruction=f"failure::{workflow.stage}",
+                )
+                steps, _ = self._merge_auto_run_steps(steps, [{
+                    "step_id": failure_step_id,
+                    "room_stage": workflow_room_stage(workflow),
+                    "acceptance_item_id": None,
+                    "owner_agent": self._owner_for_stage(project_id, workflow_room_stage(workflow)),
+                    "instruction": "[auto-run] failure",
+                    "reply": str(exc),
+                    "workflow_stage": workflow.stage,
+                    "stage_before": workflow.stage,
+                    "stage_after": workflow.stage,
+                    "duration_ms": 0,
+                    "instruction_source": "failure",
+                    "target_chapter_number_before": metrics.get("target_chapter_number_final"),
+                    "target_chapter_number_after": metrics.get("target_chapter_number_final"),
+                    "chapter_gate_missing_before": list(workflow.chapter_gate.get("missing", [])),
+                    "chapter_gate_missing_after": list(workflow.chapter_gate.get("missing", [])),
+                    "chapter_gate_advisory_missing_before": list(workflow.chapter_gate.get("advisory_missing", [])),
+                    "chapter_gate_advisory_missing_after": list(workflow.chapter_gate.get("advisory_missing", [])),
+                    "acceptance_blocking_stage": None,
+                    "status": "failed",
+                }])
+                last_step_id = failure_step_id
             metrics["error_step_id"] = last_step_id
             metrics["ended_at"] = datetime.now().isoformat()
             metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
             setattr(exc, "_auto_run_error_step_id", last_step_id)
+            setattr(exc, "_auto_run_partial_steps", steps)
             raise
 
         metrics["ended_at"] = datetime.now().isoformat()
         metrics["total_duration_ms"] = metrics["proxy_ms_total"] + metrics["send_ms_total"]
         return {"steps": steps, "snapshot": self.get_snapshot(project_id), "metrics": metrics}
+
+    def _build_snapshot_diagnostics(self, snapshot: dict | None) -> dict:
+        if not isinstance(snapshot, dict):
+            return {
+                "conversation_items": 0,
+                "activity_items": 0,
+                "stream_preview_items": 0,
+                "content_documents": 0,
+                "content_blocks": 0,
+                "content_relations": 0,
+                "blocking_room_stage": None,
+                "current_lead_stage": None,
+                "current_lead_agent": None,
+                "target_chapter_number": None,
+            }
+        project_acceptance_summary = snapshot.get("project_acceptance_summary") or {}
+        workflow = snapshot.get("workflow") or {}
+        chapter_gate = workflow.get("chapter_gate") or {}
+        pending_target_stages = list(project_acceptance_summary.get("pending_room_stages_for_target_chapter") or [])
+        return {
+            "conversation_items": len(snapshot.get("conversation", [])),
+            "activity_items": len(snapshot.get("activity", [])),
+            "stream_preview_items": len(snapshot.get("stream_preview", [])),
+            "content_documents": len(snapshot.get("content_documents", [])),
+            "content_blocks": len(snapshot.get("content_blocks", [])),
+            "content_relations": len(snapshot.get("content_relations", [])),
+            "blocking_room_stage": workflow.get("blocking_room_stage") or (pending_target_stages[0] if pending_target_stages else None),
+            "current_lead_stage": workflow.get("current_lead_stage"),
+            "current_lead_agent": workflow.get("current_lead_agent"),
+            "target_chapter_number": project_acceptance_summary.get("target_chapter_number") or chapter_gate.get("target_chapter_number"),
+        }
+
+    def _classify_job_error(self, error: str | None) -> str | None:
+        normalized = str(error or "").strip().lower()
+        if not normalized:
+            return None
+        if "空回复" in str(error or "") or "empty reply" in normalized:
+            return "empty_reply"
+        if "stale" in normalized:
+            return "stale"
+        if "timeout" in normalized or "timed out" in normalized:
+            return "timeout"
+        if "rollback" in normalized:
+            return "rollback_blocked"
+        if "gate" in normalized or "前置" in normalized or "验收" in normalized:
+            return "gate_blocked"
+        return "runtime_error"
+
+    def _current_workflow_diagnostics(self, project_id: str) -> dict:
+        workflow = self._workflow(project_id)
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        rollback_summary = self.backend.services.rollback_request_service.summarize_project_requests(project_id)
+        progression = self.backend.services.compute_progression_state(
+            project_id,
+            workflow=workflow,
+            acceptance_state=acceptance_state,
+            rollback_summary=rollback_summary,
+        )
+        return {
+            "blocking_reason": workflow.chapter_gate.get("blocking_reason") or workflow.stage_gate.get("blocking_reason"),
+            "blocking_message": workflow.chapter_gate.get("blocking_message") or workflow.stage_gate.get("blocking_message"),
+            "blocking_room_stage": progression.get("blocking_room_stage"),
+            "current_lead_stage": progression.get("current_lead_stage"),
+            "current_lead_agent": progression.get("current_lead_agent"),
+            "target_chapter_number": progression.get("target_chapter_number"),
+        }
+
+    def _chat_job_payload(
+        self,
+        *,
+        message: str,
+        timeout: float,
+        room_stage: str | None,
+        post_id: str | None,
+        acceptance_item_id: str | None = None,
+        diagnostics: Optional[dict] = None,
+    ) -> dict:
+        base_diagnostics = dict(diagnostics or {})
+        return {
+            "message": message,
+            "timeout": timeout,
+            "room_stage": room_stage,
+            "post_id": post_id,
+            "acceptance_item_id": acceptance_item_id,
+            "diagnostics": base_diagnostics,
+            "error_code": base_diagnostics.get("error_code"),
+            "error_stage": base_diagnostics.get("error_stage"),
+            "tool_name": base_diagnostics.get("tool_name"),
+            "latest_result_id": base_diagnostics.get("latest_result_id"),
+            "request_source": base_diagnostics.get("request_source"),
+            "action_hint": base_diagnostics.get("action_hint"),
+        }
 
     def _mark_stale_job_if_needed(
         self,
@@ -1813,20 +2477,23 @@ class AgentWorldStudio:
         return persisted.to_dict()
 
     def _heartbeat_background_job(self, job_id: str) -> None:
-        current = self.backend.services.background_job_service.get(job_id)
+        current = self._safe_background_job_get(job_id)
         if current is None or current.status != "running":
             return
-        self.backend.services.background_job_service.upsert(
-            job_id=current.job_id,
-            project_id=current.project_id,
-            kind=current.kind,
-            chain_id=current.chain_id,
-            status=current.status,
-            payload=current.payload,
-            result=current.result,
-            steps=current.steps,
-            error=current.error,
-        )
+        try:
+            self.backend.services.background_job_service.upsert(
+                job_id=current.job_id,
+                project_id=current.project_id,
+                kind=current.kind,
+                chain_id=current.chain_id,
+                status=current.status,
+                payload=current.payload,
+                result=current.result,
+                steps=current.steps,
+                error=current.error,
+            )
+        except Exception:
+            return
 
     def list_projects(self) -> list[dict]:
         return [project.to_dict() for project in self.backend.list_projects()]
@@ -2096,11 +2763,11 @@ class AgentWorldStudio:
         elif workflow.stage == "ready_for_outline":
             recommendations.append("当前最优先是生成正式大纲。")
         elif workflow.stage == "ready_for_detail_outline":
-            recommendations.append("当前最优先是生成目标章节的 chapter plan。")
+            recommendations.append("当前最优先是补齐下一章继续创作所需的细纲频道收口项。")
         elif workflow.stage == "ready_for_director_review":
-            recommendations.append("当前最优先是产出 director notes。")
+            recommendations.append("当前最优先是补齐下一章继续创作所需的导演 guidance。")
         elif workflow.stage == "ready_for_chapter":
-            recommendations.append("当前可以交给章节写手生成 brief 和 draft。")
+            recommendations.append("当前可以读取最新进展，内部规划下一章并直接生成草稿。")
         else:
             recommendations.append("当前已有章节草稿，可以继续推进下一章或安排修订。")
         return {
@@ -2119,46 +2786,27 @@ class AgentWorldStudio:
         timeout: float = 120.0,
     ) -> dict:
         workflow = self._workflow(project_id)
-        if workflow.stage == "ready_for_detail_outline":
-            target_stage = room_stage or "stage2_outline"
-            message = "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
-        elif workflow.stage == "ready_for_director_review":
-            target_stage = room_stage or "stage3_director"
-            message = "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
-        elif workflow.stage == "ready_for_chapter":
-            target_stage = room_stage or "stage3_director"
-            message = "@director 请继续生成下一章。"
-        else:
-            target_stage = room_stage or workflow_room_stage(workflow)
-            message = "@director 继续生成下一章。"
-        return self._send_message_sync(
-            project_id=project_id,
-            message=message,
-            chain_id=chain_id,
-            timeout=timeout,
-            room_stage=target_stage,
-        )
+        target_chapter_number = self._resolve_target_chapter_number(project_id, workflow)
 
-    def generate_next_chapter(
-        self,
-        project_id: str,
-        chain_id: str | None = None,
-        room_stage: str | None = None,
-        timeout: float = 120.0,
-    ) -> dict:
-        workflow = self._workflow(project_id)
         def _compat_room_gate_summary(project_summary: dict | None = None) -> dict | None:
             if project_summary is not None:
                 room_order = list(project_summary.get("room_order") or [])
-                pending_stages = list(project_summary.get("pending_room_stages") or [])
+                pending_stages = list(
+                    project_summary.get("pending_room_stages_for_target_chapter")
+                    or project_summary.get("pending_room_stages")
+                    or []
+                )
+                passed_stages = [stage for stage in room_order if stage not in pending_stages]
                 return {
                     "total": int(project_summary.get("total_rooms") or len(room_order)),
-                    "completed": int(project_summary.get("completed_rooms") or 0),
-                    "all_passed": bool(project_summary.get("all_rooms_completed")),
-                    "passed_stages": [stage for stage in room_order if stage not in pending_stages],
+                    "completed": len(passed_stages),
+                    "all_passed": bool(project_summary.get("all_rooms_ready_for_target_chapter")),
+                    "passed_stages": passed_stages,
                     "pending_stages": pending_stages,
                 }
-            return getattr(workflow, "room_gate_summary", None)
+            acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+            return _compat_room_gate_summary(acceptance_state["project_summary"])
+
         missing = set(workflow.chapter_gate.get("missing", []))
         if "outline" in missing:
             target_stage = room_stage or "stage1_world"
@@ -2171,32 +2819,44 @@ class AgentWorldStudio:
                 "room_gate_summary": _compat_room_gate_summary(),
                 "snapshot": snapshot,
             }
-        if "chapter_plan" in missing:
-            target_stage = room_stage or "stage2_outline"
-            message = "@outline 请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。"
-        elif "director_notes" in missing:
-            target_stage = room_stage or "stage3_director"
-            message = "@director 请先生成下一章的 director notes，并决定是否需要邀请专家。"
-        else:
-            target_stage = room_stage or "stage3_director"
-            message = "@director 请继续生成下一章。"
-        if not missing:
-            acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
-            summary = acceptance_state["project_summary"]
-            if not summary["all_rooms_completed"]:
-                target_stage = summary["pending_room_stages"][0] if summary["pending_room_stages"] else (room_stage or "stage3_director")
-                snapshot = self.get_snapshot(project_id, chain_id=chain_id, room_stage=target_stage)
-                room = self.backend.services.room_service.get_room_by_stage(project_id, target_stage)
-                room_label = room.title if room is not None else target_stage
-                return {
-                    "project_id": project_id,
-                    "chain_id": snapshot["chain_id"],
-                    "reply": f"下一章前置未通过：{room_label} 的推进清单尚未通过，请先补齐该频道要求。",
-                    "chapter_gate": workflow.chapter_gate,
-                    "room_gate_summary": _compat_room_gate_summary(summary),
-                    "project_acceptance_summary": summary,
-                    "snapshot": snapshot,
-                }
+
+        acceptance_state = self.backend.services.build_acceptance_snapshot(project_id)
+        summary = acceptance_state["project_summary"]
+        if not summary.get("all_rooms_ready_for_target_chapter"):
+            pending_target_stages = list(summary.get("pending_room_stages_for_target_chapter") or [])
+            target_stage = pending_target_stages[0] if pending_target_stages else (room_stage or "stage3_director")
+            snapshot = self.get_snapshot(project_id, chain_id=chain_id, room_stage=target_stage)
+            room = self.backend.services.room_service.get_room_by_stage(project_id, target_stage)
+            room_label = room.title if room is not None else target_stage
+            blocking_message = workflow.chapter_gate.get("blocking_message")
+            room_summary = acceptance_state["summary_by_room"].get(target_stage, {})
+            current_item_id = room_summary.get("current_item_id")
+            current_item = next(
+                (
+                    item
+                    for item in acceptance_state["items_by_room"].get(target_stage, [])
+                    if item.get("item_id") == current_item_id
+                ),
+                None,
+            )
+            item_title = str((current_item or {}).get("title") or "").strip()
+            reply = f"下一章前置未通过：{room_label} 的推进清单尚未通过，请先补齐该频道要求。"
+            if blocking_message:
+                reply = f"下一章前置未通过：{blocking_message}"
+            if item_title:
+                reply += f" 当前卡在「{item_title}」。"
+            return {
+                "project_id": project_id,
+                "chain_id": snapshot["chain_id"],
+                "reply": reply,
+                "chapter_gate": workflow.chapter_gate,
+                "room_gate_summary": _compat_room_gate_summary(summary),
+                "project_acceptance_summary": summary,
+                "snapshot": snapshot,
+            }
+
+        target_stage = room_stage or "stage3_director"
+        message = self._chapter_planning_instruction(target_chapter_number)
         result = self._send_message_sync(
             project_id=project_id,
             message=message,
@@ -2282,8 +2942,8 @@ class AgentWorldStudio:
             chain_id=chain_id,
             timeout=timeout,
             room_stage=target_stage,
+            bypass_chapter_execution_gate=True,
         )
-        result["chapter_id"] = chapter.chapter_id
         return result
 
     def cancel_canon_entry(self, project_id: str, canon_id: str) -> dict:
@@ -2303,7 +2963,9 @@ class AgentWorldStudio:
     ) -> dict:
         existing = self.backend.services.background_job_service.list_running_by_project(project_id, "auto_run")
         if existing:
-            return self.get_auto_run_job(existing[0].job_id)
+            existing_job = self.get_auto_run_job(existing[0].job_id)
+            if existing_job["status"] == "running":
+                return existing_job
 
         stage = self._resolve_room_stage(project_id)
         chain_id = self._resolve_chain(project_id, stage)
@@ -2332,7 +2994,7 @@ class AgentWorldStudio:
             heartbeat_thread.start()
 
             def should_stop() -> bool:
-                current = self.backend.services.background_job_service.get(job_id)
+                current = self._safe_background_job_get(job_id)
                 if current is None:
                     return True
                 if current.status != "running":
@@ -2340,10 +3002,11 @@ class AgentWorldStudio:
                 return bool(current.payload.get("pause_requested"))
 
             try:
-                def progress(step: dict, snapshot: dict, next_chain: str, metrics: dict) -> None:
-                    current = self.backend.services.background_job_service.get(job_id)
+                def progress(step: dict, _snapshot: dict, next_chain: str, metrics: dict) -> None:
+                    del _snapshot
+                    current = self._safe_background_job_get(job_id)
                     pause_requested = bool(current is not None and current.payload.get("pause_requested"))
-                    self._upsert_auto_run_job(
+                    self._safe_upsert_auto_run_job(
                         job_id=job_id,
                         project_id=project_id,
                         chain_id=next_chain,
@@ -2366,7 +3029,7 @@ class AgentWorldStudio:
                     should_stop=should_stop,
                 )
                 if result.get("stopped"):
-                    self._upsert_auto_run_job(
+                    self._safe_upsert_auto_run_job(
                         job_id=job_id,
                         project_id=project_id,
                         chain_id=result["snapshot"]["chain_id"],
@@ -2381,7 +3044,7 @@ class AgentWorldStudio:
                         error="Paused by user.",
                     )
                     return
-                self._upsert_auto_run_job(
+                self._safe_upsert_auto_run_job(
                     job_id=job_id,
                     project_id=project_id,
                     chain_id=result["snapshot"]["chain_id"],
@@ -2395,16 +3058,33 @@ class AgentWorldStudio:
                     metrics=result.get("metrics"),
                 )
             except Exception as exc:  # pragma: no cover - defensive background path
-                current = self.backend.services.background_job_service.get(job_id)
-                existing_metrics = (
-                    current.payload.get("metrics")
-                    if current is not None and isinstance(current.payload.get("metrics"), dict)
-                    else self._build_auto_run_metrics()
-                )
+                current = self._safe_background_job_get(job_id)
+                current_payload = current.payload if current is not None else {}
+                existing_metrics = self._copy_auto_run_metrics(current_payload.get("metrics"))
+                workflow_diagnostics = self._safe_current_workflow_diagnostics(project_id)
+                error_diagnostics = self._extract_auto_run_error_diagnostics(exc)
+                partial_steps = getattr(exc, "_auto_run_partial_steps", None)
+                if not isinstance(partial_steps, list):
+                    partial_steps = []
                 existing_metrics["error_step_id"] = getattr(exc, "_auto_run_error_step_id", existing_metrics.get("error_step_id"))
+                existing_metrics["error_category"] = error_diagnostics["error_category"]
+                existing_metrics["last_blocking_reason"] = workflow_diagnostics.get("blocking_reason") or error_diagnostics["last_blocking_reason"]
+                existing_metrics["last_blocking_message"] = workflow_diagnostics.get("blocking_message") or error_diagnostics["last_blocking_message"]
+                existing_metrics["original_id"] = error_diagnostics["original_id"]
+                for key in (
+                    "error_code",
+                    "error_stage",
+                    "tool_name",
+                    "acceptance_item_id",
+                    "room_stage",
+                    "latest_result_id",
+                    "request_source",
+                    "action_hint",
+                ):
+                    existing_metrics[key] = error_diagnostics.get(key)
                 existing_metrics["ended_at"] = datetime.now().isoformat()
                 existing_metrics["total_duration_ms"] = int(existing_metrics.get("proxy_ms_total", 0)) + int(existing_metrics.get("send_ms_total", 0))
-                self._upsert_auto_run_job(
+                self._safe_upsert_auto_run_job(
                     job_id=job_id,
                     project_id=project_id,
                     chain_id=current.chain_id if current is not None else chain_id,
@@ -2413,9 +3093,23 @@ class AgentWorldStudio:
                     stop_stage=stop_stage,
                     timeout=timeout,
                     pause_requested=False,
-                    steps=current.steps if current is not None else [],
+                    steps=partial_steps,
                     metrics=existing_metrics,
-                    error=str(exc),
+                    diagnostics={
+                        "error_category": error_diagnostics["error_category"],
+                        "last_blocking_reason": existing_metrics["last_blocking_reason"],
+                        "last_blocking_message": existing_metrics["last_blocking_message"],
+                        "original_id": error_diagnostics["original_id"],
+                        "error_code": error_diagnostics.get("error_code"),
+                        "error_stage": error_diagnostics.get("error_stage"),
+                        "tool_name": error_diagnostics.get("tool_name"),
+                        "acceptance_item_id": error_diagnostics.get("acceptance_item_id"),
+                        "room_stage": error_diagnostics.get("room_stage"),
+                        "latest_result_id": error_diagnostics.get("latest_result_id"),
+                        "request_source": error_diagnostics.get("request_source"),
+                        "action_hint": error_diagnostics.get("action_hint"),
+                    },
+                    error=error_diagnostics["error_message"],
                 )
             finally:
                 heartbeat_stop.set()
@@ -2427,7 +3121,17 @@ class AgentWorldStudio:
         job = self.backend.services.background_job_service.get(job_id)
         if job is None or job.kind != "auto_run":
             raise ValueError(f"Unknown auto_run job_id: {job_id}")
-        payload = self._mark_stale_job_if_needed(job.to_dict(), stale_after_seconds=max(120.0, float(job.payload.get("timeout", 120.0)) + 20.0))
+        try:
+            requested_timeout = float(job.payload.get("timeout", 120.0))
+        except (TypeError, ValueError):
+            requested_timeout = 120.0
+        idle_timeout_seconds = max(120.0, requested_timeout + 20.0)
+        total_timeout_seconds = max(idle_timeout_seconds + 120.0, (requested_timeout * 3.0) + 60.0)
+        payload = self._mark_stale_job_if_needed(
+            job.to_dict(),
+            stale_after_seconds=idle_timeout_seconds,
+            max_running_seconds=total_timeout_seconds,
+        )
         payload["snapshot"] = self.get_snapshot(payload["project_id"], chain_id=payload["chain_id"])
         return payload
 
@@ -3045,8 +3749,21 @@ class AgentWorldStudio:
             }
         acceptance_request_metadata = self._acceptance_request_metadata(resolved_acceptance_item)
         if resolved_acceptance_item is not None and resolved_acceptance_item["status"] in {"pending", "discussing"}:
+            assert resolved_acceptance_item_id is not None
             self.backend.services.acceptance_checklist_service.mark_discussing(resolved_acceptance_item_id)
         tool_execution_metadata = self._infer_tool_execution_metadata(display_message or source_message)
+        preferred_tool_name = str(tool_execution_metadata.get("preferred_tool_name") or "").strip()
+        session, regenerated_chain_id, resolved_acceptance_item, resolved_acceptance_item_id, refreshed_acceptance_request_metadata = self._preflight_action_review_refresh(
+            project_id=project_id,
+            chain_id=regenerated_chain_id,
+            room_stage=stage,
+            target_processor=target_processor,
+            acceptance_item_id=source_user_item.get("acceptance_item_id"),
+            post_id=post_id,
+            preferred_tool_name=preferred_tool_name,
+            note="用户已给出新反馈，重试前先刷新当前验收复核",
+        )
+        acceptance_request_metadata = refreshed_acceptance_request_metadata or self._acceptance_request_metadata(resolved_acceptance_item)
         request_message = self._build_internal_message(
             project_id,
             stage,
@@ -3100,7 +3817,11 @@ class AgentWorldStudio:
             if not self._is_empty_reply_error(exc):
                 raise
             session = self._get_or_create_session(project_id)
-            reply_packet = self._recover_visible_reply_packet(session.runtime, regenerated_chain_id, previous_packet_ids)
+            reply_packet = self._recover_visible_reply_packet(
+                session.runtime,
+                regenerated_chain_id,
+                previous_packet_ids,
+            )
             if reply_packet is None:
                 raise
         reply = str(reply_packet.content)
@@ -3117,6 +3838,7 @@ class AgentWorldStudio:
             item_id=resolved_acceptance_item_id,
             target_processor=target_processor,
         ):
+            assert resolved_acceptance_item_id is not None
             try:
                 _, session = self._request_acceptance_review_sync(
                     project_id=project_id,
@@ -3204,13 +3926,13 @@ class AgentWorldStudio:
             kind="chat",
             chain_id=resolved_chain_id,
             status="running",
-            payload={
-                "message": message,
-                "timeout": timeout,
-                "room_stage": room_stage,
-                "post_id": post_id,
-                "acceptance_item_id": acceptance_item_id,
-            },
+            payload=self._chat_job_payload(
+                message=message,
+                timeout=timeout,
+                room_stage=room_stage,
+                post_id=post_id,
+                acceptance_item_id=acceptance_item_id,
+            ),
             steps=[],
         )
 
@@ -3240,32 +3962,35 @@ class AgentWorldStudio:
                     kind="chat",
                     chain_id=result["chain_id"],
                     status="completed",
-                    payload={
-                        "message": message,
-                        "timeout": timeout,
-                        "room_stage": room_stage,
-                        "post_id": post_id,
-                        "acceptance_item_id": acceptance_item_id,
-                    },
+                    payload=self._chat_job_payload(
+                        message=message,
+                        timeout=timeout,
+                        room_stage=room_stage,
+                        post_id=post_id,
+                        acceptance_item_id=acceptance_item_id,
+                        diagnostics=result.get("diagnostics"),
+                    ),
                     result=result,
                     steps=[],
                 )
             except Exception as exc:  # pragma: no cover - defensive background path
+                diagnostics = self._extract_auto_run_error_diagnostics(exc)
                 self.backend.services.background_job_service.upsert(
                     job_id=job_id,
                     project_id=project_id,
                     kind="chat",
                     chain_id=resolved_chain_id,
                     status="failed",
-                    payload={
-                        "message": message,
-                        "timeout": timeout,
-                        "room_stage": room_stage,
-                        "post_id": post_id,
-                        "acceptance_item_id": acceptance_item_id,
-                    },
+                    payload=self._chat_job_payload(
+                        message=message,
+                        timeout=timeout,
+                        room_stage=room_stage,
+                        post_id=post_id,
+                        acceptance_item_id=acceptance_item_id,
+                        diagnostics=diagnostics,
+                    ),
                     steps=[],
-                    error=str(exc),
+                    error=diagnostics["error_message"],
                 )
             finally:
                 heartbeat_stop.set()
@@ -3338,6 +4063,7 @@ class AgentWorldStudio:
                     steps=[],
                 )
             except Exception as exc:  # pragma: no cover - defensive background path
+                diagnostics = self._extract_auto_run_error_diagnostics(exc)
                 self.backend.services.background_job_service.upsert(
                     job_id=job_id,
                     project_id=project_id,
@@ -3350,9 +4076,17 @@ class AgentWorldStudio:
                         "timeout": timeout,
                         "room_stage": room_stage,
                         "post_id": post_id,
+                        "diagnostics": diagnostics,
+                        "error_code": diagnostics.get("error_code"),
+                        "error_stage": diagnostics.get("error_stage"),
+                        "tool_name": diagnostics.get("tool_name"),
+                        "acceptance_item_id": diagnostics.get("acceptance_item_id"),
+                        "latest_result_id": diagnostics.get("latest_result_id"),
+                        "request_source": diagnostics.get("request_source"),
+                        "action_hint": diagnostics.get("action_hint"),
                     },
                     steps=[],
-                    error=str(exc),
+                    error=diagnostics["error_message"],
                 )
             finally:
                 heartbeat_stop.set()

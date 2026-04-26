@@ -3,7 +3,7 @@
 import "@/test/setup";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BrowserRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +17,7 @@ import {
   pauseAutoRunJob,
   reloadRuntime,
 } from "@/lib/api";
-import type { ChapterRecord, ChannelPost, ProjectSnapshot, Room } from "@/lib/types";
+import type { AutoRunJobResponse, ChapterRecord, ChannelPost, ProjectSnapshot, Room } from "@/lib/types";
 
 import WorkDetail from "./WorkDetail";
 
@@ -297,7 +297,7 @@ function createSnapshot(roomStage = "stage1_world", postId: string | null = null
       },
       can_confirm: true,
       can_generate_outline: true,
-      can_generate_chapter: true,
+      can_generate_chapter: false,
     },
     room_workflows: {},
     acceptance_items_by_room: {
@@ -369,6 +369,44 @@ function createSnapshot(roomStage = "stage1_world", postId: string | null = null
   };
 }
 
+function createAutoRunJobResponse(overrides: Partial<AutoRunJobResponse> = {}): AutoRunJobResponse {
+  return {
+    job_id: "job-1",
+    status: "completed",
+    project_id: "project-1",
+    kind: "auto_run",
+    chain_id: "chain-stage1_world",
+    error: null,
+    created_at: "2026-04-03T10:00:00Z",
+    updated_at: "2026-04-03T10:00:00Z",
+    payload: {
+      max_steps: 6,
+      stop_stage: "draft_available",
+      timeout: 120,
+      pause_requested: false,
+      metrics: {
+        started_at: "2026-04-03T10:00:00Z",
+        ended_at: "2026-04-03T10:00:00Z",
+        total_duration_ms: 0,
+        steps_total: 0,
+        steps_deduped: 0,
+        proxy_ms_total: 0,
+        send_ms_total: 0,
+        snapshot_ms_total: 0,
+        last_snapshot_ms: 0,
+        error_step_id: null,
+        error_category: null,
+        last_blocking_reason: null,
+        last_blocking_message: null,
+        last_snapshot_diagnostics: {},
+      },
+    },
+    steps: [],
+    snapshot: createSnapshot(),
+    ...overrides,
+  };
+}
+
 function setUrl(search: string) {
   window.history.replaceState({}, "", `/${search}`);
 }
@@ -393,6 +431,7 @@ function renderWorkDetail() {
 
 describe("WorkDetail URL view state", () => {
   beforeEach(() => {
+    vi.useRealTimers();
     vi.clearAllMocks();
     window.sessionStorage.clear();
     setUrl("?project=project-1");
@@ -421,49 +460,44 @@ describe("WorkDetail URL view state", () => {
       data_dir: ".agentworld-data",
     });
 
-    vi.mocked(createAutoRunJob).mockResolvedValue({
-      job_id: "job-1",
-      status: "completed",
-      project_id: "project-1",
-      chain_id: "chain-stage1_world",
-      started_at: "2026-04-03T10:00:00Z",
-      updated_at: "2026-04-03T10:00:00Z",
-      finished_at: "2026-04-03T10:00:00Z",
-      error: null,
-      payload: {
-        max_steps: 6,
-        stop_stage: "draft_available",
-        timeout: 120,
-      },
-      steps: [],
-      snapshot: createSnapshot(),
-    } as never);
-    vi.mocked(getAutoRunJob).mockResolvedValue({
-      job_id: "job-1",
-      status: "completed",
-      project_id: "project-1",
-      chain_id: "chain-stage1_world",
-      started_at: "2026-04-03T10:00:00Z",
-      updated_at: "2026-04-03T10:00:00Z",
-      finished_at: "2026-04-03T10:00:00Z",
-      error: null,
-      payload: {},
-      steps: [],
-      snapshot: createSnapshot(),
-    } as never);
-    vi.mocked(pauseAutoRunJob).mockResolvedValue({
-      job_id: "job-1",
-      status: "paused",
-      project_id: "project-1",
-      chain_id: "chain-stage1_world",
-      started_at: "2026-04-03T10:00:00Z",
-      updated_at: "2026-04-03T10:00:00Z",
-      finished_at: "2026-04-03T10:00:00Z",
-      error: null,
-      payload: {},
-      steps: [],
-      snapshot: createSnapshot(),
-    } as never);
+    vi.mocked(createAutoRunJob).mockResolvedValue(
+      createAutoRunJobResponse({
+        snapshot: createSnapshot(),
+      }) as never
+    );
+    vi.mocked(getAutoRunJob).mockResolvedValue(
+      createAutoRunJobResponse({
+        snapshot: createSnapshot(),
+      }) as never
+    );
+    vi.mocked(pauseAutoRunJob).mockResolvedValue(
+      createAutoRunJobResponse({
+        status: "paused",
+        payload: {
+          max_steps: 6,
+          stop_stage: "draft_available",
+          timeout: 120,
+          pause_requested: true,
+          metrics: {
+            started_at: "2026-04-03T10:00:00Z",
+            ended_at: null,
+            total_duration_ms: 0,
+            steps_total: 0,
+            steps_deduped: 0,
+            proxy_ms_total: 0,
+            send_ms_total: 0,
+            snapshot_ms_total: 0,
+            last_snapshot_ms: 0,
+            error_step_id: null,
+            error_category: null,
+            last_blocking_reason: null,
+            last_blocking_message: null,
+            last_snapshot_diagnostics: {},
+          },
+        },
+        snapshot: createSnapshot(),
+      }) as never
+    );
 
     vi.mocked(fetchProjectSnapshot).mockImplementation(async (_projectId, roomStage, postId) => {
       if (postId === "post-world") {
@@ -570,6 +604,100 @@ describe("WorkDetail URL view state", () => {
     await waitFor(() => {
       expect(window.location.search).toContain("chapter=chapter-2");
     });
+  });
+
+  it("shows auto-run blocking diagnostics in the header", async () => {
+    vi.mocked(createAutoRunJob).mockResolvedValueOnce(
+      createAutoRunJobResponse({
+        status: "running",
+        payload: {
+          max_steps: 6,
+          stop_stage: "draft_available",
+          timeout: 120,
+          pause_requested: false,
+          metrics: {
+            started_at: "2026-04-03T10:00:00Z",
+            ended_at: null,
+            total_duration_ms: 0,
+            steps_total: 0,
+            steps_deduped: 0,
+            proxy_ms_total: 0,
+            send_ms_total: 0,
+            snapshot_ms_total: 0,
+            last_snapshot_ms: 0,
+            error_step_id: null,
+            error_category: null,
+            last_blocking_reason: "stage_rules_incomplete",
+            last_blocking_message: "当前阶段产出还未满足规则检查，请先补齐缺失项。",
+            last_snapshot_diagnostics: { conversation_items: 1 },
+          },
+        },
+      }) as never
+    );
+
+    renderWorkDetail();
+    expect(await screen.findByTestId("channels-view")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "自动推进" }));
+
+    expect(await screen.findByText(/自动推进中 · 0 步 · 快轮询/)).toBeTruthy();
+    expect(screen.getByText(/阻塞原因 当前阶段产出还未满足规则检查/)).toBeTruthy();
+  });
+
+  it("renders persistent failure detail when auto-run starts in failed state", async () => {
+    vi.mocked(createAutoRunJob).mockResolvedValueOnce(
+      createAutoRunJobResponse({
+        status: "failed",
+        error: "Request timed out",
+      }) as never
+    );
+
+    renderWorkDetail();
+    expect(await screen.findByTestId("channels-view")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "自动推进" }));
+
+    expect(await screen.findByText("自动推进失败")).toBeTruthy();
+    expect(screen.getByText("失败详情 Request timed out")).toBeTruthy();
+  });
+
+  it("renders persistent failure detail from error category fallback", async () => {
+    vi.mocked(createAutoRunJob).mockResolvedValueOnce(
+      createAutoRunJobResponse({
+        status: "failed",
+        error: null,
+        payload: {
+          max_steps: 6,
+          stop_stage: "draft_available",
+          timeout: 120,
+          pause_requested: false,
+          metrics: {
+            started_at: "2026-04-03T10:00:00Z",
+            ended_at: "2026-04-03T10:02:00Z",
+            total_duration_ms: 120000,
+            steps_total: 0,
+            steps_deduped: 0,
+            proxy_ms_total: 0,
+            send_ms_total: 0,
+            snapshot_ms_total: 0,
+            last_snapshot_ms: 0,
+            error_step_id: null,
+            error_category: "request_timeout",
+            last_blocking_reason: null,
+            last_blocking_message: null,
+            last_snapshot_diagnostics: {},
+          },
+        },
+      }) as never
+    );
+
+    renderWorkDetail();
+    expect(await screen.findByTestId("channels-view")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "自动推进" }));
+
+    expect(await screen.findByText("自动推进失败")).toBeTruthy();
+    expect(screen.getByText("失败详情 request_timeout")).toBeTruthy();
   });
 
   it("restores the previous view state with browser back and forward", async () => {

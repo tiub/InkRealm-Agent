@@ -255,8 +255,8 @@ const FEED_EVENT_KEYWORDS = [
 
 const GATE_ACTION_LABELS: Record<string, string> = {
   outline: "生成大纲",
-  chapter_plan: "补齐章节计划",
-  director_notes: "补齐导演笔记",
+  chapter_plan: "生成章节计划",
+  director_notes: "生成导演笔记",
 };
 
 const THINKING_BLOCK_RE = /<think>([\s\S]*?)<\/think>|\[reasoning\]([\s\S]*?)\[\/reasoning\]/gi;
@@ -1473,7 +1473,7 @@ const ACCEPTANCE_STATUS_META: Record<
     cardClassName: "border-blue-200 bg-blue-50/60 hover:border-blue-300",
   },
   review_pending: {
-    label: "待复核",
+      label: "待复核",
     badgeClassName: "border-amber-300 bg-amber-50 text-amber-700",
     cardClassName: "border-amber-200 bg-amber-50/70 hover:border-amber-300",
   },
@@ -1777,7 +1777,7 @@ const stageSuggestions: Record<string, string[]> = {
     "把第一卷的细纲拆到章节级。",
   ],
   stage3_director: [
-    "请继续推进到下一章，并兼顾伏笔与角色状态。",
+    "请继续推进当前目标章节，并兼顾伏笔与角色状态。",
     "请把这一章的冲突再推高一些，但不要破坏设定可信度。",
     "请重写这一章，让主角的策略更聪明。",
   ],
@@ -1925,6 +1925,20 @@ function stringifyDetailValue(value: unknown): string {
   }
 }
 
+function getAcceptanceStatusLabel(item: AcceptanceItem): string {
+  if (item.status === "review_pending" && item.review_passed) {
+    return "复核通过";
+  }
+  return ACCEPTANCE_STATUS_META[item.status].label;
+}
+
+function getAcceptanceCardClassName(item: AcceptanceItem): string {
+  if (item.status === "review_pending" && item.review_passed) {
+    return ACCEPTANCE_STATUS_META.completed.cardClassName;
+  }
+  return ACCEPTANCE_STATUS_META[item.status].cardClassName;
+}
+
 function buildRoomRecommendedAction(
   roomStage: string,
   workflow: WorkflowState,
@@ -1935,6 +1949,9 @@ function buildRoomRecommendedAction(
 ): string {
   if (currentItem) {
     if (currentItem.status === "review_pending") {
+      if (currentItem.review_passed) {
+        return `「${currentItem.title}」已复核通过，等待进入下一项或推进阶段。`;
+      }
       return `当前先收口「${currentItem.title}」的复核结论，reviewer 通过后才能进入下一项。`;
     }
     return `当前优先围绕「${currentItem.title}」推进讨论，先产出满足要求的阶段结果。`;
@@ -1951,13 +1968,13 @@ function buildRoomRecommendedAction(
       const nextStage = projectSummary.pending_room_stages.find((stage) => stage !== roomStage);
       if (nextStage) {
         const nextRoomLabel = rooms.find((room) => room.stage === nextStage)?.title ?? resolveRoomStageLabel(nextStage);
-        return `当前频道验收已完成，下一步优先推进 ${nextRoomLabel}。`;
+        return `当前频道验收已完成，下一步必须推进 ${nextRoomLabel}。`;
       }
     }
     if (workflow.can_generate_chapter) {
       return `全部频道验收已完成，可以生成第 ${workflow.chapter_gate.target_chapter_number} 章。`;
     }
-    return "当前频道验收已完成，可以继续补齐章节门禁，或新增需要补充的讨论项。";
+    return "当前频道验收已完成，但章节硬前置仍未全部满足，请继续补齐后续阶段。";
   }
 
   if (roomSummary.review_pending > 0) {
@@ -2338,6 +2355,8 @@ const ChannelDiscussion = ({
     () => ({
       ...incomingSnapshot.workflow,
       ...currentRoomWorkflow,
+      stage: incomingSnapshot.workflow.stage,
+      recommended_action: incomingSnapshot.workflow.recommended_action,
       chapter_gate: {
         ...currentRoomWorkflow.chapter_gate,
         allowed: incomingSnapshot.workflow.can_generate_chapter,
@@ -5048,6 +5067,8 @@ const ChannelDiscussion = ({
     }
   }
 
+  const checklistTargetChapterNumber = snapshot.project_acceptance_summary?.target_chapter_number ?? snapshot.workflow.chapter_gate.target_chapter_number;
+
   async function handleGenerateNextChapter() {
     try {
       const nextSnapshot = await generateNextChapter(projectId);
@@ -5065,13 +5086,16 @@ const ChannelDiscussion = ({
     }
     if (action === "chapter_plan") {
       await handleSend(
-        "请基于当前大纲与已确认设定，直接生成下一章的 chapter plan，不要重复读取历史 artifact。",
+        `请基于当前最新大纲、已确认设定与已完成章节进展，显式产出第 ${checklistTargetChapterNumber} 章的 chapter plan，并补齐章节目标、核心冲突、推进结果与质量结论。`,
         activeComposerAcceptanceItemId
       );
       return;
     }
     if (action === "director_notes") {
-      await handleSend("请先生成下一章的 director notes，并说明还缺哪些信息。", activeComposerAcceptanceItemId);
+      await handleSend(
+        `请基于当前最新状态，为第 ${checklistTargetChapterNumber} 章显式产出 director notes，并补齐叙事视角、节奏重点、写作约束与质量结论。`,
+        activeComposerAcceptanceItemId
+      );
       return;
     }
     await handleGenerateNextChapter();
@@ -5339,12 +5363,12 @@ const ChannelDiscussion = ({
               ) : null}
               {roomStage === "stage2_outline" && checklistActionKeys.includes("chapter_plan") ? (
                 <Button variant="outline" onClick={() => handleChecklistAction("chapter_plan")}>
-                  补齐 chapter plan
+                  生成 chapter plan
                 </Button>
               ) : null}
               {roomStage === "stage3_director" && checklistActionKeys.includes("director_notes") ? (
                 <Button variant="outline" onClick={() => handleChecklistAction("director_notes")}>
-                  补齐 director notes
+                  生成 director notes
                 </Button>
               ) : null}
               {canTriggerNextChapter ? (
@@ -5534,11 +5558,6 @@ const ChannelDiscussion = ({
                   <Badge variant="outline" className="hidden sm:inline-flex">
                     {checklistStatusText}
                   </Badge>
-                  {snapshot.workflow.chapter_gate.fallback_used ? (
-                    <Badge variant="outline" className="hidden md:inline-flex">
-                      已用首章兼容回退
-                    </Badge>
-                  ) : null}
                   {checklistExpanded ? (
                     <ChevronUp className="size-4 text-muted-foreground" />
                   ) : (
@@ -5725,7 +5744,7 @@ const ChannelDiscussion = ({
                                 key={item.item_id}
                                 className={cn(
                                   "rounded-2xl border px-3 py-3",
-                                  ACCEPTANCE_STATUS_META[item.status].cardClassName
+getAcceptanceCardClassName(item)
                                 )}
                               >
                                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -5976,13 +5995,16 @@ const ChannelDiscussion = ({
 
                       {snapshot.workflow.chapter_gate.missing.length ? (
                         <div className="rounded-2xl border border-dashed border-border bg-white px-3 py-3">
-                          <div className="text-xs font-medium text-muted-foreground">章节生成仍缺少</div>
+                          <div className="text-xs font-medium text-muted-foreground">生成下一章前仍缺少</div>
                           <div className="mt-2 flex flex-wrap gap-2">
                             {snapshot.workflow.chapter_gate.missing.map((item) => (
                               <Badge key={item} variant="outline">
                                 {gateItemLabel(item)}
                               </Badge>
                             ))}
+                          </div>
+                          <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                            必须先补齐这些阶段前置，才能继续生成目标章节。
                           </div>
                         </div>
                       ) : null}

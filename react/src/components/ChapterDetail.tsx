@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import {
   BookOpenText,
   CalendarClock,
+  CircleAlert,
   Compass,
   GitBranch,
   LoaderCircle,
@@ -128,6 +129,11 @@ const ChapterDetail = ({
     }
   }, [detailTab, showNovelTab, showScriptTab]);
 
+  const showNextChapterAction = snapshot.workflow.can_generate_chapter;
+  const nextChapterBlockingMessage =
+    snapshot.workflow.chapter_gate.blocking_message ??
+    (showNextChapterAction ? null : "当前还有阶段前置未完成，暂时不能生成下一章。");
+
   return (
     <div className="grid h-full min-h-0 gap-5 xl:grid-cols-[248px_minmax(0,1fr)]">
       <aside className="panel-border min-h-0 overflow-hidden rounded-[28px] bg-white">
@@ -135,20 +141,28 @@ const ChapterDetail = ({
           <div>
             <div className="text-sm font-semibold">章节列表</div>
             <div className="mt-1 text-xs text-muted-foreground">左侧选章，右侧查看正文或状态</div>
+            {nextChapterBlockingMessage ? (
+              <div className="mt-2 flex items-start gap-2 text-xs text-amber-700">
+                <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+                <span>{nextChapterBlockingMessage}</span>
+              </div>
+            ) : null}
           </div>
-          <Button size="sm" onClick={() => chapterMutation.mutate()} disabled={chapterMutation.isPending}>
-            {chapterMutation.isPending ? (
-              <>
-                <LoaderCircle className="mr-2 size-4 animate-spin" />
-                生成中
-              </>
-            ) : (
-              <>
-                <Sparkles className="mr-2 size-4" />
-                下一章
-              </>
-            )}
-          </Button>
+          {showNextChapterAction ? (
+            <Button size="sm" onClick={() => chapterMutation.mutate()} disabled={chapterMutation.isPending}>
+              {chapterMutation.isPending ? (
+                <>
+                  <LoaderCircle className="mr-2 size-4 animate-spin" />
+                  生成中
+                </>
+              ) : (
+                <>
+                  <Sparkles className="mr-2 size-4" />
+                  下一章
+                </>
+              )}
+            </Button>
+          ) : null}
         </div>
         <div className="h-[calc(100%-4.5rem)] overflow-y-auto px-3 py-3">
           <div className="space-y-2.5">

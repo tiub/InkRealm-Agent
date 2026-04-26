@@ -823,6 +823,143 @@ describe("ChannelDiscussion rollback interactions", () => {
     expect(composer.value).toBe("");
   });
 
+  it("sends explicit target chapter number for chapter plan checklist actions", async () => {
+    const user = userEvent.setup();
+    const snapshot = createSnapshot({ currentRoomStage: "stage2_outline" });
+    snapshot.workflow.stage = "ready_for_detail_outline";
+    snapshot.workflow.stage_gate.missing_items = ["chapter_plan.required"];
+    snapshot.workflow.chapter_gate.target_chapter_number = 2;
+    snapshot.project_acceptance_summary = {
+      ...snapshot.project_acceptance_summary,
+      current_room_stage: "stage2_outline",
+      current_item_id: "acc-target",
+      target_chapter_number: 2,
+    };
+    snapshot.room_workflows.stage2_outline = {
+      ...snapshot.room_workflows.stage2_outline,
+      stage: "ready_for_detail_outline",
+      stage_gate: {
+        ...snapshot.room_workflows.stage2_outline.stage_gate,
+        missing_items: ["chapter_plan.required"],
+      },
+      chapter_gate: {
+        ...snapshot.room_workflows.stage2_outline.chapter_gate,
+        target_chapter_number: 2,
+      },
+    };
+
+    const nextSnapshot = createSnapshot({ currentRoomStage: "stage2_outline" });
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({
+        project_id: "project-1",
+        chain_id: "chain-stage2",
+        message: "",
+        status: "completed",
+        error: null,
+        created_at: "2026-04-02T10:00:00Z",
+        updated_at: "2026-04-02T10:01:00Z",
+        result: null,
+        snapshot: nextSnapshot,
+      } as never);
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "生成 chapter plan" }));
+
+    await waitFor(() => {
+      expect(streamChat).toHaveBeenCalledWith(
+        "project-1",
+        expect.objectContaining({
+          message:
+            "请基于当前最新大纲、已确认设定与已完成章节进展，显式产出第 2 章的 chapter plan，并补齐章节目标、核心冲突、推进结果与质量结论。",
+          chain_id: "chain-stage3",
+          room_stage: "stage2_outline",
+          acceptance_item_id: "acc-target",
+        }),
+        expect.any(Object)
+      );
+    });
+  });
+
+  it("sends explicit target chapter number for director notes checklist actions", async () => {
+    const user = userEvent.setup();
+    const snapshot = createSnapshot({ currentRoomStage: "stage3_director" });
+    snapshot.workflow.stage = "ready_for_director_review";
+    snapshot.workflow.stage_gate.missing_items = ["director_notes.required"];
+    snapshot.workflow.chapter_gate.target_chapter_number = 2;
+    snapshot.project_acceptance_summary = {
+      ...snapshot.project_acceptance_summary,
+      current_room_stage: "stage3_director",
+      current_item_id: "acc-source",
+      target_chapter_number: 2,
+    };
+    snapshot.room_workflows.stage3_director = {
+      ...snapshot.room_workflows.stage3_director,
+      stage: "ready_for_director_review",
+      stage_gate: {
+        ...snapshot.room_workflows.stage3_director.stage_gate,
+        missing_items: ["director_notes.required"],
+      },
+      chapter_gate: {
+        ...snapshot.room_workflows.stage3_director.chapter_gate,
+        target_chapter_number: 2,
+      },
+    };
+
+    const nextSnapshot = createSnapshot({ currentRoomStage: "stage3_director" });
+    vi.mocked(streamChat).mockImplementation(async (_projectId, _input, handlers) => {
+      handlers.onComplete?.({
+        project_id: "project-1",
+        chain_id: "chain-stage3",
+        message: "",
+        status: "completed",
+        error: null,
+        created_at: "2026-04-02T10:00:00Z",
+        updated_at: "2026-04-02T10:01:00Z",
+        result: null,
+        snapshot: nextSnapshot,
+      } as never);
+    });
+    vi.mocked(fetchProjectSnapshot).mockResolvedValue(nextSnapshot);
+
+    render(
+      <ChannelDiscussion
+        projectId="project-1"
+        snapshot={snapshot}
+        autoRunJob={null}
+        onSnapshotChange={vi.fn()}
+        onActivateRoom={vi.fn().mockResolvedValue(undefined)}
+        isRoomSwitching={false}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "生成 director notes" }));
+
+    await waitFor(() => {
+      expect(streamChat).toHaveBeenCalledWith(
+        "project-1",
+        expect.objectContaining({
+          message: "请基于当前最新状态，为第 2 章显式产出 director notes，并补齐叙事视角、节奏重点、写作约束与质量结论。",
+          chain_id: "chain-stage3",
+          room_stage: "stage3_director",
+          acceptance_item_id: "acc-source",
+        }),
+        expect.any(Object)
+      );
+    });
+  });
+
   it("binds the current acceptance item when sending from the room composer", async () => {
     const user = userEvent.setup();
     const nextSnapshot = createSnapshot();

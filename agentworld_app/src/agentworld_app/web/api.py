@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from contextlib import asynccontextmanager
@@ -70,6 +71,37 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     def studio(request: Request) -> AgentWorldStudio:
         return request.app.state.studio
+
+    def _parse_error_payload(value: object) -> dict | None:
+        if isinstance(value, dict):
+            return value
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text or not (text.startswith("{") and text.endswith("}")):
+            return None
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        return None
+
+    def _error_response(status_code: int, exc: Exception) -> JSONResponse:
+        payload = None
+        if getattr(exc, "args", None):
+            payload = _parse_error_payload(exc.args[0])
+        if payload is None:
+            payload = _parse_error_payload(str(exc))
+        if payload is None:
+            return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+        error_message = str(payload.get("error") or payload.get("message") or str(exc)).strip() or str(exc)
+        response_payload = dict(payload)
+        response_payload["detail"] = error_message
+        response_payload.setdefault("error", error_message)
+        response_payload.setdefault("message", error_message)
+        return JSONResponse(status_code=status_code, content=response_payload)
 
     def stream_chat_job(request: Request, initial_job: dict) -> StreamingResponse:
         def to_sse(event: str, data: dict) -> str:
@@ -497,13 +529,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/projects/{project_id}/acceptance-items/{item_id}/review-request")
+    @app.post("/api/projects/{project_id}/acceptance-items/{item_id}/review-request", response_model=None)
     async def request_acceptance_item_review(
         request: Request,
         project_id: str,
         item_id: str,
         payload: AcceptanceReviewRequest,
-    ) -> dict:
+    ) -> dict | JSONResponse:
         try:
             return studio(request).request_acceptance_review(
                 project_id=project_id,
@@ -513,17 +545,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
 
-    @app.post("/api/projects/{project_id}/rooms/{room_stage}/review-request")
+    @app.post("/api/projects/{project_id}/rooms/{room_stage}/review-request", response_model=None)
     async def request_room_stage_review(
         request: Request,
         project_id: str,
         room_stage: str,
         payload: RoomStageReviewRequest,
-    ) -> dict:
+    ) -> dict | JSONResponse:
         try:
             return studio(request).request_room_stage_review(
                 project_id=project_id,
@@ -533,9 +565,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
 
     @app.post("/api/projects/{project_id}/review-policy")
     async def update_project_review_policy(
@@ -679,30 +711,30 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/api/projects/{project_id}/next-chapter")
-    async def generate_next_chapter(request: Request, project_id: str) -> dict:
+    @app.post("/api/projects/{project_id}/next-chapter", response_model=None)
+    async def generate_next_chapter(request: Request, project_id: str) -> dict | JSONResponse:
         try:
             return studio(request).generate_next_chapter(project_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
 
-    @app.post("/api/projects/{project_id}/chapters/{chapter_id}/novelize")
-    async def novelize_chapter(request: Request, project_id: str, chapter_id: str) -> dict:
+    @app.post("/api/projects/{project_id}/chapters/{chapter_id}/novelize", response_model=None)
+    async def novelize_chapter(request: Request, project_id: str, chapter_id: str) -> dict | JSONResponse:
         try:
             return studio(request).novelize_chapter(project_id, chapter_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
 
-    @app.post("/api/projects/{project_id}/auto-run")
-    async def auto_run_project(request: Request, project_id: str, payload: AutoRunRequest) -> dict:
+    @app.post("/api/projects/{project_id}/auto-run", response_model=None)
+    async def auto_run_project(request: Request, project_id: str, payload: AutoRunRequest) -> dict | JSONResponse:
         try:
             return studio(request).auto_run_project(
                 project_id=project_id,
@@ -713,9 +745,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
 
     @app.post("/api/projects/{project_id}/auto-run-jobs")
     async def create_auto_run_job(request: Request, project_id: str, payload: AutoRunRequest) -> dict:
@@ -751,8 +783,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"trace": snapshot["trace"], "chain_id": snapshot["chain_id"]}
 
-    @app.post("/api/projects/{project_id}/chat")
-    async def chat(request: Request, project_id: str, payload: ChatRequest) -> dict:
+    @app.post("/api/projects/{project_id}/chat", response_model=None)
+    async def chat(request: Request, project_id: str, payload: ChatRequest) -> dict | JSONResponse:
         try:
             result = studio(request).send_message(
                 project_id=project_id,
@@ -766,9 +798,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
         return result
 
     @app.post("/api/projects/{project_id}/chat-history/truncate")
@@ -789,12 +821,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/projects/{project_id}/chat-regenerate")
+    @app.post("/api/projects/{project_id}/chat-regenerate", response_model=None)
     async def regenerate_chat_reply(
         request: Request,
         project_id: str,
         payload: RegenerateChatReplyRequest,
-    ) -> dict:
+    ) -> dict | JSONResponse:
         try:
             return studio(request).regenerate_chat_reply(
                 project_id=project_id,
@@ -807,9 +839,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TimeoutError as exc:
-            return JSONResponse(status_code=504, content={"detail": str(exc)})
+            return _error_response(504, exc)
         except RuntimeError as exc:
-            return JSONResponse(status_code=500, content={"detail": str(exc)})
+            return _error_response(500, exc)
 
     @app.post("/api/projects/{project_id}/chat-jobs")
     async def create_chat_job(request: Request, project_id: str, payload: ChatRequest) -> dict:
