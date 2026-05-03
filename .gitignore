@@ -3,7 +3,12 @@
 .env.*
 !.env.example
 
+# Claude Code local config
+.claude/
+
 # Runtime data and local workdirs
+tmp/
+.tmp-*/
 .agentworld-data/
 .autopilot-smoke/
 .pytest-local-tmp/
@@ -21,8 +26,10 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+*.egg-info/
 
 # Node / frontend local artifacts
+node_modules/
 react/node_modules/
 react/dist/
 react/dist-ssr/
