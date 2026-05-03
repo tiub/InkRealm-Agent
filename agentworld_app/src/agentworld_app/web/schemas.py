@@ -125,6 +125,10 @@ class ReorderRoomsRequest(BaseModel):
     room_ids: list[str] = Field(default_factory=list)
 
 
+class RejectAcceptanceItemRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=4000)
+
+
 class CreateRollbackRequest(BaseModel):
     source_room_stage: str = Field(min_length=1, max_length=120)
     target_room_stage: str = Field(min_length=1, max_length=120)

@@ -5,8 +5,9 @@
 - `list_skills`：只在你不确定有哪些可读资料、要为自己或别人选择资料入口、或准备创建/配置 agent 时再用；不是每轮都要先列一次。
 - `read_skill`：当你需要稳定的方法、阶段产出标准、补充检查表时优先使用。当前小说工作流里，拿不准阶段产出或推进顺序时，先读 `novel_channel_workflow`。
 - `review_story_state`：在阶段推进、正式交接给下游、或判断当前材料是否足够落地前优先调用。
-- `save_production_doc`：大纲、细纲、导演笔记、章节筹备、剧本稿、小说正文这类创作产物，优先写入统一内容网络，而不是继续停留在聊天里。
-- `save_artifact`：旧兼容入口。只有在明确需要走旧产物链路，或当前工具上下文还没有切到内容网络写入时再用；它不再是默认首选。
+- `save_production_doc`：写入内容网络，适合需要结构化 block 管理和多版本追踪的创作产物。
+- `save_artifact`：写入产物表与章节序列，适合需要被验收评审和章节进度追踪的产物。必须指定 `kind`（产物类型），可选值：`outline` / `chapter_plan` / `director_notes` / `chapter_brief` / `chapter_script` / `chapter_draft`。
+- 需要被章节 gate 放行依赖的产物必须用 `save_artifact` 保存；`save_production_doc` 与 `save_artifact` 互补而非替代。
 - `save_acceptance_result` / `review_acceptance_result` / `complete_acceptance_item`：宣告完成前，先把结果写入并走评审闭环，不要只在聊天里说“已经完成”。
 - 如果你要调用验收类工具，而当前工具参数里没有自动带出 `item_id`，优先从上下文里的 `acceptance_item_id` 或 `room_acceptance_current_item_id` 取当前验收项，再显式传入。
 - `ensure_specialist_agent` / `invite_agent_to_room`：信息不足、任务跨多个专业面、或你需要并行补位时再调用；调用前先说明为什么需要协作者。

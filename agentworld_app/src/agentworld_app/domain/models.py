@@ -497,6 +497,9 @@ class AcceptanceItem:
     sort_order: int = 0
     has_history: bool = False
     latest_result_id: Optional[str] = None
+    evaluation_result: Optional[dict] = None
+    last_revision_reason: Optional[str] = None
+    revision_history: list[str] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
 
@@ -516,6 +519,9 @@ class AcceptanceItem:
             "sort_order": self.sort_order,
             "has_history": self.has_history,
             "latest_result_id": self.latest_result_id,
+            "evaluation_result": dict(self.evaluation_result) if self.evaluation_result else None,
+            "last_revision_reason": self.last_revision_reason,
+            "revision_history": list(self.revision_history),
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
@@ -628,4 +634,90 @@ class BackgroundJob:
             "error": self.error,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
+class DiscussionSession:
+    session_id: str
+    project_id: str
+    room_stage: str
+    acceptance_item_id: str
+    host_agent: str
+    participants: list[str] = field(default_factory=list)
+    status: str = "inviting"  # inviting | in_progress | concluded | revising
+    topic: str = ""
+    conclusion_summary: Optional[str] = None
+    round_count: int = 0
+    revision_of: Optional[str] = None
+    created_at: datetime = field(default_factory=datetime.now)
+    concluded_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "project_id": self.project_id,
+            "room_stage": self.room_stage,
+            "acceptance_item_id": self.acceptance_item_id,
+            "host_agent": self.host_agent,
+            "participants": list(self.participants),
+            "status": self.status,
+            "topic": self.topic,
+            "conclusion_summary": self.conclusion_summary,
+            "round_count": self.round_count,
+            "revision_of": self.revision_of,
+            "created_at": self.created_at.isoformat(),
+            "concluded_at": self.concluded_at.isoformat() if self.concluded_at else None,
+        }
+
+
+@dataclass
+class DiscussionMessage:
+    message_id: str
+    discussion_session_id: str
+    project_id: str
+    agent_name: str
+    content: str
+    message_type: str  # host_question | specialist_reply | summary
+    packet_id: Optional[str] = None
+    created_at: datetime = field(default_factory=datetime.now)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "message_id": self.message_id,
+            "discussion_session_id": self.discussion_session_id,
+            "project_id": self.project_id,
+            "agent_name": self.agent_name,
+            "content": self.content,
+            "message_type": self.message_type,
+            "packet_id": self.packet_id,
+            "created_at": self.created_at.isoformat(),
+        }
+
+
+@dataclass
+class SourceProvenance:
+    id: str
+    project_id: str
+    artifact_id: str
+    section_path: str
+    discussion_session_id: str
+    agent_name: str
+    message_snippet: str
+    contribution_type: str  # direct_quote | summary | derived | independent
+    confidence: float = 0.5
+    created_at: datetime = field(default_factory=datetime.now)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "project_id": self.project_id,
+            "artifact_id": self.artifact_id,
+            "section_path": self.section_path,
+            "discussion_session_id": self.discussion_session_id,
+            "agent_name": self.agent_name,
+            "message_snippet": self.message_snippet,
+            "contribution_type": self.contribution_type,
+            "confidence": self.confidence,
+            "created_at": self.created_at.isoformat(),
         }

@@ -90,6 +90,14 @@ def _extract_arguments(packet: InfoPacket) -> Dict[str, Any]:
     return content
 
 
+def _validate_required(args: Dict[str, Any], field: str, valid_values: list[str] | None = None) -> None:
+    if field not in args or args[field] is None or (isinstance(args[field], str) and args[field].strip() == ""):
+        msg = f"Missing required field '{field}'."
+        if valid_values:
+            msg += f" Must be one of: {', '.join(valid_values)}."
+        raise ValueError(msg)
+
+
 def _schema(name: str, description: str, properties: Dict[str, Any], required: Optional[list] = None) -> Dict[str, Any]:
     parameters: Dict[str, Any] = {"type": "object", "properties": properties}
     if required:
@@ -389,7 +397,7 @@ class SaveArtifactProcessor(Processor):
             self.name,
             "Save a generated artifact such as an outline, chapter brief, or chapter draft.",
             {
-                "kind": {"type": "string", "description": "Artifact kind.", "enum": ARTIFACT_KIND_ENUM},
+                "kind": {"type": "string", "description": "Artifact kind (必填)。必须指定产物类型：outline=大纲, chapter_plan=章节计划, director_notes=导演笔记, chapter_brief=章节brief, chapter_script=剧本稿, chapter_draft=小说正文。", "enum": ARTIFACT_KIND_ENUM},
                 "title": {"type": "string", "description": "Artifact title."},
                 "content": {"type": "string", "description": "Artifact content."},
                 "chapter_number": {"type": "integer", "description": "Optional chapter number when saving chapter artifacts."},
@@ -404,8 +412,26 @@ class SaveArtifactProcessor(Processor):
             required=["kind", "title", "content"],
         )
 
+    def _infer_kind_from_room_stage(self, room_stage: str | None) -> str | None:
+        if not room_stage:
+            return None
+        mapping = {
+            "stage1_world": "outline",
+            "stage2_outline": "chapter_plan",
+            "stage3_director": "director_notes",
+        }
+        return mapping.get(room_stage)
+
     def core_process(self, packet: InfoPacket) -> InfoPacket:
-        args = _extract_arguments(packet)
+        args = dict(_extract_arguments(packet))
+        if not args.get("kind") or not str(args["kind"]).strip():
+            room_stage = str(args.get("room_stage") or "").strip() or str(packet.get_metadata("room_stage") or "").strip() or None
+            inferred = self._infer_kind_from_room_stage(room_stage)
+            if inferred is not None:
+                args["kind"] = inferred
+        _validate_required(args, "kind", ARTIFACT_KIND_ENUM)
+        _validate_required(args, "title")
+        _validate_required(args, "content")
         resolved_volume_number = 1 if args.get("volume_number") is None else int(args["volume_number"])
         artifact = self.services.artifact_service.save_artifact(
             project_id=self.project_id,
@@ -437,8 +463,22 @@ class SaveArtifactProcessor(Processor):
             volume_number=volume_number,
         )
         self.services.content_network_service.mark_project_dirty(self.project_id)
+
+        room_stage = str(args["room_stage"]) if args.get("room_stage") else None
+        provenance_entries = []
+        if room_stage:
+            try:
+                provenance_entries = self.services.provenance_service.auto_create_provenance(
+                    artifact_id=artifact.artifact_id,
+                    project_id=self.project_id,
+                    room_stage=room_stage,
+                )
+            except Exception:
+                provenance_entries = []
+
         payload = artifact.to_dict()
         payload["chapter"] = chapter_record.to_dict() if chapter_record else None
+        payload["provenance"] = [p.to_dict() for p in provenance_entries]
         return packet.create_child(
             sender_id=self.sender_id,
             content=payload,
@@ -471,6 +511,8 @@ class SaveEntityDocProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        _validate_required(args, "doc_type", ENTITY_DOC_TYPE_ENUM)
+        _validate_required(args, "title")
         payload = self.services.content_network_service.save_entity_doc(
             self.project_id,
             doc_type=str(args["doc_type"]),
@@ -516,6 +558,8 @@ class SaveStateSheetProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        _validate_required(args, "title")
+        _validate_required(args, "sheet_kind")
         payload = self.services.content_network_service.save_state_sheet(
             self.project_id,
             title=str(args["title"]),
@@ -557,6 +601,8 @@ class SaveProductionDocProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        _validate_required(args, "doc_type", PRODUCTION_DOC_TYPE_ENUM)
+        _validate_required(args, "title")
         payload = self.services.content_network_service.save_production_doc(
             self.project_id,
             doc_type=str(args["doc_type"]),
@@ -597,6 +643,8 @@ class PublishConsensusDocProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        _validate_required(args, "doc_type", CONSENSUS_DOC_TYPE_ENUM)
+        _validate_required(args, "title")
         payload = self.services.content_network_service.publish_consensus_doc(
             self.project_id,
             doc_type=str(args["doc_type"]),
@@ -739,6 +787,9 @@ class SaveAcceptanceResultProcessor(Processor):
 
     def core_process(self, packet: InfoPacket) -> InfoPacket:
         args = _extract_arguments(packet)
+        _validate_required(args, "result_type", RESULT_TYPE_ENUM)
+        _validate_required(args, "summary")
+        _validate_required(args, "content")
         item_id = _resolve_acceptance_item_id(packet, args)
         result = self.services.acceptance_checklist_service.save_result(
             item_id=item_id,
@@ -1375,6 +1426,28 @@ class AdvanceStoryStageProcessor(Processor):
             room_review_gaps = []
             _require_fresh_acceptance_review(packet)
 
+        # Auto-link: if agent didn't pass explicit quality score, derive from
+        # completed acceptance item reviews (same quality concept).
+        if quality_score <= 0 or not quality_reason:
+            try:
+                _items = self.services.acceptance_checklist_service.list_items_by_room(
+                    self.project_id, current_stage, include_archived=False
+                )
+                _completed = []
+                for _item in _items:
+                    if _item.status == "completed" and _item.latest_result_id:
+                        _result = self.services.acceptance_checklist_service.results.get(_item.latest_result_id)
+                        if _result and _result.review_passed and _result.review_score is not None:
+                            _completed.append((_result.review_score, _result.review_reason or ""))
+                if _completed:
+                    _latest_score, _latest_reason = _completed[-1]
+                    if quality_score <= 0:
+                        quality_score = _latest_score
+                    if not quality_reason:
+                        quality_reason = _latest_reason
+            except Exception:
+                pass
+
         rooms = {room.stage: room for room in self.services.room_service.list_rooms(self.project_id)}
         canon_entries = self.services.canon_service.query_entries(project_id=self.project_id, limit=200)
         approved_canon = len([entry for entry in canon_entries if entry.status == "approved"])
@@ -1789,5 +1862,203 @@ class OptimizeProjectAgentProcessor(Processor):
         return packet.create_child(
             sender_id=self.sender_id,
             content={"agent": profile.to_dict() if profile else None},
+            packet_type=PacketType.RESPONSE,
+        )
+
+
+class ConveneDiscussionProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "convene_discussion"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Create a hosted discussion session for the current acceptance item. "
+            "Invite relevant specialist agents to participate and give their perspectives.",
+            {
+                "acceptance_item_id": {"type": "string", "description": "The acceptance item to discuss."},
+                "topic": {"type": "string", "description": "Discussion topic and scope."},
+                "initial_context": {"type": "string", "description": "Known premises and constraints."},
+                "suggested_specialists": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Suggested specialist agent names to invite.",
+                },
+            },
+            required=["acceptance_item_id", "topic"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        item_id = _resolve_acceptance_item_id(packet, args)
+        room_stage = str(packet.get_metadata("room_stage") or self.services.acceptance_checklist_service.get_item(item_id).room_stage)
+
+        session = self.services.discussion_service.create_session(
+            project_id=self.project_id,
+            room_stage=room_stage,
+            acceptance_item_id=item_id,
+            host_agent=str(packet.sender_id),  # Use packet sender to identify the host
+            topic=str(args["topic"]),
+        )
+
+        suggested = list(args.get("suggested_specialists") or [])
+        for specialist_name in suggested:
+            self.services.discussion_service.invite_participant(session.session_id, str(specialist_name))
+
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content=session.to_dict(),
+            packet_type=PacketType.RESPONSE,
+        )
+
+
+class InviteSpecialistProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "invite_specialist"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Invite a specialist agent into the hosted discussion with a specific question. "
+            "The specialist will respond with their domain expertise.",
+            {
+                "discussion_session_id": {"type": "string", "description": "Active discussion session ID."},
+                "specialist_name": {"type": "string", "description": "Specialist agent name to invite."},
+                "question": {"type": "string", "description": "Specific question or task for the specialist."},
+                "context": {"type": "string", "description": "Relevant background information for the specialist."},
+            },
+            required=["discussion_session_id", "specialist_name", "question"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        session_id = str(args["discussion_session_id"])
+        specialist_name = str(args["specialist_name"])
+
+        self.services.discussion_service.invite_participant(session_id, specialist_name)
+
+        question_msg = self.services.discussion_service.record_message(
+            session_id=session_id,
+            agent_name=str(packet.sender_id),
+            content=str(args["question"]),
+            message_type="host_question",
+            packet_id=packet.id,
+        )
+
+        response = packet.create_child(
+            sender_id=self.sender_id,
+            content={
+                "discussion_session_id": session_id,
+                "specialist_name": specialist_name,
+                "question_recorded": question_msg.to_dict(),
+                "invite_note": f"Delegate to {specialist_name} to answer this question in the discussion.",
+            },
+            packet_type=PacketType.RESPONSE,
+        )
+        response.add_metadata("discussion_session_id", session_id)
+        response.add_metadata("discussion_invite_target", specialist_name)
+        return response
+
+
+class ConcludeDiscussionProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "conclude_discussion"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Conclude the active hosted discussion session and record the summary and conclusions.",
+            {
+                "discussion_session_id": {"type": "string", "description": "Discussion session to conclude."},
+                "summary": {"type": "string", "description": "Synthesis of conclusions reached."},
+                "unresolved_issues": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Any unresolved questions to track.",
+                },
+            },
+            required=["discussion_session_id", "summary"],
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        session_id = str(args["discussion_session_id"])
+
+        session = self.services.discussion_service.conclude_session(
+            session_id=session_id,
+            summary=str(args["summary"]),
+        )
+
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content=session.to_dict(),
+            packet_type=PacketType.RESPONSE,
+        )
+
+
+class QueryDiscussionProcessor(Processor):
+    def __init__(self, services: ServiceContainer, project_id: str, name: str = "query_discussion"):
+        super().__init__(name)
+        self.services = services
+        self.project_id = project_id
+
+    def get_schema(self) -> Dict[str, Any]:
+        return _schema(
+            self.name,
+            "Query discussion sessions and their messages for the current project. "
+            "Use this to recall past discussion outcomes, check session status, or review what was said.",
+            {
+                "discussion_session_id": {"type": "string", "description": "Optional specific session ID to query."},
+                "acceptance_item_id": {"type": "string", "description": "Optional acceptance item to find related discussions."},
+                "room_stage": {
+                    "type": "string",
+                    "description": "Optional room stage filter.",
+                    "enum": ROOM_STAGE_ENUM,
+                },
+            },
+        )
+
+    def core_process(self, packet: InfoPacket) -> InfoPacket:
+        args = _extract_arguments(packet)
+        session_id = args.get("discussion_session_id")
+        item_id = args.get("acceptance_item_id")
+        room_stage = args.get("room_stage")
+
+        sessions = []
+        messages: Dict[str, list[dict]] = {}
+
+        if session_id:
+            session = self.services.discussion_service.sessions.get(str(session_id))
+            if session:
+                sessions.append(session)
+                messages[session.session_id] = [
+                    msg.to_dict() for msg in self.services.discussion_service.list_messages(session.session_id)
+                ]
+        elif item_id:
+            sessions = self.services.discussion_service.get_by_acceptance_item(str(item_id))
+            for s in sessions:
+                messages[s.session_id] = [
+                    msg.to_dict() for msg in self.services.discussion_service.list_messages(s.session_id)
+                ]
+        elif room_stage:
+            active = self.services.discussion_service.get_active_session(self.project_id, str(room_stage))
+            if active:
+                sessions.append(active)
+                messages[active.session_id] = [
+                    msg.to_dict() for msg in self.services.discussion_service.list_messages(active.session_id)
+                ]
+
+        return packet.create_child(
+            sender_id=self.sender_id,
+            content={
+                "sessions": [s.to_dict() for s in sessions],
+                "messages_by_session": messages,
+            },
             packet_type=PacketType.RESPONSE,
         )

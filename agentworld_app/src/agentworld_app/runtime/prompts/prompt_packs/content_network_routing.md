@@ -11,8 +11,9 @@
 
 - `character_profile / faction_profile / geography_profile / rule_profile` 等长期资料，不要再优先写到旧 `canon`
 - 正文周边的约束、事件、角色状态、关系状态、承接预期，不要塞进正文 metadata；优先写成 `state_sheet` 的 block
-- `outline / chapter_plan / director_notes / chapter_brief / chapter_script / chapter_draft` 走 `save_production_doc`
-- 旧 `save_artifact / publish_canon / upsert_character_profile / publish_foreshadow` 仍可兼容使用，但不再是默认首选入口
+- `save_production_doc`：写入内容网络，适合需要结构化 block 管理、多版本追踪的创作产物
+- `save_artifact`：写入产物表与章节序列，适合需要被验收评审和章节进度追踪的结构化产物（`outline` / `chapter_plan` / `director_notes` / `chapter_brief` / `chapter_script` / `chapter_draft`）
+- 需要被章节 gate 放行依赖的产物必须用 `save_artifact` 保存；`save_production_doc` 与 `save_artifact` 互补而非替代
 
 最小判断顺序：
 

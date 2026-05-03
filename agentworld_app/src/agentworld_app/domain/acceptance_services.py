@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 from typing import Any, Optional
@@ -11,10 +12,11 @@ from .room_services import RoomService
 from .workflow import ARTIFACT_RULES, GATE_THRESHOLD, STAGE_REQUIREMENTS, WorkflowState
 from ..storage.repositories import AcceptanceItemRepository, AcceptanceItemResultRepository
 
-ACCEPTANCE_OPEN_STATUSES = {"pending", "discussing", "review_pending"}
+ACCEPTANCE_OPEN_STATUSES = {"pending", "discussing", "review_pending", "revision_needed"}
 ACCEPTANCE_PRIORITY = {
     "discussing": 0,
     "review_pending": 1,
+    "revision_needed": 1,
     "pending": 2,
     "completed": 3,
     "archived": 4,
@@ -235,7 +237,7 @@ class AcceptanceChecklistService:
                     "acceptance_criteria": self._criteria_payload(check),
                     "status": status,
                     "sort_order": index * 10,
-                    "has_history": existing.has_history if existing is not None else False,
+                    "has_history": (existing.has_history or existing.latest_result_id is not None) if existing is not None else False,
                 }
                 if existing is None:
                     self.items.create(
@@ -554,6 +556,33 @@ class AcceptanceChecklistService:
         deleted = self.items.delete(item_id)
         if not deleted:
             raise ValueError(f"Unknown acceptance item: {item_id}")
+
+    def save_evaluation_result(self, item_id: str, dimensions: dict, score: int, feedback: str) -> AcceptanceItem:
+        evaluation = {
+            "dimensions": dict(dimensions),
+            "score": int(score),
+            "feedback": str(feedback),
+            "evaluated_at": datetime.now().isoformat(),
+        }
+        updated = self.items.update(item_id, evaluation_result=evaluation)
+        if updated is None:
+            raise ValueError(f"Unknown acceptance item: {item_id}")
+        return updated
+
+    def mark_revision_needed(self, item_id: str, reason: str) -> AcceptanceItem:
+        item = self.items.get(item_id)
+        if item is None:
+            raise ValueError(f"Unknown acceptance item: {item_id}")
+        history = list(item.revision_history or [])
+        updated = self.items.update(
+            item_id,
+            status="revision_needed",
+            last_revision_reason=str(reason),
+            revision_history=history,
+        )
+        if updated is None:
+            raise ValueError(f"Unknown acceptance item: {item_id}")
+        return updated
 
     def current_item_for_room(self, project_id: str, room_stage: str) -> Optional[AcceptanceItem]:
         items = [

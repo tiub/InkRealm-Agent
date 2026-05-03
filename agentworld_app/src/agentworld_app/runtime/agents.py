@@ -55,6 +55,7 @@ SPECIALIST_TOOL_PERMISSIONS = [
     "resolve_foreshadow",
     "review_story_state",
     "query_history",
+    "query_discussion",
 ]
 
 OWNER_TOOL_PERMISSIONS = SPECIALIST_TOOL_PERMISSIONS + [
@@ -73,6 +74,9 @@ OWNER_TOOL_PERMISSIONS = SPECIALIST_TOOL_PERMISSIONS + [
     "invite_agent_to_room",
     "list_project_rooms",
     "advance_story_stage",
+    "convene_discussion",
+    "invite_specialist",
+    "conclude_discussion",
 ]
 
 STRUCTURED_READABLE_RESOURCES = [
@@ -185,6 +189,9 @@ BASE_OWNER_TOOL_PERMISSIONS = SPECIALIST_TOOL_PERMISSIONS + [
     "invite_agent_to_room",
     "list_project_rooms",
     "advance_story_stage",
+    "convene_discussion",
+    "invite_specialist",
+    "conclude_discussion",
 ]
 
 WORLD_OWNER_TOOL_PERMISSIONS = BASE_OWNER_TOOL_PERMISSIONS + ["approve_canon"]
@@ -223,12 +230,16 @@ def default_prompt_pack_refs_for_profile(profile: AgentProfile) -> list[str]:
     if profile.kind == "owner":
         refs.append("content_network_routing")
         refs.append("tool_memory/owner_workflow_tools")
+        refs.append("hosted_discussion_protocol")
     elif profile.name == "chapter_writer_agent":
         refs.append("content_network_routing")
         refs.append("tool_memory/chapter_writer_tools")
+        refs.append("hosted_discussion_protocol")
     elif profile.name == "acceptance_reviewer_agent":
         refs.append("content_network_routing")
         refs.append("tool_memory/acceptance_reviewer_tools")
+    elif profile.kind == "specialist":
+        refs.append("specialist_collaboration_protocol")
     return refs
 
 
@@ -248,10 +259,13 @@ def _tool_detail_catalog(skill_roots_key: tuple[str, ...]) -> dict[str, dict[str
         AdvanceStoryStageProcessor,
         ApproveCanonProcessor,
         CompleteAcceptanceItemProcessor,
+        ConcludeDiscussionProcessor,
+        ConveneDiscussionProcessor,
         CreateProjectAgentProcessor,
         CreateRollbackRequestProcessor,
         EnsureSpecialistAgentProcessor,
         InviteAgentToRoomProcessor,
+        InviteSpecialistProcessor,
         ListProjectAgentsProcessor,
         ListProjectRoomsProcessor,
         LoadLatestArtifactProcessor,
@@ -262,6 +276,7 @@ def _tool_detail_catalog(skill_roots_key: tuple[str, ...]) -> dict[str, dict[str
         QueryContentDocumentsProcessor,
         QueryCanonProcessor,
         QueryCharacterProfilesProcessor,
+        QueryDiscussionProcessor,
         QueryForeshadowsProcessor,
         QueryRelatedContentProcessor,
         ReadContentDocumentProcessor,
@@ -318,6 +333,10 @@ def _tool_detail_catalog(skill_roots_key: tuple[str, ...]) -> dict[str, dict[str
         ListProjectRoomsProcessor(dummy_services, dummy_project_id),
         ReviewStoryStateProcessor(dummy_services, dummy_project_id),
         AdvanceStoryStageProcessor(dummy_services, dummy_project_id),
+        ConveneDiscussionProcessor(dummy_services, dummy_project_id),
+        InviteSpecialistProcessor(dummy_services, dummy_project_id),
+        ConcludeDiscussionProcessor(dummy_services, dummy_project_id),
+        QueryDiscussionProcessor(dummy_services, dummy_project_id),
         HistoryQueryProcessor(manager=InfoManager()),
     ]
     catalog: dict[str, dict[str, Any]] = {}

@@ -29,6 +29,7 @@ from .schemas import (
     InviteAgentRequest,
     OptimizeAgentRequest,
     RegenerateChatReplyRequest,
+    RejectAcceptanceItemRequest,
     ReorderAcceptanceItemsRequest,
     ReorderRoomsRequest,
     RoomStageReviewRequest,
@@ -622,6 +623,18 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/projects/{project_id}/acceptance-items/{item_id}/reject")
+    async def reject_acceptance_item(
+        request: Request,
+        project_id: str,
+        item_id: str,
+        payload: RejectAcceptanceItemRequest,
+    ) -> dict:
+        try:
+            return studio(request).reject_acceptance_item(project_id, item_id, reason=payload.reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/projects/{project_id}/acceptance-items/{item_id}/archive")
     async def archive_acceptance_item(request: Request, project_id: str, item_id: str) -> dict:
         try:
@@ -671,6 +684,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return studio(request).cancel_canon_entry(project_id, canon_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/artifacts/{artifact_id}/provenance")
+    async def get_artifact_provenance(request: Request, project_id: str, artifact_id: str) -> dict:
+        try:
+            provenance = studio(request).get_artifact_provenance(project_id, artifact_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"provenance": provenance}
 
     @app.get("/api/projects/{project_id}/artifacts")
     async def get_project_artifacts(request: Request, project_id: str) -> dict:
@@ -758,6 +779,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 stop_stage=payload.stop_stage,
                 timeout=payload.timeout or 120.0,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/auto-run-jobs")
+    async def list_auto_run_jobs(request: Request, project_id: str) -> dict:
+        try:
+            return studio(request).list_auto_run_jobs(project_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

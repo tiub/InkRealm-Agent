@@ -30,6 +30,7 @@ from .room_services import (
     WorkflowStateService,
     room_stage_rank,
 )
+from .discussion_services import DiscussionService, ProvenanceService
 from .rollback_services import RollbackRequestService
 from .service_container import BackgroundJobService, ServiceContainer
 
@@ -48,6 +49,8 @@ __all__ = [
     "CharacterRegistryService",
     "ChapterSequenceService",
     "ContentNetworkService",
+    "DiscussionService",
+    "ProvenanceService",
     "ForeshadowService",
     "MATERIAL_IMPACT_ACTIONS",
     "MATERIAL_IMPACT_TARGET_TYPES",

@@ -262,7 +262,23 @@ class Agent(Processor):
 
         # 检查是否有工具调用
         if response.has_tool_calls():
-            return self._build_call_packets(packet, response)
+            text_content = (response.content or "").strip()
+            has_text = bool(text_content) and text_content != ""
+
+            call_packets = self._build_call_packets(packet, response)
+
+            if has_text:
+                text_packet = self._create_packet(
+                    content=text_content,
+                    packet_type=PacketType.NORMAL,
+                    parent_id=packet.id,
+                    chain_id=packet.chain_id,
+                )
+                text_packet.add_metadata("requester", self.sender_id)
+                # 如果有文本也有工具调用，把文本放在调用前面作为独立对话消息
+                return [text_packet, *call_packets]
+
+            return call_packets
 
         # 普通响应
         response_packet = self._create_packet(
@@ -297,7 +313,22 @@ class Agent(Processor):
         response = await self.llm.chat_stream(messages, tools=tools, on_token=on_token, **chat_kwargs)
 
         if response.has_tool_calls():
-            return self._build_call_packets(packet, response)
+            text_content = (response.content or "").strip()
+            has_text = bool(text_content) and text_content != ""
+
+            call_packets = self._build_call_packets(packet, response)
+
+            if has_text:
+                text_packet = self._create_packet(
+                    content=text_content,
+                    packet_type=PacketType.NORMAL,
+                    parent_id=packet.id,
+                    chain_id=packet.chain_id,
+                )
+                text_packet.add_metadata("requester", self.sender_id)
+                return [text_packet, *call_packets]
+
+            return call_packets
 
         normal_packet = self._create_packet(
             content=response.content,
@@ -348,6 +379,19 @@ class Agent(Processor):
             return True
         return False
 
+    def _supports_tool_choice(self) -> bool:
+        """检查当前 LLM 是否支持 tool_choice 参数。
+
+        DeepSeek reasoning 系列模型（deepseek-reasoner、deepseek-r1、deepseek-v4-flash 等）
+        不支持 tool_choice，必须返回 "auto" 或 "none"。
+        """
+        if self.llm is None:
+            return True
+        model = (self.llm.model or "").lower()
+        if model.startswith("deepseek-"):
+            return model in ("deepseek-chat", "deepseek-v3", "deepseek-v3-0324")
+        return True
+
     def _resolve_tool_choice(
         self,
         packet: InfoPacket,
@@ -355,6 +399,9 @@ class Agent(Processor):
     ) -> Any:
         if not tools:
             return None
+
+        if not self._supports_tool_choice():
+            return "auto"
 
         preferred_tool_name = str(packet.get_metadata("preferred_tool_name") or "").strip()
         if preferred_tool_name:

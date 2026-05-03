@@ -16,6 +16,8 @@ from ..domain.models import (
     ChannelPost,
     ChapterRecord,
     CharacterProfile,
+    DiscussionMessage,
+    DiscussionSession,
     ForeshadowEntry,
     MaterialImpactLink,
     NovelProject,
@@ -25,6 +27,7 @@ from ..domain.models import (
     Room,
     RoomMember,
     RoomThread,
+    SourceProvenance,
     WorkflowStateRecord,
 )
 from .db import AgentWorldDatabase
@@ -1236,6 +1239,9 @@ class AcceptanceItemRepository:
             sort_order=int(row["sort_order"]),
             has_history=bool(row["has_history"]),
             latest_result_id=row["latest_result_id"],
+            evaluation_result=json.loads(row["evaluation_result_json"]) if row["evaluation_result_json"] else None,
+            last_revision_reason=row["last_revision_reason"],
+            revision_history=json.loads(row["revision_history_json"]) if row["revision_history_json"] else [],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
@@ -1296,9 +1302,10 @@ class AcceptanceItemRepository:
                     item_id, project_id, room_stage, source_type, source_key, title,
                     supplemental_content, expected_result, discussion_direction,
                     acceptance_criteria_json, status, sort_order, has_history,
-                    latest_result_id, created_at, updated_at
+                    latest_result_id, evaluation_result_json, last_revision_reason,
+                    revision_history_json, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item.item_id,
@@ -1315,6 +1322,9 @@ class AcceptanceItemRepository:
                     item.sort_order,
                     1 if item.has_history else 0,
                     item.latest_result_id,
+                    json.dumps(item.evaluation_result) if item.evaluation_result else None,
+                    item.last_revision_reason,
+                    json.dumps(item.revision_history) if item.revision_history else "[]",
                     now,
                     now,
                 ),
@@ -1383,6 +1393,9 @@ class AcceptanceItemRepository:
             "has_history": "has_history",
             "latest_result_id": "latest_result_id",
             "source_key": "source_key",
+            "evaluation_result": "evaluation_result_json",
+            "last_revision_reason": "last_revision_reason",
+            "revision_history": "revision_history_json",
         }
         updates: list[str] = []
         values: list[Any] = []
@@ -1391,6 +1404,10 @@ class AcceptanceItemRepository:
                 continue
             value = changes[key]
             if key == "acceptance_criteria":
+                value = json.dumps(list(value or []), ensure_ascii=False, sort_keys=True)
+            elif key == "evaluation_result":
+                value = json.dumps(value) if value else None
+            elif key == "revision_history":
                 value = json.dumps(list(value or []), ensure_ascii=False, sort_keys=True)
             elif key == "has_history":
                 value = 1 if value else 0
@@ -2621,3 +2638,316 @@ class BackgroundJobRepository:
                 (project_id, kind),
             ).fetchall()
         return [job for row in rows if (job := self.get(row["job_id"])) is not None]
+
+
+class DiscussionSessionRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> DiscussionSession:
+        return DiscussionSession(
+            session_id=row["session_id"],
+            project_id=row["project_id"],
+            room_stage=row["room_stage"],
+            acceptance_item_id=row["acceptance_item_id"],
+            host_agent=row["host_agent"],
+            participants=json.loads(row["participants_json"]),
+            status=row["status"],
+            topic=row["topic"],
+            conclusion_summary=row["conclusion_summary"],
+            round_count=int(row["round_count"]),
+            revision_of=row["revision_of"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            concluded_at=datetime.fromisoformat(row["concluded_at"]) if row["concluded_at"] else None,
+        )
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        room_stage: str,
+        acceptance_item_id: str,
+        host_agent: str,
+        topic: str = "",
+        status: str = "inviting",
+        revision_of: Optional[str] = None,
+    ) -> DiscussionSession:
+        now = _now_iso()
+        session = DiscussionSession(
+            session_id=f"ds-{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            room_stage=room_stage,
+            acceptance_item_id=acceptance_item_id,
+            host_agent=host_agent,
+            participants=[],
+            status=status,
+            topic=topic,
+            revision_of=revision_of,
+            created_at=datetime.fromisoformat(now),
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO discussion_sessions(
+                    session_id, project_id, room_stage, acceptance_item_id, host_agent,
+                    participants_json, status, topic, conclusion_summary, round_count,
+                    revision_of, created_at, concluded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.session_id,
+                    session.project_id,
+                    session.room_stage,
+                    session.acceptance_item_id,
+                    session.host_agent,
+                    json.dumps(session.participants, ensure_ascii=False, sort_keys=True),
+                    session.status,
+                    session.topic,
+                    session.conclusion_summary,
+                    session.round_count,
+                    session.revision_of,
+                    now,
+                    session.concluded_at.isoformat() if session.concluded_at else None,
+                ),
+            )
+            self.db.connection.commit()
+        return session
+
+    def get(self, session_id: str) -> Optional[DiscussionSession]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                "SELECT * FROM discussion_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def get_active(self, project_id: str, room_stage: str) -> Optional[DiscussionSession]:
+        with self.db.lock:
+            row = self.db.connection.execute(
+                """
+                SELECT * FROM discussion_sessions
+                WHERE project_id = ? AND room_stage = ? AND status IN ('inviting', 'in_progress')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (project_id, room_stage),
+            ).fetchone()
+        return self._hydrate(row) if row is not None else None
+
+    def get_by_acceptance_item(self, item_id: str) -> List[DiscussionSession]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                "SELECT * FROM discussion_sessions WHERE acceptance_item_id = ? ORDER BY created_at DESC",
+                (item_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def list_by_project(self, project_id: str) -> List[DiscussionSession]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                "SELECT * FROM discussion_sessions WHERE project_id = ? ORDER BY created_at DESC",
+                (project_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def update(self, session_id: str, **changes: Any) -> Optional[DiscussionSession]:
+        field_map = {
+            "status": "status",
+            "topic": "topic",
+            "conclusion_summary": "conclusion_summary",
+            "round_count": "round_count",
+            "host_agent": "host_agent",
+            "revision_of": "revision_of",
+            "participants": "participants_json",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for key, column in field_map.items():
+            if key not in changes:
+                continue
+            value = changes[key]
+            if key == "participants":
+                value = json.dumps(list(value or []), ensure_ascii=False, sort_keys=True)
+            updates.append(f"{column} = ?")
+            values.append(value)
+        if not updates:
+            return self.get(session_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        values.append(now)
+        values.append(session_id)
+        with self.db.lock:
+            self.db.connection.execute(
+                f"UPDATE discussion_sessions SET {', '.join(updates)} WHERE session_id = ?",
+                tuple(values),
+            )
+            self.db.connection.commit()
+        return self.get(session_id)
+
+    def conclude(self, session_id: str, summary: str) -> Optional[DiscussionSession]:
+        now = _now_iso()
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                UPDATE discussion_sessions
+                SET status = 'concluded', conclusion_summary = ?, concluded_at = ?
+                WHERE session_id = ?
+                """,
+                (summary, now, session_id),
+            )
+            self.db.connection.commit()
+        return self.get(session_id)
+
+
+class DiscussionMessageRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> DiscussionMessage:
+        return DiscussionMessage(
+            message_id=row["message_id"],
+            discussion_session_id=row["discussion_session_id"],
+            project_id=row["project_id"],
+            agent_name=row["agent_name"],
+            content=row["content"],
+            message_type=row["message_type"],
+            packet_id=row["packet_id"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    def create(
+        self,
+        *,
+        discussion_session_id: str,
+        project_id: str,
+        agent_name: str,
+        content: str,
+        message_type: str,
+        packet_id: Optional[str] = None,
+    ) -> DiscussionMessage:
+        now = _now_iso()
+        msg = DiscussionMessage(
+            message_id=f"dm-{uuid.uuid4().hex[:12]}",
+            discussion_session_id=discussion_session_id,
+            project_id=project_id,
+            agent_name=agent_name,
+            content=content,
+            message_type=message_type,
+            packet_id=packet_id,
+            created_at=datetime.fromisoformat(now),
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO discussion_messages(
+                    message_id, discussion_session_id, project_id, agent_name,
+                    content, message_type, packet_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg.message_id,
+                    msg.discussion_session_id,
+                    msg.project_id,
+                    msg.agent_name,
+                    msg.content,
+                    msg.message_type,
+                    msg.packet_id,
+                    now,
+                ),
+            )
+            self.db.connection.commit()
+        return msg
+
+    def list_by_session(self, session_id: str) -> List[DiscussionMessage]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                "SELECT * FROM discussion_messages WHERE discussion_session_id = ? ORDER BY created_at ASC",
+                (session_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+
+class SourceProvenanceRepository:
+    def __init__(self, db: AgentWorldDatabase):
+        self.db = db
+
+    def _hydrate(self, row) -> SourceProvenance:
+        return SourceProvenance(
+            id=row["id"],
+            project_id=row["project_id"],
+            artifact_id=row["artifact_id"],
+            section_path=row["section_path"],
+            discussion_session_id=row["discussion_session_id"],
+            agent_name=row["agent_name"],
+            message_snippet=row["message_snippet"],
+            contribution_type=row["contribution_type"],
+            confidence=float(row["confidence"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        artifact_id: str,
+        section_path: str,
+        discussion_session_id: str,
+        agent_name: str,
+        message_snippet: str,
+        contribution_type: str,
+        confidence: float = 0.5,
+    ) -> SourceProvenance:
+        now = _now_iso()
+        prov = SourceProvenance(
+            id=f"prov-{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            artifact_id=artifact_id,
+            section_path=section_path,
+            discussion_session_id=discussion_session_id,
+            agent_name=agent_name,
+            message_snippet=message_snippet,
+            contribution_type=contribution_type,
+            confidence=confidence,
+            created_at=datetime.fromisoformat(now),
+        )
+        with self.db.lock:
+            self.db.connection.execute(
+                """
+                INSERT INTO source_provenance(
+                    id, project_id, artifact_id, section_path, discussion_session_id,
+                    agent_name, message_snippet, contribution_type, confidence, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    prov.id,
+                    prov.project_id,
+                    prov.artifact_id,
+                    prov.section_path,
+                    prov.discussion_session_id,
+                    prov.agent_name,
+                    prov.message_snippet,
+                    prov.contribution_type,
+                    prov.confidence,
+                    now,
+                ),
+            )
+            self.db.connection.commit()
+        return prov
+
+    def list_by_artifact(self, artifact_id: str) -> List[SourceProvenance]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                "SELECT * FROM source_provenance WHERE artifact_id = ? ORDER BY created_at DESC",
+                (artifact_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]
+
+    def list_by_discussion(self, session_id: str) -> List[SourceProvenance]:
+        with self.db.lock:
+            rows = self.db.connection.execute(
+                "SELECT * FROM source_provenance WHERE discussion_session_id = ? ORDER BY created_at DESC",
+                (session_id,),
+            ).fetchall()
+        return [self._hydrate(row) for row in rows]

@@ -22,10 +22,13 @@ from .product_processors import (
     AdvanceStoryStageProcessor,
     ApproveCanonProcessor,
     CompleteAcceptanceItemProcessor,
+    ConcludeDiscussionProcessor,
+    ConveneDiscussionProcessor,
     CreateRollbackRequestProcessor,
     CreateProjectAgentProcessor,
     EnsureSpecialistAgentProcessor,
     InviteAgentToRoomProcessor,
+    InviteSpecialistProcessor,
     ListProjectAgentsProcessor,
     ListProjectRoomsProcessor,
     LoadLatestArtifactProcessor,
@@ -36,6 +39,7 @@ from .product_processors import (
     QueryContentDocumentsProcessor,
     QueryCanonProcessor,
     QueryCharacterProfilesProcessor,
+    QueryDiscussionProcessor,
     QueryForeshadowsProcessor,
     QueryRelatedContentProcessor,
     ReadContentDocumentProcessor,
@@ -121,6 +125,10 @@ def build_runtime(
     list_project_rooms = ListProjectRoomsProcessor(services=services, project_id=project.project_id)
     review_story_state = ReviewStoryStateProcessor(services=services, project_id=project.project_id)
     advance_story_stage = AdvanceStoryStageProcessor(services=services, project_id=project.project_id)
+    convene_discussion = ConveneDiscussionProcessor(services=services, project_id=project.project_id)
+    invite_specialist = InviteSpecialistProcessor(services=services, project_id=project.project_id)
+    conclude_discussion = ConcludeDiscussionProcessor(services=services, project_id=project.project_id)
+    query_discussion = QueryDiscussionProcessor(services=services, project_id=project.project_id)
     query_history = create_builtin_processor(
         BuiltinProcessorConfig(kind="query_history"),
         workspace=workspace,
@@ -170,6 +178,10 @@ def build_runtime(
         list_project_rooms,
         review_story_state,
         advance_story_stage,
+        convene_discussion,
+        invite_specialist,
+        conclude_discussion,
+        query_discussion,
         query_history,
     ]
 
@@ -203,6 +215,7 @@ def build_runtime(
         query_foreshadows,
         resolve_foreshadow,
         review_story_state,
+        query_discussion,
         query_history,
     ]
     owner_targets = specialist_targets + [
@@ -222,6 +235,9 @@ def build_runtime(
         invite_agent_to_room,
         list_project_rooms,
         advance_story_stage,
+        convene_discussion,
+        invite_specialist,
+        conclude_discussion,
     ]
     owner_targets_by_name = {target.name: target for target in owner_targets}
 

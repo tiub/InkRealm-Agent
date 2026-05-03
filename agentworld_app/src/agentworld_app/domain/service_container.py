@@ -15,6 +15,7 @@ from .content_services import (
     ForeshadowService,
     ProjectService,
 )
+from .discussion_services import DiscussionService, ProvenanceService
 from .models import AcceptanceItem, AcceptanceItemResult, Artifact, BackgroundJob, ChapterRecord, WorkflowStateRecord
 from .review_policy import read_review_policy
 from .rollback_services import RollbackRequestService
@@ -61,6 +62,8 @@ class ServiceContainer:
     background_job_service: BackgroundJobService
     rollback_request_service: RollbackRequestService
     content_network_service: ContentNetworkService
+    discussion_service: DiscussionService
+    provenance_service: ProvenanceService
 
     def bootstrap_project(self, project_id: str) -> None:
         self.agent_registry_service.ensure_builtin_agents(project_id)
@@ -246,7 +249,7 @@ class ServiceContainer:
             lifecycle_open_items = [
                 item
                 for item in open_items
-                if not (item.source_type == "system" and item.has_history and item.latest_result_id)
+                if not (item.source_type == "system" and (item.has_history or item.latest_result_id))
             ]
             current_item = lifecycle_open_items[0] if lifecycle_open_items else (open_items[0] if open_items else None)
             room_workflow = room_workflows.get(room.stage)
@@ -400,6 +403,24 @@ class ServiceContainer:
         active_review = room_stage_reviews.get(persisted.active_room_stage, {}) if persisted is not None else {}
         quality_score = active_review.get("quality_score")
         quality_reason = active_review.get("quality_reason")
+
+        # Derive stage_for_gate from artifact state so build_workflow_state can
+        # correctly determine intermediate stages (ready_for_detail_outline,
+        # ready_for_director_review) even on first compute before room stage
+        # has been advanced in persisted state.
+        artifact_set = {a.kind for a in artifacts}
+        has_outline = "outline" in artifact_set
+        next_chapter = max((c.chapter_number for c in chapters), default=0) + 1
+        stage_for_gate = None
+        if has_outline:
+            has_chapter_plan = any(a.kind == "chapter_plan" and a.chapter_number == next_chapter for a in artifacts)
+            if not has_chapter_plan:
+                stage_for_gate = "stage2_outline"
+            else:
+                has_director_notes = any(a.kind == "director_notes" and a.chapter_number == next_chapter for a in artifacts)
+                if not has_director_notes:
+                    stage_for_gate = "stage3_director"
+
         workflow = build_workflow_state(
             approved_canon,
             proposed_canon,
@@ -408,6 +429,7 @@ class ServiceContainer:
             custom_required_items=custom_required_items,
             quality_score=int(quality_score) if quality_score is not None else None,
             quality_reason=str(quality_reason) if quality_reason is not None else None,
+            stage_for_gate=stage_for_gate,
         )
         room_workflows = build_room_workflows(
             approved_canon,
@@ -456,6 +478,38 @@ class ServiceContainer:
             room_stage_reviews,
             persisted,
         ) = self._workflow_context(project_id)
+
+        # Auto-link: for stages without quality data, derive from completed
+        # acceptance item reviews (same quality concept). Only fire when no
+        # open items exist — otherwise the current item needs explicit handling.
+        _rooms = self.room_service.list_rooms(project_id)
+        for _room in _rooms:
+            _stage = _room.stage
+            if _stage in room_stage_reviews and room_stage_reviews[_stage].get("quality_score") is not None:
+                continue
+            # Check for genuine open items (excluding recreated system quality
+            # items that were already completed and reviewed before).
+            _active_items = self.acceptance_checklist_service.list_items_by_room(project_id, _stage, include_archived=False)
+            _real_open = [
+                _i for _i in _active_items
+                if _i.status in ACCEPTANCE_OPEN_STATUSES
+                and not (_i.source_type == "system" and (_i.has_history or _i.latest_result_id))
+            ]
+            if _real_open:
+                continue
+            _completed = []
+            for _item in _active_items:
+                if _item.status == "completed" and _item.latest_result_id:
+                    _result = self.acceptance_checklist_service.results.get(_item.latest_result_id)
+                    if _result and _result.review_passed and _result.review_score is not None:
+                        _completed.append((_result.review_score, _result.review_reason or ""))
+            if _completed:
+                _latest_score, _latest_reason = _completed[-1]
+                room_stage_reviews[_stage] = {
+                    "quality_score": _latest_score,
+                    "quality_reason": _latest_reason,
+                }
+
         room_workflows = build_room_workflows(
             approved_canon,
             proposed_canon,

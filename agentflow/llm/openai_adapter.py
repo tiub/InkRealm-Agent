@@ -362,14 +362,18 @@ class OpenAIAdapter(BaseLLM):
                     has_tool_calls = True
 
             if not has_tool_calls and not full_content.strip():
-                fallback_response = await self.chat(messages, tools=tools, **kwargs)
-                if fallback_response.has_tool_calls():
-                    return fallback_response
-                if fallback_response.content.strip():
-                    if on_token:
-                        on_token(fallback_response.content)
-                    return fallback_response
-                raise RuntimeError("OpenAI-compatible API returned an empty completion response.")
+                for fallback_try in range(2):
+                    fallback_response = await self.chat(messages, tools=tools, **kwargs)
+                    if fallback_response.has_tool_calls():
+                        return fallback_response
+                    if fallback_response.content.strip():
+                        if on_token:
+                            on_token(fallback_response.content)
+                        return fallback_response
+                    if fallback_try == 0:
+                        await asyncio.sleep(2.0)
+                        continue
+                    raise RuntimeError("OpenAI-compatible API returned an empty completion response.")
 
             return LLMResponse(
                 content=full_content,

@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 class AgentWorldDatabase:
-    SCHEMA_VERSION = 6
+    SCHEMA_VERSION = 7
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -529,6 +529,68 @@ class AgentWorldDatabase:
 
             CREATE INDEX IF NOT EXISTS idx_content_scopes_target
             ON content_scopes(project_id, target_type, target_id, dimension, sort_order);
+
+            CREATE TABLE IF NOT EXISTS discussion_sessions (
+                session_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                room_stage TEXT NOT NULL,
+                acceptance_item_id TEXT NOT NULL,
+                host_agent TEXT NOT NULL,
+                participants_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                topic TEXT NOT NULL DEFAULT '',
+                conclusion_summary TEXT,
+                round_count INTEGER NOT NULL DEFAULT 0,
+                revision_of TEXT,
+                created_at TEXT NOT NULL,
+                concluded_at TEXT,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(acceptance_item_id) REFERENCES acceptance_items(item_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_discussion_sessions_project_stage
+            ON discussion_sessions(project_id, room_stage, status, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_discussion_sessions_acceptance_item
+            ON discussion_sessions(acceptance_item_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS discussion_messages (
+                message_id TEXT PRIMARY KEY,
+                discussion_session_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                packet_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(discussion_session_id) REFERENCES discussion_sessions(session_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_discussion_messages_session
+            ON discussion_messages(discussion_session_id, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS source_provenance (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                artifact_id TEXT NOT NULL,
+                section_path TEXT NOT NULL DEFAULT '',
+                discussion_session_id TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                message_snippet TEXT NOT NULL DEFAULT '',
+                contribution_type TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.5,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES novel_projects(project_id) ON DELETE CASCADE,
+                FOREIGN KEY(artifact_id) REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+                FOREIGN KEY(discussion_session_id) REFERENCES discussion_sessions(session_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_source_provenance_artifact
+            ON source_provenance(artifact_id, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_source_provenance_discussion
+            ON source_provenance(discussion_session_id, created_at DESC);
             """
         )
 
@@ -550,6 +612,8 @@ class AgentWorldDatabase:
             version = 5
         if version < 6:
             self._migrate_to_v6()
+        if version < 7:
+            self._migrate_to_v7()
 
     def _migrate_to_v2(self) -> None:
         self._ensure_column("rooms", "description", "TEXT NOT NULL DEFAULT ''")
@@ -571,6 +635,12 @@ class AgentWorldDatabase:
         self._create_base_schema()
 
     def _migrate_to_v6(self) -> None:
+        self._create_base_schema()
+
+    def _migrate_to_v7(self) -> None:
+        self._ensure_column("acceptance_items", "evaluation_result_json", "TEXT")
+        self._ensure_column("acceptance_items", "last_revision_reason", "TEXT")
+        self._ensure_column("acceptance_items", "revision_history_json", "TEXT")
         self._create_base_schema()
 
     def _backfill_room_sort_order(self) -> None:

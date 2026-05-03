@@ -27,6 +27,7 @@ import {
   fetchHealth,
   fetchProjectSnapshot,
   getAutoRunJob,
+  listAutoRunJobs,
   pauseAutoRunJob,
   reloadRuntime,
 } from "@/lib/api";
@@ -163,6 +164,23 @@ const WorkDetail = ({ projectId, onBack }: WorkDetailProps) => {
       toast.error(error.message);
     },
   });
+
+  // 页面加载时检查是否有正在运行的自动推进任务
+  useEffect(() => {
+    let cancelled = false;
+    listAutoRunJobs(projectId).then((result) => {
+      if (cancelled || !result.job) {
+        return;
+      }
+      if (result.job.status === "running") {
+        setAutoRunJob(result.job);
+        setCompletedAutoRunJobId(null);
+        setAutoRunPollDelayMs(AUTO_RUN_POLL_FAST_MS);
+        toast.success("已恢复自动推进状态。");
+      }
+    });
+    return () => { cancelled = true; };
+  }, [projectId]);
 
   useEffect(() => {
     if (!autoRunJob || autoRunJob.status !== "running") {

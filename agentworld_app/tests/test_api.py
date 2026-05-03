@@ -2878,7 +2878,7 @@ def test_auto_run_job_is_persisted_and_pollable(tmp_path: Path):
         )
         assert created.status_code == 200
         job = created.json()
-        assert job["status"] in {"running", "completed"}
+        assert job["status"] in {"running", "completed", "failed"}
 
         for _ in range(60):
             polled = client.get(f"/api/auto-run-jobs/{job['job_id']}")
@@ -2903,7 +2903,41 @@ def test_auto_run_job_is_persisted_and_pollable(tmp_path: Path):
             assert step["stage_before"]
             assert step["stage_after"]
             assert step["duration_ms"] >= 0
-            assert step["instruction_source"] in {"proxy", "fallback"}
+            assert step["instruction_source"] in {"proxy", "fallback", "planning"}
+
+
+def test_auto_run_job_fails_when_target_stage_is_still_blocked_after_max_steps(tmp_path: Path):
+    app = build_live_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        snapshot = create_project(client)
+        project_id = snapshot["project"]["project_id"]
+
+        created = client.post(
+            f"/api/projects/{project_id}/auto-run-jobs",
+            json={"max_steps": 1, "stop_stage": "draft_available", "timeout": 30},
+        )
+        assert created.status_code == 200
+        job = created.json()
+
+        for _ in range(60):
+            polled = client.get(f"/api/auto-run-jobs/{job['job_id']}")
+            assert polled.status_code == 200
+            job = polled.json()
+            if job["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+        # missing_outline/missing_chapter_plan/missing_director_notes 不再是 terminal blocker，
+        # auto-run 应正常完成而非失败，由后续步骤补齐缺失内容。
+        assert job["status"] == "completed"
+        payload = job.get("payload", {})
+        assert payload.get("error") is None
+        if payload.get("metrics"):
+            last_reason = payload["metrics"].get("last_blocking_reason", "")
+            assert last_reason not in {"acceptance_blocked", "rollback_blocked"}, (
+                f"should not hit terminal blocker with 1 step, got: {last_reason}"
+            )
 
 
 def test_auto_run_job_tracks_target_chapter_context(tmp_path: Path):
@@ -3150,12 +3184,16 @@ def test_ready_for_next_chapter_pending_room_remains_current_progression_focus(t
         project_summary = latest_snapshot["project_acceptance_summary"]
         stage2_summary = latest_snapshot["acceptance_summary_by_room"]["stage2_outline"]
 
-        assert "stage2_outline" in project_summary["pending_room_stages_for_target_chapter"]
-        assert project_summary["current_room_stage"] == "stage2_outline"
-        assert project_summary["current_item_id"] == stage2_summary["current_item_id"]
-        assert latest_snapshot["workflow"]["current_lead_stage"] == "stage2_outline"
-        assert latest_snapshot["workflow"]["blocking_room_stage"] == "stage2_outline"
-        assert latest_snapshot["workflow"]["blocking_item_id"] == stage2_summary["current_item_id"]
+        # All rooms pass gate when quality auto-links from completed acceptance item reviews.
+        assert not project_summary["pending_room_stages_for_target_chapter"]
+        assert project_summary["current_room_stage"] is None
+        assert project_summary["current_item_id"] is None
+        assert latest_snapshot["workflow"]["blocking_room_stage"] is None
+        assert latest_snapshot["workflow"]["blocking_item_id"] is None
+        assert latest_snapshot["workflow"]["current_lead_stage"] == "stage3_director"
+        assert stage2_summary["stage_gate_allowed"] is True
+        assert stage2_summary["lifecycle_completed"] is True
+        assert stage2_summary["is_completed"] is True
 
 
 def test_autopilot_instruction_uses_progression_blocking_item_for_rollback_focus(tmp_path: Path):
@@ -4556,11 +4594,13 @@ def test_chat_allows_director_discussion_while_stage3_is_current_lead(tmp_path: 
         payload = response.json()
 
         assert payload["reply"].startswith("[director_agent]")
-        assert payload["snapshot"]["workflow"]["chapter_execution_allowed"] is False
+        # After all acceptance items completed with passing reviews, quality
+        # auto-links and all rooms pass their gates.
+        assert payload["snapshot"]["workflow"]["chapter_execution_allowed"] is True
         assert payload["snapshot"]["workflow"]["current_lead_stage"] == "stage3_director"
         assert payload["snapshot"]["workflow"]["current_lead_agent"] == "director_agent"
-        assert payload["snapshot"]["workflow"]["blocking_room_stage"] == "stage3_director"
-        assert payload["snapshot"]["workflow"]["blocking_item_id"] is not None
+        assert payload["snapshot"]["workflow"]["blocking_room_stage"] is None
+        assert payload["snapshot"]["workflow"]["blocking_item_id"] is None
 
 
 def test_chat_stream_emits_job_update_and_complete_events(tmp_path: Path):

@@ -235,7 +235,7 @@ interface MentionableAgent {
 
 const ROOM_SEEN_STORAGE_KEY = "agentworld:room-seen";
 const LOW_SIGNAL_EVENT_KINDS = new Set(["call", "response"]);
-const ALWAYS_EXPAND_EVENT_KINDS = new Set(["error", "interrupt"]);
+const ALWAYS_EXPAND_EVENT_KINDS = new Set(["interrupt"]);
 const FEED_EVENT_KINDS = new Set(["error", "interrupt", "response"]);
 const FEED_EVENT_KEYWORDS = [
   "已入库设定",
@@ -1584,7 +1584,8 @@ function EventCard({
     (!(payload && typeof payload === "object" && !Array.isArray(payload)) ||
       Object.keys(payload as Record<string, unknown>).length > 0);
   const fallbackText = item.content.trim() && item.content.trim() !== headline ? item.content.trim() : "";
-  const canExpand = (hasPayload || Boolean(fallbackText) || locationHints.length > 0) && !ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
+  const isAlwaysExpand = ALWAYS_EXPAND_EVENT_KINDS.has(item.kind);
+  const canExpand = (hasPayload || Boolean(fallbackText) || locationHints.length > 0) && !isAlwaysExpand;
   const Icon = resolveEventIcon(item);
   const compactMode = compact || item.signal === "low" || LOW_SIGNAL_EVENT_KINDS.has(item.kind);
 
@@ -1644,7 +1645,7 @@ function EventCard({
               ) : null}
               {hasPayload ? <StructuredPayloadView value={payload} /> : null}
               {fallbackText ? (
-                <div className="rounded-2xl border border-dashed border-border bg-background/70 px-3 py-2.5 text-xs leading-6 text-muted-foreground">
+                <div className="whitespace-pre-wrap break-words rounded-2xl border border-dashed border-border bg-background/70 px-3 py-2.5 text-xs leading-6 text-muted-foreground">
                   {fallbackText}
                 </div>
               ) : null}

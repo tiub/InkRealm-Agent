@@ -22,6 +22,8 @@ from .domain.room_services import RoomThreadService, RoomService, WorkflowStateS
 from .domain.services import (
     AcceptanceChecklistService,
     BackgroundJobService,
+    DiscussionService,
+    ProvenanceService,
     RollbackRequestService,
     ServiceContainer,
 )
@@ -45,6 +47,8 @@ from .storage.repositories import (
     ChannelPostRepository,
     ChapterRepository,
     CharacterProfileRepository,
+    DiscussionMessageRepository,
+    DiscussionSessionRepository,
     ForeshadowRepository,
     MaterialImpactLinkRepository,
     ProjectRepository,
@@ -54,6 +58,7 @@ from .storage.repositories import (
     RoomRepository,
     RollbackRequestRepository,
     RoomThreadRepository,
+    SourceProvenanceRepository,
     WorkflowStateRepository,
 )
 
@@ -88,6 +93,9 @@ class AgentWorldBackend:
         content_block_repo = ContentBlockRepository(self.database)
         content_relation_repo = ContentRelationRepository(self.database)
         content_scope_repo = ContentScopeRepository(self.database)
+        discussion_session_repo = DiscussionSessionRepository(self.database)
+        discussion_message_repo = DiscussionMessageRepository(self.database)
+        source_provenance_repo = SourceProvenanceRepository(self.database)
 
         agent_registry_service = AgentRegistryService(agent_repo)
         room_service = RoomService(room_repo, room_member_repo, agent_registry_service)
@@ -121,6 +129,9 @@ class AgentWorldBackend:
             channel_post_service=channel_post_service,
         )
 
+        discussion_service = DiscussionService(discussion_session_repo, discussion_message_repo)
+        provenance_service = ProvenanceService(source_provenance_repo, discussion_service)
+
         self.services = ServiceContainer(
             project_service=ProjectService(project_repo),
             canon_service=content_network_service.canon_service,
@@ -135,6 +146,8 @@ class AgentWorldBackend:
             room_thread_service=room_thread_service,
             acceptance_checklist_service=acceptance_checklist_service,
             channel_post_service=channel_post_service,
+            discussion_service=discussion_service,
+            provenance_service=provenance_service,
             background_job_service=BackgroundJobService(background_job_repo),
             rollback_request_service=RollbackRequestService(
                 rollback_request_repo,

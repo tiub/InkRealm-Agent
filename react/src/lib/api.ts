@@ -604,6 +604,10 @@ export async function getAutoRunJob(jobId: string): Promise<AutoRunJobResponse> 
   return request<AutoRunJobResponse>(`/api/auto-run-jobs/${jobId}`);
 }
 
+export async function listAutoRunJobs(projectId: string): Promise<{ job: AutoRunJobResponse | null }> {
+  return request<{ job: AutoRunJobResponse | null }>(`/api/projects/${projectId}/auto-run-jobs`);
+}
+
 export async function pauseAutoRunJob(jobId: string): Promise<AutoRunJobResponse> {
   return request<AutoRunJobResponse>(`/api/auto-run-jobs/${jobId}/pause`, {
     method: "POST",
